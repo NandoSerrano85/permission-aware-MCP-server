@@ -32,15 +32,18 @@ class Denied(Exception):  # noqa: N818
     """The call was refused. The message is safe to show to the model."""
 
 
-def _ticket_view(ticket: Ticket) -> dict[str, str]:
+def _ticket_summary(ticket: Ticket) -> dict[str, str]:
     return {
         "number": ticket.number,
         "short_description": clean_text(ticket.short_description),
-        "description": clean_text(ticket.description),
         "state": ticket.state,
         "assignment_group": ticket.assignment_group,
         "priority": ticket.priority,
     }
+
+
+def _ticket_view(ticket: Ticket) -> dict[str, str]:
+    return {**_ticket_summary(ticket), "description": clean_text(ticket.description)}
 
 
 class TicketService:
@@ -114,10 +117,18 @@ class TicketService:
                 tool, arguments, f"ticketing system error: {exc}", str(exc), "error"
             ) from None
 
+    def may_use(self, tool: str) -> bool:
+        """Whether to offer a tool to this user. Every call is still checked and audited."""
+        return self._policy.check_tool(self._user, tool) is None
+
     # --- read tools --------------------------------------------------------------
 
     def search_tickets(self, text: str, limit: int = 10) -> dict[str, Any]:
-        """Search tickets by short description. Tickets outside scope are left out."""
+        """Search tickets by short description. Tickets outside scope are left out.
+
+        Returns summaries. Descriptions are the longest field and the one strangers
+        write freely, so the model gets one only when it opens that ticket.
+        """
         arguments = {"text": text, "limit": limit}
         self._enter("search_tickets", arguments)
         term = self._guarded("search_tickets", arguments, lambda: sanitize.search_term(text))
@@ -134,7 +145,7 @@ class TicketService:
         if len(found) > len(visible):
             detail += f", {len(found) - len(visible)} dropped: backend ignored the group filter"
         self._audit("search_tickets", arguments, "allowed", detail)
-        return {"handling": HANDLING, "tickets": [_ticket_view(t) for t in visible]}
+        return {"handling": HANDLING, "tickets": [_ticket_summary(t) for t in visible]}
 
     def _scoped_ticket(self, tool: str, arguments: Mapping[str, Any], number: str) -> Ticket:
         valid = self._guarded(tool, arguments, lambda: sanitize.ticket_number(number))
@@ -292,4 +303,4 @@ class TicketService:
             "committed",
             f"{change_id} on {ticket.number}, approved by {pending.approved_by}",
         )
-        return {"written": True, "ticket": _ticket_view(updated)}
+        return {"written": True, "ticket": _ticket_summary(updated)}

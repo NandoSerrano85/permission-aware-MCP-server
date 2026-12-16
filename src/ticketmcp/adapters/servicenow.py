@@ -20,9 +20,8 @@ import httpx
 from ticketmcp.domain.models import Article, Change, Ticket
 from ticketmcp.ports import BackendError
 
-_TICKET_FIELDS = (
-    "number,sys_id,short_description,description,state,assignment_group,priority,sys_mod_count"
-)
+_SUMMARY_FIELDS = "number,sys_id,short_description,state,assignment_group,priority,sys_mod_count"
+_TICKET_FIELDS = f"{_SUMMARY_FIELDS},description"
 _ARTICLE_FIELDS = "number,short_description,text"
 _ALLOWED_HOST_SUFFIXES = (".service-now.com", ".servicenow.com")
 
@@ -94,13 +93,13 @@ class ServiceNowBackend:
             version=_text(row.get("sys_mod_count")),
         )
 
-    def _incidents(self, query: str, limit: int) -> list[Ticket]:
+    def _incidents(self, query: str, limit: int, fields: str) -> list[Ticket]:
         rows = self._request(
             "GET",
             "/api/now/table/incident",
             params={
                 "sysparm_query": query,
-                "sysparm_fields": _TICKET_FIELDS,
+                "sysparm_fields": fields,
                 "sysparm_limit": str(limit),
                 "sysparm_display_value": "true",
             },
@@ -115,11 +114,13 @@ class ServiceNowBackend:
         # before it: text AND (group OR group).
         allowed = "^OR".join(f"assignment_group.name={group}" for group in groups)
         return self._incidents(
-            f"short_descriptionLIKE{text}^{allowed}^ORDERBYDESCsys_updated_on", limit
+            f"short_descriptionLIKE{text}^{allowed}^ORDERBYDESCsys_updated_on",
+            limit,
+            _SUMMARY_FIELDS,
         )
 
     def get_ticket(self, number: str) -> Ticket | None:
-        rows = self._incidents(f"number={number}", 1)
+        rows = self._incidents(f"number={number}", 1, _TICKET_FIELDS)
         return rows[0] if rows else None
 
     def search_knowledge(self, text: str, limit: int) -> list[Article]:

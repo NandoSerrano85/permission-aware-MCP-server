@@ -56,7 +56,9 @@ def test_search_sends_an_encoded_query_with_basic_auth() -> None:
     )
     assert request.url.params["sysparm_limit"] == "5"
     assert request.url.params["sysparm_display_value"] == "true"
-    assert "sys_mod_count" in request.url.params["sysparm_fields"]
+    fields = request.url.params["sysparm_fields"].split(",")
+    assert "sys_mod_count" in fields
+    assert "description" not in fields, "a search does not fetch what it will not return"
     assert (
         request.headers["Authorization"]
         == "Basic " + base64.b64encode(b"svc_user:s3cret-pass").decode()
@@ -87,6 +89,7 @@ def test_get_ticket_queries_by_number() -> None:
     ticket = backend.get_ticket("INC0010001")
     assert seen[0].url.params["sysparm_query"] == "number=INC0010001"
     assert seen[0].url.params["sysparm_limit"] == "1"
+    assert "description" in seen[0].url.params["sysparm_fields"].split(",")
     assert ticket is not None
     assert ticket.version == "4"
     empty, _ = _backend(lambda r: httpx.Response(200, json={"result": []}))

@@ -53,10 +53,12 @@ flowchart LR
 
 | Tool | Kind | What it does |
 |---|---|---|
-| `search_tickets` | read | Tickets matching words in the short description, limited to the user's assignment groups |
-| `get_ticket` | read | One ticket by number, if the user is scoped to it |
+| `search_tickets` | read | Summaries of tickets matching words in the short description, limited to the user's assignment groups. No descriptions |
+| `get_ticket` | read | One ticket by number, with its description, if the user is scoped to it |
 | `search_knowledge` | read | Published knowledge articles by title |
 | `update_ticket` | write | `dry_run` previews a work note or state change and writes nothing. `commit` applies it, given the operator's token |
+
+A user is shown only the tools in their scope. A call to one they were not shown is still refused and audited.
 
 The write path, step by step:
 
@@ -206,6 +208,19 @@ Five more cover the tool list and its annotations, a second user trying to commi
 
 **Arguments are hashed in the audit log, not stored.** Ticket text and work notes can contain personal data. The log proves which call was made without becoming a second copy of the data.
 
+**Search returns summaries.** A ticket's description is the longest field and the one strangers write freely. Leaving it out of search results saves most of the context a search used, and an instruction hidden in a description reaches the model only if it opens that ticket. Titles are still untrusted text.
+
+**Results are sent once, as compact JSON.** The specification suggests sending structured content and a text copy of it [1]. These tools had no useful output schema, so the structured copy added size and nothing else. A client that reads only structured content would need it back.
+
+| What the model may be sent | Before | After |
+|---|---:|---:|
+| Tool definitions, user with the write tool | 653 | 583 |
+| Tool definitions, read-only user | 653 | 269 |
+| Search returning ten tickets, text | 3,800 | 343 |
+| The same search, structured copy | 3,573 | none |
+
+Tokens counted with OpenAI's `o200k_base` tokenizer, on synthetic tickets with descriptions of about 1,100 characters; other models count differently, and shorter descriptions save less. Whether a client forwards both copies to its model is up to the client. `tests/test_context.py` holds a size budget so this does not grow back unnoticed.
+
 **One SQLite file holds pending changes and the audit log.** Two processes write to it (the server and the approve command). SQLite transactions make "append the next entry" and "use this approval once" atomic across both.
 
 **No elicitation, yet.** MCP lets a server ask the user for input through the client during a tool call [1]. That is the protocol's own route to a confirmation prompt, and it depends on the client implementing it and showing it to a human. The terminal approval works with any client and keeps the approval out of the model's context entirely.
@@ -225,7 +240,7 @@ Full plan: [docs/SCALING.md](docs/SCALING.md).
 
 ## Tests and verification
 
-`make check` runs more than 120 tests with branch coverage reported (99% at the time of writing) and a 90% floor enforced.
+`make check` runs more than 125 tests with branch coverage reported (99% at the time of writing) and a 90% floor enforced.
 
 - **Agent-level tests** through a real MCP client, listed above.
 - **A real server process.** One test starts `ticket-mcp serve`, connects over stdio, calls a tool, and reads the audit entry it produced.
@@ -233,6 +248,7 @@ Full plan: [docs/SCALING.md](docs/SCALING.md).
 - **Audit chain tests** that edit, relabel and delete entries directly in the database, the newest ones included, and assert the break is found.
 - **Regression tests** (`tests/test_regressions.py`) for a forged approval screen, a search that revealed hidden tickets, and a write with no record.
 - **ServiceNow contract tests** pinning each request (path, encoded query, fields, authentication) and each failure path, and asserting that no error carries a credential.
+- **Context budget tests** on the size of the tool list and of a search result.
 - **Property tests** for input validation and change fingerprints.
 - **A repository check** for key-shaped strings, real-looking instance addresses, and values in `.env.example`.
 

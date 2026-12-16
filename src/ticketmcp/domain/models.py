@@ -11,7 +11,10 @@ TOOLS: tuple[str, ...] = (*READ_TOOLS, WRITE_TOOL)
 
 @dataclass(frozen=True, slots=True)
 class Ticket:
-    """One ticket. ``version`` changes whenever the ticket changes in the backend."""
+    """One ticket. ``version`` changes whenever the ticket changes in the backend.
+
+    ``description`` may be empty in search results, which do not use it.
+    """
 
     number: str
     sys_id: str
