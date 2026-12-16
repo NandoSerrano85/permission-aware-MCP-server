@@ -122,16 +122,18 @@ class TicketService:
         self._enter("search_tickets", arguments)
         term = self._guarded("search_tickets", arguments, lambda: sanitize.search_term(text))
         size = self._guarded("search_tickets", arguments, lambda: sanitize.limit(limit))
+        # The backend filters by group before it applies the limit. Filtering only here
+        # would let the length of the result reveal tickets outside the scope.
+        groups = self._policy.groups(self._user)
         found = self._guarded(
-            "search_tickets", arguments, lambda: self._backend.search_tickets(term, size)
+            "search_tickets", arguments, lambda: self._backend.search_tickets(term, size, groups)
         )
+        # Checked again here, in case a backend ignores the filter.
         visible = [t for t in found if self._policy.check_ticket(self._user, t) is None]
-        self._audit(
-            "search_tickets",
-            arguments,
-            "allowed",
-            f"{len(visible)} returned, {len(found) - len(visible)} withheld by scope",
-        )
+        detail = f"{len(visible)} returned"
+        if len(found) > len(visible):
+            detail += f", {len(found) - len(visible)} dropped: backend ignored the group filter"
+        self._audit("search_tickets", arguments, "allowed", detail)
         return {"handling": HANDLING, "tickets": [_ticket_view(t) for t in visible]}
 
     def _scoped_ticket(self, tool: str, arguments: Mapping[str, Any], number: str) -> Ticket:
@@ -193,6 +195,8 @@ class TicketService:
         note = None
         if work_note is not None:
             note = self._guarded("update_ticket", arguments, lambda: sanitize.work_note(work_note))
+        if state is not None:
+            self._guarded("update_ticket", arguments, lambda: sanitize.state_name(state))
         change = Change(work_note=note, state=state)
         reason = self._policy.check_change(self._user, change)
         if reason:
@@ -271,6 +275,14 @@ class TicketService:
                 "change was already committed (lost a race)",
                 "refused",
             )
+        # Recorded before the write. If this fails, nothing is written. If the process dies
+        # or the log fails after the write, this line remains as the evidence.
+        self._audit(
+            "update_ticket",
+            arguments,
+            "committing",
+            f"{change_id} on {ticket.number}: write starting, approved by {pending.approved_by}",
+        )
         updated = self._guarded(
             "update_ticket", arguments, lambda: self._backend.update_ticket(ticket, pending.change)
         )

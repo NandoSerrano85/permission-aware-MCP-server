@@ -7,6 +7,7 @@ a stand-in: passing against it says nothing about a real ServiceNow instance.
 from __future__ import annotations
 
 import json
+from collections.abc import Sequence
 from dataclasses import replace
 from pathlib import Path
 
@@ -32,10 +33,14 @@ class FakeBackend:
         if self.fail_with:
             raise BackendError(self.fail_with)
 
-    def search_tickets(self, text: str, limit: int) -> list[Ticket]:
+    def search_tickets(self, text: str, limit: int, groups: Sequence[str]) -> list[Ticket]:
         self._check()
         needle = text.lower()
-        hits = [t for t in self._tickets.values() if needle in t.short_description.lower()]
+        hits = [
+            t
+            for t in self._tickets.values()
+            if needle in t.short_description.lower() and t.assignment_group in groups
+        ]
         return hits[:limit]
 
     def get_ticket(self, number: str) -> Ticket | None:

@@ -66,7 +66,7 @@ This is the on-behalf-of flow the project brief left as a next step.
 **Unlocked by:** more than one server process.
 
 - Pending changes move to a shared database. The single-use claim is already one conditional `UPDATE`, which carries over unchanged.
-- Audit entries are shipped to append-only storage as they are written, with the chain head published on a schedule so a truncated log is detectable.
+- Audit entries are shipped to append-only storage as they are written, with the chain head published on a schedule so a rewritten log is detectable without an operator keeping it by hand.
 - Rate limits move from per-process memory to a shared counter keyed by user.
 - Scopes come from the identity provider's groups, not a file on the server's disk.
 

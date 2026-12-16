@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Sequence
 from typing import Protocol
 
-from ticketmcp.domain.models import Article, AuditEntry, Change, PendingChange, Ticket
+from ticketmcp.domain.models import Article, AuditEntry, AuditHead, Change, PendingChange, Ticket
 
 
 class BackendError(RuntimeError):
@@ -15,7 +15,13 @@ class BackendError(RuntimeError):
 class TicketBackend(Protocol):
     """A ticketing system. Implementations raise ``BackendError`` on failure."""
 
-    def search_tickets(self, text: str, limit: int) -> list[Ticket]: ...
+    def search_tickets(self, text: str, limit: int, groups: Sequence[str]) -> list[Ticket]:
+        """At most ``limit`` matches, all from ``groups``.
+
+        The group filter must apply before the limit. If tickets the caller may not see
+        used up places in the result, its length would reveal that they exist.
+        """
+        ...
 
     def get_ticket(self, number: str) -> Ticket | None: ...
 
@@ -51,3 +57,7 @@ class StateStore(Protocol):
     ) -> AuditEntry: ...
 
     def audit_entries(self, session: str | None = None) -> Sequence[AuditEntry]: ...
+
+    def audit_snapshot(self) -> tuple[Sequence[AuditEntry], AuditHead | None]:
+        """Every entry and the recorded head, read at one instant."""
+        ...

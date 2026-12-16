@@ -2,7 +2,8 @@
 
 Arguments are hashed, not stored, because ticket text and work notes can hold personal
 data. Each entry's hash covers the entry before it, so editing or deleting a line
-breaks every hash after it.
+breaks every hash after it. Deleting the newest lines leaves nothing after them to
+break, so the newest entry is also recorded separately, as the head.
 """
 
 from __future__ import annotations
@@ -12,7 +13,7 @@ import json
 from collections.abc import Mapping, Sequence
 from typing import Any
 
-from ticketmcp.domain.models import AuditEntry
+from ticketmcp.domain.models import AuditEntry, AuditHead
 
 GENESIS = "0" * 64
 
@@ -71,3 +72,15 @@ def first_broken_link(entries: Sequence[AuditEntry]) -> int | None:
         prev_hash = entry.entry_hash
         expected_seq += 1
     return None
+
+
+def first_problem(entries: Sequence[AuditEntry], head: AuditHead | None) -> int | None:
+    """Like ``first_broken_link``, and also checks that the log ends where it should.
+
+    Returns the ``seq`` of the first bad or missing entry, or ``None``.
+    """
+    broken = first_broken_link(entries)
+    if broken is not None:
+        return broken
+    last = AuditHead(entries[-1].seq, entries[-1].entry_hash) if entries else AuditHead(0, GENESIS)
+    return None if head == last else last.seq + 1

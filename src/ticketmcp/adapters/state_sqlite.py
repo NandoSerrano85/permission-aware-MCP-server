@@ -8,10 +8,12 @@ SQLite is used because two processes write here: the MCP server and the operator
 from __future__ import annotations
 
 import sqlite3
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 
 from ticketmcp.domain.audit import GENESIS, chain_hash
-from ticketmcp.domain.models import AuditEntry, Change, PendingChange
+from ticketmcp.domain.models import AuditEntry, AuditHead, Change, PendingChange
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS pending (
@@ -25,7 +27,11 @@ CREATE TABLE IF NOT EXISTS audit (
     tool TEXT NOT NULL, args_hash TEXT NOT NULL, outcome TEXT NOT NULL, detail TEXT NOT NULL,
     prev_hash TEXT NOT NULL, entry_hash TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS audit_head (
+    id INTEGER PRIMARY KEY CHECK (id = 1), seq INTEGER NOT NULL, entry_hash TEXT NOT NULL
+);
 """
+_VERSION = 1  # files written before the head was recorded have version 0
 
 
 class SqliteState:
@@ -36,6 +42,33 @@ class SqliteState:
         # isolation_level=None: transactions are opened explicitly with BEGIN IMMEDIATE.
         self._db = sqlite3.connect(path, timeout=10, isolation_level=None, check_same_thread=False)
         self._db.executescript(_SCHEMA)
+        if self._version() < _VERSION:
+            self._record_first_head()
+
+    def _version(self) -> int:
+        return int(self._db.execute("PRAGMA user_version").fetchone()[0])
+
+    def _record_first_head(self) -> None:
+        """Give a new or older file its head. Runs once per file: after that, a missing
+        head is a sign of tampering and is never quietly recreated."""
+        with self._transaction():
+            if self._version() >= _VERSION:  # another process got here first
+                return
+            last = self._db.execute(
+                "SELECT seq, entry_hash FROM audit ORDER BY seq DESC LIMIT 1"
+            ).fetchone()
+            self._db.execute("INSERT INTO audit_head VALUES (1, ?, ?)", last or (0, GENESIS))
+            self._db.execute(f"PRAGMA user_version = {_VERSION}")
+
+    @contextmanager
+    def _transaction(self) -> Iterator[None]:
+        self._db.execute("BEGIN IMMEDIATE")
+        try:
+            yield
+        except BaseException:
+            self._db.execute("ROLLBACK")
+            raise
+        self._db.execute("COMMIT")
 
     def close(self) -> None:
         self._db.close()
@@ -112,14 +145,16 @@ class SqliteState:
         outcome: str,
         detail: str,
     ) -> AuditEntry:
-        """Append one entry, chained to the last, inside a write transaction."""
-        self._db.execute("BEGIN IMMEDIATE")
-        try:
-            last = self._db.execute(
-                "SELECT seq, entry_hash FROM audit ORDER BY seq DESC LIMIT 1"
-            ).fetchone()
-            seq = (last[0] + 1) if last else 1
-            prev_hash = last[1] if last else GENESIS
+        """Append one entry, chained to the recorded head, inside a write transaction.
+
+        Chaining to the head and not to the last line means that appending after the
+        newest lines were deleted leaves a visible gap instead of covering it.
+        """
+        with self._transaction():
+            head = self._head()
+            if head is None:
+                raise sqlite3.IntegrityError("the audit log's head is missing")
+            seq, prev_hash = head.seq + 1, head.entry_hash
             entry_hash = chain_hash(
                 prev_hash, seq, at, session, user, tool, args_hash, outcome, detail
             )
@@ -127,10 +162,7 @@ class SqliteState:
                 "INSERT INTO audit VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (seq, at, session, user, tool, args_hash, outcome, detail, prev_hash, entry_hash),
             )
-            self._db.execute("COMMIT")
-        except BaseException:
-            self._db.execute("ROLLBACK")
-            raise
+            self._db.execute("UPDATE audit_head SET seq = ?, entry_hash = ?", (seq, entry_hash))
         return AuditEntry(
             seq, at, session, user, tool, args_hash, outcome, detail, prev_hash, entry_hash
         )
@@ -143,3 +175,11 @@ class SqliteState:
                 "SELECT * FROM audit WHERE session = ? ORDER BY seq", (session,)
             ).fetchall()
         return [AuditEntry(*row) for row in rows]
+
+    def _head(self) -> AuditHead | None:
+        row = self._db.execute("SELECT seq, entry_hash FROM audit_head").fetchone()
+        return AuditHead(*row) if row else None
+
+    def audit_snapshot(self) -> tuple[list[AuditEntry], AuditHead | None]:
+        with self._transaction():
+            return self.audit_entries(), self._head()

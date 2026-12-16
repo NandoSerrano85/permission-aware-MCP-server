@@ -17,12 +17,18 @@ from __future__ import annotations
 
 import os
 import sys
+import tomllib
+from pathlib import Path
 
 from ticketmcp.adapters.servicenow import ServiceNowBackend
+from ticketmcp.domain.scopes import parse_policy
 from ticketmcp.ports import BackendError
 
 
 def main() -> int:
+    scopes = Path(os.environ.get("TICKET_MCP_SCOPES", "config/scopes.toml"))
+    policy = parse_policy(tomllib.loads(scopes.read_text(encoding="utf-8")))
+    groups = sorted({group for user in policy.users for group in policy.groups(user)})
     try:
         backend = ServiceNowBackend(
             os.environ.get("SERVICENOW_INSTANCE_URL", ""),
@@ -34,8 +40,15 @@ def main() -> int:
         return 2
     failures = 0
     try:
-        tickets = backend.search_tickets("e", 5)
+        tickets = backend.search_tickets("e", 5, groups)
         print(f"search_tickets: {len(tickets)} returned")
+        # ServiceNow can ignore a condition it does not understand, so check the filter held.
+        outside = sum(t.assignment_group not in groups for t in tickets)
+        if not tickets:
+            print("  group filter: NOT CHECKED, no ticket in the groups your scope file lists")
+        else:
+            print(f"  group filter: {outside} of {len(tickets)} outside the scope file's groups")
+        failures += not tickets or outside > 0
         for field in ("number", "sys_id", "state", "assignment_group", "version"):
             filled = sum(bool(getattr(t, field)) for t in tickets)
             print(f"  {field}: filled in {filled} of {len(tickets)}")

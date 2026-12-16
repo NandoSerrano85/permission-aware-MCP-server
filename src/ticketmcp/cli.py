@@ -26,8 +26,9 @@ from pathlib import Path
 from ticketmcp.adapters.fake_backend import FakeBackend
 from ticketmcp.adapters.servicenow import ServiceNowBackend
 from ticketmcp.adapters.state_sqlite import SqliteState
-from ticketmcp.domain.audit import first_broken_link
+from ticketmcp.domain.audit import first_problem
 from ticketmcp.domain.models import AuditEntry
+from ticketmcp.domain.sanitize import visible
 from ticketmcp.domain.scopes import ScopeConfigError, ScopePolicy, parse_policy
 from ticketmcp.operator import ApprovalError, approve, describe
 from ticketmcp.ports import BackendError, TicketBackend
@@ -80,8 +81,9 @@ def format_entry(entry: AuditEntry) -> str:
     """One audit line for a terminal."""
     when = datetime.fromtimestamp(entry.at, UTC).strftime("%H:%M:%S")
     return (
-        f"{entry.seq:>3}  {when}  {entry.session:<12}  {entry.user:<8}  {entry.tool:<16}  "
-        f"{entry.outcome:<9}  args {entry.args_hash[:10]}  {entry.detail}"
+        f"{entry.seq:>3}  {when}  {visible(entry.session):<12}  {visible(entry.user):<8}  "
+        f"{entry.tool:<16}  {entry.outcome:<10}  args {entry.args_hash[:10]}  "
+        f"{visible(entry.detail)}"
     )
 
 
@@ -117,13 +119,26 @@ def _cmd_approve(args: argparse.Namespace) -> int:
     return EXIT_OK
 
 
+def _expected_head(text: str) -> tuple[int, str]:
+    seq, _, entry_hash = text.partition(":")
+    if not seq.isdecimal() or int(seq) < 1 or not entry_hash:
+        raise CliError("--expect-head must look like 12:<hash>, as printed by audit verify")
+    return int(seq), entry_hash
+
+
 def _cmd_audit(args: argparse.Namespace) -> int:
+    expected = _expected_head(args.expect_head) if args.expect_head else None
     with _state() as state:
-        everything = state.audit_entries()
-        broken = first_broken_link(everything)
+        everything, head = state.audit_snapshot()
+        broken = first_problem(everything, head)
         if args.action == "verify":
+            if expected and expected not in {(e.seq, e.entry_hash) for e in everything}:
+                print(f"AUDIT LOG BROKEN: it no longer contains entry {expected[0]} as recorded")
+                return EXIT_BROKEN
             if broken is None:
                 print(f"audit log intact: {len(everything)} entries, hash chain verified")
+                if everything:
+                    print(f"head {everything[-1].seq}:{everything[-1].entry_hash}")
                 return EXIT_OK
             print(f"AUDIT LOG BROKEN at entry {broken}: it was edited, removed or reordered")
             return EXIT_BROKEN
@@ -199,10 +214,10 @@ def _cmd_demo(args: argparse.Namespace) -> int:
         print("What happened\n")
         print("\n".join(lines))
         print("\nAudit log\n")
-        entries = state.audit_entries()
+        entries, head = state.audit_snapshot()
         for entry in entries:
             print(format_entry(entry))
-        broken = first_broken_link(entries)
+        broken = first_problem(entries, head)
     chain = "intact" if broken is None else f"BROKEN at {broken}"
     print(f"\nhash chain: {chain}, {len(entries)} entries")
     return EXIT_OK
@@ -222,6 +237,11 @@ def build_parser() -> argparse.ArgumentParser:
     audit = sub.add_parser("audit", help="show or verify the audit log")
     audit.add_argument("action", choices=["show", "verify"])
     audit.add_argument("--session", help="show one session only")
+    audit.add_argument(
+        "--expect-head",
+        metavar="SEQ:HASH",
+        help="verify: also require this head, recorded earlier and kept somewhere else",
+    )
     audit.set_defaults(handler=_cmd_audit)
     demo = sub.add_parser("demo", help="run one scripted session on synthetic tickets")
     demo.add_argument("--state", default="state/demo.sqlite")

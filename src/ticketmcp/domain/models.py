@@ -65,6 +65,14 @@ class PendingChange:
 
 
 @dataclass(frozen=True, slots=True)
+class AuditHead:
+    """The newest entry's number and hash, kept apart from the entries themselves."""
+
+    seq: int
+    entry_hash: str
+
+
+@dataclass(frozen=True, slots=True)
 class AuditEntry:
     """One line of the audit log. ``entry_hash`` chains it to the line before."""
 

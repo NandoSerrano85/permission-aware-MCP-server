@@ -11,6 +11,7 @@ appear in no log line, no error message and no ``repr``.
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -106,9 +107,16 @@ class ServiceNowBackend:
         )
         return [self._ticket(row) for row in rows]
 
-    def search_tickets(self, text: str, limit: int) -> list[Ticket]:
-        # `text` has passed sanitize.search_term, so it holds no "^" separator.
-        return self._incidents(f"short_descriptionLIKE{text}^ORDERBYDESCsys_updated_on", limit)
+    def search_tickets(self, text: str, limit: int, groups: Sequence[str]) -> list[Ticket]:
+        if not groups:
+            return []
+        # `text` has passed sanitize.search_term and `groups` come from the scope file,
+        # which refuses "^", so neither holds a separator. "^OR" binds to the condition
+        # before it: text AND (group OR group).
+        allowed = "^OR".join(f"assignment_group.name={group}" for group in groups)
+        return self._incidents(
+            f"short_descriptionLIKE{text}^{allowed}^ORDERBYDESCsys_updated_on", limit
+        )
 
     def get_ticket(self, number: str) -> Ticket | None:
         rows = self._incidents(f"number={number}", 1)
