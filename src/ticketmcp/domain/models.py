@@ -1,0 +1,80 @@
+"""Value objects shared by the service, the backends and the state store."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+READ_TOOLS: tuple[str, ...] = ("search_tickets", "get_ticket", "search_knowledge")
+WRITE_TOOL = "update_ticket"
+TOOLS: tuple[str, ...] = (*READ_TOOLS, WRITE_TOOL)
+
+
+@dataclass(frozen=True, slots=True)
+class Ticket:
+    """One ticket. ``version`` changes whenever the ticket changes in the backend."""
+
+    number: str
+    sys_id: str
+    short_description: str
+    description: str
+    state: str
+    assignment_group: str
+    priority: str
+    version: str
+
+
+@dataclass(frozen=True, slots=True)
+class Article:
+    """One knowledge-base article."""
+
+    number: str
+    title: str
+    text: str
+
+
+@dataclass(frozen=True, slots=True)
+class Change:
+    """A requested write: a work note, a new state, or both."""
+
+    work_note: str | None = None
+    state: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class PendingChange:
+    """A previewed change waiting for an operator's approval.
+
+    ``fingerprint`` binds the approval to this exact user, ticket, ticket version and
+    change. ``token_hash`` is empty until an operator approves; the token itself is
+    never stored.
+    """
+
+    change_id: str
+    user: str
+    ticket_number: str
+    ticket_sys_id: str
+    ticket_version: str
+    change: Change
+    fingerprint: str
+    created_at: float
+    expires_at: float
+    token_hash: str | None = None
+    token_expires_at: float | None = None
+    approved_by: str | None = None
+    used_at: float | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class AuditEntry:
+    """One line of the audit log. ``entry_hash`` chains it to the line before."""
+
+    seq: int
+    at: float
+    session: str
+    user: str
+    tool: str
+    args_hash: str
+    outcome: str
+    detail: str
+    prev_hash: str
+    entry_hash: str

@@ -1,0 +1,16 @@
+.venv/
+__pycache__/
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.hypothesis/
+.coverage
+build/
+dist/
+# Local state: pending changes, approval-token hashes and the audit log.
+state/
+# Credentials are read from the environment. Never commit an env file.
+.env
+.env.*
+!.env.example

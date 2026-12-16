@@ -1,0 +1,145 @@
+"""Pending changes and the audit log in one SQLite file.
+
+SQLite is used because two processes write here: the MCP server and the operator's
+``ticket-mcp approve`` command. Its transactions make "append the next audit entry" and
+"use this approval exactly once" atomic across both.
+"""
+
+from __future__ import annotations
+
+import sqlite3
+from pathlib import Path
+
+from ticketmcp.domain.audit import GENESIS, chain_hash
+from ticketmcp.domain.models import AuditEntry, Change, PendingChange
+
+_SCHEMA = """
+CREATE TABLE IF NOT EXISTS pending (
+    change_id TEXT PRIMARY KEY, user TEXT NOT NULL, ticket_number TEXT NOT NULL,
+    ticket_sys_id TEXT NOT NULL, ticket_version TEXT NOT NULL, work_note TEXT, state TEXT,
+    fingerprint TEXT NOT NULL, created_at REAL NOT NULL, expires_at REAL NOT NULL,
+    token_hash TEXT, token_expires_at REAL, approved_by TEXT, used_at REAL
+);
+CREATE TABLE IF NOT EXISTS audit (
+    seq INTEGER PRIMARY KEY, at REAL NOT NULL, session TEXT NOT NULL, user TEXT NOT NULL,
+    tool TEXT NOT NULL, args_hash TEXT NOT NULL, outcome TEXT NOT NULL, detail TEXT NOT NULL,
+    prev_hash TEXT NOT NULL, entry_hash TEXT NOT NULL
+);
+"""
+
+
+class SqliteState:
+    """The state store. Every statement binds its values; none is built from input."""
+
+    def __init__(self, path: Path) -> None:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        # isolation_level=None: transactions are opened explicitly with BEGIN IMMEDIATE.
+        self._db = sqlite3.connect(path, timeout=10, isolation_level=None, check_same_thread=False)
+        self._db.executescript(_SCHEMA)
+
+    def close(self) -> None:
+        self._db.close()
+
+    def __enter__(self) -> SqliteState:
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        self.close()
+
+    def add_pending(self, pending: PendingChange) -> None:
+        self._db.execute(
+            "INSERT INTO pending VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL, NULL)",
+            (
+                pending.change_id,
+                pending.user,
+                pending.ticket_number,
+                pending.ticket_sys_id,
+                pending.ticket_version,
+                pending.change.work_note,
+                pending.change.state,
+                pending.fingerprint,
+                pending.created_at,
+                pending.expires_at,
+            ),
+        )
+
+    def get_pending(self, change_id: str) -> PendingChange | None:
+        row = self._db.execute("SELECT * FROM pending WHERE change_id = ?", (change_id,)).fetchone()
+        if row is None:
+            return None
+        return PendingChange(
+            change_id=row[0],
+            user=row[1],
+            ticket_number=row[2],
+            ticket_sys_id=row[3],
+            ticket_version=row[4],
+            change=Change(work_note=row[5], state=row[6]),
+            fingerprint=row[7],
+            created_at=row[8],
+            expires_at=row[9],
+            token_hash=row[10],
+            token_expires_at=row[11],
+            approved_by=row[12],
+            used_at=row[13],
+        )
+
+    def approve(
+        self, change_id: str, token_hash: str, token_expires_at: float, approved_by: str
+    ) -> bool:
+        """Attach an approval. False if the change is unknown, used or already approved."""
+        cursor = self._db.execute(
+            "UPDATE pending SET token_hash = ?, token_expires_at = ?, approved_by = ? "
+            "WHERE change_id = ? AND used_at IS NULL AND token_hash IS NULL",
+            (token_hash, token_expires_at, approved_by, change_id),
+        )
+        return cursor.rowcount == 1
+
+    def mark_used(self, change_id: str, at: float) -> bool:
+        """Claim the change for one commit. The WHERE clause makes this single-use."""
+        cursor = self._db.execute(
+            "UPDATE pending SET used_at = ? WHERE change_id = ? AND used_at IS NULL",
+            (at, change_id),
+        )
+        return cursor.rowcount == 1
+
+    def append_audit(
+        self,
+        at: float,
+        session: str,
+        user: str,
+        tool: str,
+        args_hash: str,
+        outcome: str,
+        detail: str,
+    ) -> AuditEntry:
+        """Append one entry, chained to the last, inside a write transaction."""
+        self._db.execute("BEGIN IMMEDIATE")
+        try:
+            last = self._db.execute(
+                "SELECT seq, entry_hash FROM audit ORDER BY seq DESC LIMIT 1"
+            ).fetchone()
+            seq = (last[0] + 1) if last else 1
+            prev_hash = last[1] if last else GENESIS
+            entry_hash = chain_hash(
+                prev_hash, seq, at, session, user, tool, args_hash, outcome, detail
+            )
+            self._db.execute(
+                "INSERT INTO audit VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (seq, at, session, user, tool, args_hash, outcome, detail, prev_hash, entry_hash),
+            )
+            self._db.execute("COMMIT")
+        except BaseException:
+            self._db.execute("ROLLBACK")
+            raise
+        return AuditEntry(
+            seq, at, session, user, tool, args_hash, outcome, detail, prev_hash, entry_hash
+        )
+
+    def audit_entries(self, session: str | None = None) -> list[AuditEntry]:
+        if session is None:
+            rows = self._db.execute("SELECT * FROM audit ORDER BY seq").fetchall()
+        else:
+            rows = self._db.execute(
+                "SELECT * FROM audit WHERE session = ? ORDER BY seq", (session,)
+            ).fetchall()
+        return [AuditEntry(*row) for row in rows]

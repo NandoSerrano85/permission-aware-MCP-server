@@ -1,0 +1,116 @@
+"""The scope allowlist. Default deny: anything not listed for a user is refused.
+
+This layer narrows what an agent may do on a user's behalf. It sits in front of the
+ticketing system's own access rules and does not replace them.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Mapping
+from dataclasses import dataclass
+from typing import Any
+
+from ticketmcp.domain.models import TOOLS, Change, Ticket
+
+
+class ScopeConfigError(ValueError):
+    """The scope file is malformed or names an unknown tool."""
+
+
+@dataclass(frozen=True, slots=True)
+class UserScope:
+    """What one user may do."""
+
+    tools: frozenset[str]
+    assignment_groups: frozenset[str]
+    may_add_work_notes: bool
+    may_set_states: frozenset[str]
+
+
+@dataclass(frozen=True, slots=True)
+class Limits:
+    """Rate and lifetime limits."""
+
+    calls_per_minute: int = 60
+    pending_change_minutes: int = 10
+    approval_token_minutes: int = 5
+
+
+@dataclass(frozen=True, slots=True)
+class ScopePolicy:
+    """Every user's scope. Each check returns ``None`` when allowed, else the reason."""
+
+    users: Mapping[str, UserScope]
+    limits: Limits = Limits()
+
+    def check_tool(self, user: str, tool: str) -> str | None:
+        """May this user call this tool at all?"""
+        scope = self.users.get(user)
+        if scope is None:
+            return f"user '{user}' has no scope"
+        if tool not in scope.tools:
+            return f"tool '{tool}' is not in the scope of user '{user}'"
+        return None
+
+    def check_ticket(self, user: str, ticket: Ticket) -> str | None:
+        """May this user see this ticket?"""
+        scope = self.users.get(user)
+        if scope is None:
+            return f"user '{user}' has no scope"
+        if ticket.assignment_group not in scope.assignment_groups:
+            return (
+                f"ticket {ticket.number} belongs to group '{ticket.assignment_group}', "
+                f"outside the scope of user '{user}'"
+            )
+        return None
+
+    def check_change(self, user: str, change: Change) -> str | None:
+        """May this user request this change?"""
+        scope = self.users.get(user)
+        if scope is None:
+            return f"user '{user}' has no scope"
+        if change.work_note is not None and not scope.may_add_work_notes:
+            return f"user '{user}' may not add work notes"
+        if change.state is not None and change.state not in scope.may_set_states:
+            return f"user '{user}' may not set state '{change.state}'"
+        return None
+
+
+def parse_policy(raw: Mapping[str, Any]) -> ScopePolicy:
+    """Build a policy from parsed TOML.
+
+    Raises:
+        ScopeConfigError: on an unknown tool, a wrong type, or a non-positive limit.
+    """
+    users: dict[str, UserScope] = {}
+    for name, section in dict(raw.get("users", {})).items():
+        if not isinstance(section, Mapping):
+            raise ScopeConfigError(f"users.{name} must be a table")
+        tools = section.get("tools", [])
+        groups = section.get("assignment_groups", [])
+        states = section.get("may_set_states", [])
+        for label, value in (
+            ("tools", tools),
+            ("assignment_groups", groups),
+            ("may_set_states", states),
+        ):
+            if not isinstance(value, list) or not all(isinstance(item, str) for item in value):
+                raise ScopeConfigError(f"users.{name}.{label} must be a list of strings")
+        unknown = sorted(set(tools) - set(TOOLS))
+        if unknown:
+            raise ScopeConfigError(f"users.{name}.tools names unknown tools: {unknown}")
+        notes = section.get("may_add_work_notes", False)
+        if not isinstance(notes, bool):
+            raise ScopeConfigError(f"users.{name}.may_add_work_notes must be true or false")
+        users[name] = UserScope(frozenset(tools), frozenset(groups), notes, frozenset(states))
+    limits_raw = dict(raw.get("limits", {}))
+    for key, value in limits_raw.items():
+        if (
+            key not in Limits.__dataclass_fields__
+            or isinstance(value, bool)
+            or not isinstance(value, int)
+        ):
+            raise ScopeConfigError(f"limits.{key} is not a known whole-number limit")
+        if value <= 0:
+            raise ScopeConfigError(f"limits.{key} must be positive")
+    return ScopePolicy(users=users, limits=Limits(**limits_raw))

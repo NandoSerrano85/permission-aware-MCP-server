@@ -1,0 +1,283 @@
+"""The four operations, with every control applied in one place.
+
+Order of checks on every call: rate limit, tool scope, input validation, the backend
+call, record-level scope, then the audit entry. Nothing reaches the backend before the
+first three pass, and every outcome (allowed, denied, refused, error) is audited.
+
+The service knows nothing about MCP. ``server.py`` is a thin layer over it.
+"""
+
+from __future__ import annotations
+
+import secrets
+import time
+from collections import deque
+from collections.abc import Callable, Mapping
+from typing import Any
+
+from ticketmcp.domain import sanitize
+from ticketmcp.domain.approvals import TOKEN_REFUSED, commit_refusal, fingerprint
+from ticketmcp.domain.audit import hash_arguments
+from ticketmcp.domain.models import Change, PendingChange, Ticket
+from ticketmcp.domain.sanitize import HANDLING, InvalidInput, clean_text
+from ticketmcp.domain.scopes import ScopePolicy
+from ticketmcp.ports import BackendError, StateStore, TicketBackend
+
+# The same words for "does not exist" and "outside your scope", so a caller cannot
+# probe for the existence of tickets it may not see. The audit log records which it was.
+NOT_FOUND = "ticket not found, or outside your scope"
+
+
+class Denied(Exception):  # noqa: N818
+    """The call was refused. The message is safe to show to the model."""
+
+
+def _ticket_view(ticket: Ticket) -> dict[str, str]:
+    return {
+        "number": ticket.number,
+        "short_description": clean_text(ticket.short_description),
+        "description": clean_text(ticket.description),
+        "state": ticket.state,
+        "assignment_group": ticket.assignment_group,
+        "priority": ticket.priority,
+    }
+
+
+class TicketService:
+    """Scoped reads and approved writes for one user in one server session."""
+
+    def __init__(
+        self,
+        backend: TicketBackend,
+        policy: ScopePolicy,
+        state: StateStore,
+        user: str,
+        clock: Callable[[], float] = time.time,
+        session: str | None = None,
+    ) -> None:
+        self._backend = backend
+        self._policy = policy
+        self._state = state
+        self._user = user
+        self._clock = clock
+        self.session = session or secrets.token_hex(6)
+        self._calls: deque[float] = deque()
+
+    # --- shared plumbing ---------------------------------------------------------
+
+    def _audit(self, tool: str, arguments: Mapping[str, Any], outcome: str, detail: str) -> None:
+        self._state.append_audit(
+            self._clock(),
+            self.session,
+            self._user,
+            tool,
+            hash_arguments(arguments),
+            outcome,
+            detail,
+        )
+
+    def _deny(
+        self,
+        tool: str,
+        arguments: Mapping[str, Any],
+        message: str,
+        detail: str,
+        outcome: str = "denied",
+    ) -> Denied:
+        self._audit(tool, arguments, outcome, detail)
+        return Denied(message)
+
+    def _enter(self, tool: str, arguments: Mapping[str, Any]) -> None:
+        """Rate limit, then tool scope. Raises ``Denied`` and audits on either failure."""
+        now = self._clock()
+        while self._calls and now - self._calls[0] >= 60:
+            self._calls.popleft()
+        if len(self._calls) >= self._policy.limits.calls_per_minute:
+            raise self._deny(
+                tool, arguments, "rate limit reached; try again in a minute", "rate limit exceeded"
+            )
+        self._calls.append(now)
+        reason = self._policy.check_tool(self._user, tool)
+        if reason:
+            raise self._deny(tool, arguments, f"not permitted: {reason}", reason)
+
+    def _guarded(self, tool: str, arguments: Mapping[str, Any], call: Callable[[], Any]) -> Any:
+        """Run a validation or backend step, turning failures into audited denials."""
+        try:
+            return call()
+        except InvalidInput as exc:
+            raise self._deny(
+                tool, arguments, f"invalid input: {exc}", f"invalid input: {exc}"
+            ) from None
+        except BackendError as exc:
+            raise self._deny(
+                tool, arguments, f"ticketing system error: {exc}", str(exc), "error"
+            ) from None
+
+    # --- read tools --------------------------------------------------------------
+
+    def search_tickets(self, text: str, limit: int = 10) -> dict[str, Any]:
+        """Search tickets by short description. Tickets outside scope are left out."""
+        arguments = {"text": text, "limit": limit}
+        self._enter("search_tickets", arguments)
+        term = self._guarded("search_tickets", arguments, lambda: sanitize.search_term(text))
+        size = self._guarded("search_tickets", arguments, lambda: sanitize.limit(limit))
+        found = self._guarded(
+            "search_tickets", arguments, lambda: self._backend.search_tickets(term, size)
+        )
+        visible = [t for t in found if self._policy.check_ticket(self._user, t) is None]
+        self._audit(
+            "search_tickets",
+            arguments,
+            "allowed",
+            f"{len(visible)} returned, {len(found) - len(visible)} withheld by scope",
+        )
+        return {"handling": HANDLING, "tickets": [_ticket_view(t) for t in visible]}
+
+    def _scoped_ticket(self, tool: str, arguments: Mapping[str, Any], number: str) -> Ticket:
+        valid = self._guarded(tool, arguments, lambda: sanitize.ticket_number(number))
+        ticket: Ticket | None = self._guarded(
+            tool, arguments, lambda: self._backend.get_ticket(valid)
+        )
+        if ticket is None:
+            raise self._deny(tool, arguments, NOT_FOUND, f"ticket {valid} does not exist")
+        reason = self._policy.check_ticket(self._user, ticket)
+        if reason:
+            raise self._deny(tool, arguments, NOT_FOUND, reason)
+        return ticket
+
+    def get_ticket(self, number: str) -> dict[str, Any]:
+        """Read one ticket the user is scoped to."""
+        arguments = {"number": number}
+        self._enter("get_ticket", arguments)
+        ticket = self._scoped_ticket("get_ticket", arguments, number)
+        self._audit("get_ticket", arguments, "allowed", f"read {ticket.number}")
+        return {"handling": HANDLING, "ticket": _ticket_view(ticket)}
+
+    def search_knowledge(self, text: str, limit: int = 5) -> dict[str, Any]:
+        """Search published knowledge articles by title."""
+        arguments = {"text": text, "limit": limit}
+        self._enter("search_knowledge", arguments)
+        term = self._guarded("search_knowledge", arguments, lambda: sanitize.search_term(text))
+        size = self._guarded("search_knowledge", arguments, lambda: sanitize.limit(limit))
+        found = self._guarded(
+            "search_knowledge", arguments, lambda: self._backend.search_knowledge(term, size)
+        )
+        self._audit("search_knowledge", arguments, "allowed", f"{len(found)} returned")
+        return {
+            "handling": HANDLING,
+            "articles": [
+                {"number": a.number, "title": clean_text(a.title), "text": clean_text(a.text)}
+                for a in found
+            ],
+        }
+
+    # --- the guarded write -------------------------------------------------------
+
+    def preview_change(
+        self, number: str, work_note: str | None, state: str | None
+    ) -> dict[str, Any]:
+        """Dry run: validate and scope-check a change, store it, return a preview.
+
+        No approval token is returned. An operator mints one out of band.
+        """
+        arguments = {"mode": "dry_run", "number": number, "work_note": work_note, "state": state}
+        self._enter("update_ticket", arguments)
+        if work_note is None and state is None:
+            raise self._deny(
+                "update_ticket",
+                arguments,
+                "invalid input: give a work note, a state, or both",
+                "invalid input: empty change",
+            )
+        note = None
+        if work_note is not None:
+            note = self._guarded("update_ticket", arguments, lambda: sanitize.work_note(work_note))
+        change = Change(work_note=note, state=state)
+        reason = self._policy.check_change(self._user, change)
+        if reason:
+            raise self._deny("update_ticket", arguments, f"not permitted: {reason}", reason)
+        ticket = self._scoped_ticket("update_ticket", arguments, number)
+        now = self._clock()
+        pending = PendingChange(
+            change_id="chg_" + secrets.token_urlsafe(12),
+            user=self._user,
+            ticket_number=ticket.number,
+            ticket_sys_id=ticket.sys_id,
+            ticket_version=ticket.version,
+            change=change,
+            fingerprint=fingerprint(self._user, ticket.number, ticket.version, change),
+            created_at=now,
+            expires_at=now + self._policy.limits.pending_change_minutes * 60,
+        )
+        self._state.add_pending(pending)
+        self._audit(
+            "update_ticket",
+            arguments,
+            "previewed",
+            f"{pending.change_id} on {ticket.number}: nothing written",
+        )
+        return {
+            "change_id": pending.change_id,
+            "written": False,
+            "preview": {
+                "ticket": ticket.number,
+                "state_now": ticket.state,
+                "state_after": state if state is not None else ticket.state,
+                "work_note_to_add": note,
+            },
+            "expires_in_minutes": self._policy.limits.pending_change_minutes,
+            "next_step": (
+                "Nothing has been written. A human operator must approve this change in a "
+                f"terminal with: ticket-mcp approve {pending.change_id}. The approval token is "
+                "shown to the operator only. Ask the user for it; do not guess it."
+            ),
+        }
+
+    def commit_change(self, change_id: str, approval_token: str) -> dict[str, Any]:
+        """Apply a previewed change, if an operator approved exactly that change."""
+        # The token is deliberately left out of the audited arguments.
+        arguments = {"mode": "commit", "change_id": change_id}
+        self._enter("update_ticket", arguments)
+        now = self._clock()
+        pending = self._state.get_pending(change_id)
+        refusal = commit_refusal(pending, self._user, approval_token, now)
+        if refusal:
+            raise self._deny(
+                "update_ticket", arguments, f"refused: {refusal[0]}", refusal[1], "refused"
+            )
+        assert pending is not None
+        ticket = self._scoped_ticket("update_ticket", arguments, pending.ticket_number)
+        # Scope is checked again: it may have been narrowed since the preview.
+        reason = self._policy.check_change(self._user, pending.change)
+        if reason:
+            raise self._deny("update_ticket", arguments, f"not permitted: {reason}", reason)
+        current = fingerprint(self._user, ticket.number, ticket.version, pending.change)
+        if current != pending.fingerprint:
+            raise self._deny(
+                "update_ticket",
+                arguments,
+                "refused: the ticket changed after the preview; request a new preview",
+                f"{ticket.number} changed since preview (stale approval)",
+                "refused",
+            )
+        # Claim the approval before writing, so it can never be used twice, even if
+        # two commits race or the write fails halfway.
+        if not self._state.mark_used(change_id, now):
+            raise self._deny(
+                "update_ticket",
+                arguments,
+                f"refused: {TOKEN_REFUSED}",
+                "change was already committed (lost a race)",
+                "refused",
+            )
+        updated = self._guarded(
+            "update_ticket", arguments, lambda: self._backend.update_ticket(ticket, pending.change)
+        )
+        self._audit(
+            "update_ticket",
+            arguments,
+            "committed",
+            f"{change_id} on {ticket.number}, approved by {pending.approved_by}",
+        )
+        return {"written": True, "ticket": _ticket_view(updated)}

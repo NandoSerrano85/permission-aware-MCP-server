@@ -1,0 +1,148 @@
+"""ServiceNow backend over the Table API.
+
+Built from the Table API reference: ``GET /api/now/table/{table}`` with
+``sysparm_query``, ``sysparm_fields``, ``sysparm_limit`` and ``sysparm_display_value``,
+and ``PATCH /api/now/table/{table}/{sys_id}``. It is tested against a stand-in HTTP
+transport, not a live instance; see the README for what that does and does not show.
+
+Credentials are passed in by the caller, which reads them from the environment. They
+appear in no log line, no error message and no ``repr``.
+"""
+
+from __future__ import annotations
+
+from typing import Any
+from urllib.parse import urlsplit
+
+import httpx
+
+from ticketmcp.domain.models import Article, Change, Ticket
+from ticketmcp.ports import BackendError
+
+_TICKET_FIELDS = (
+    "number,sys_id,short_description,description,state,assignment_group,priority,sys_mod_count"
+)
+_ARTICLE_FIELDS = "number,short_description,text"
+_ALLOWED_HOST_SUFFIXES = (".service-now.com", ".servicenow.com")
+
+
+def _text(value: Any) -> str:
+    # With sysparm_display_value=true a reference field arrives as {"display_value": ...}.
+    if isinstance(value, dict):
+        return str(value.get("display_value") or "")
+    return "" if value is None else str(value)
+
+
+class ServiceNowBackend:
+    """Read incidents and knowledge articles, and apply one approved change."""
+
+    def __init__(
+        self,
+        instance_url: str,
+        user: str,
+        password: str,
+        transport: httpx.BaseTransport | None = None,
+        timeout: float = 15.0,
+    ) -> None:
+        parts = urlsplit(instance_url)
+        host = parts.hostname or ""
+        # Refuse to send a password anywhere but a ServiceNow host over TLS.
+        if parts.scheme != "https" or not host.endswith(_ALLOWED_HOST_SUFFIXES):
+            raise BackendError("SERVICENOW_INSTANCE_URL must be an https ServiceNow address")
+        if not user or not password:
+            raise BackendError("SERVICENOW_USER and SERVICENOW_PASSWORD must both be set")
+        self._client = httpx.Client(
+            base_url=f"https://{host}",
+            auth=(user, password),
+            headers={"Accept": "application/json"},
+            timeout=timeout,
+            transport=transport,
+            follow_redirects=False,
+        )
+
+    def __repr__(self) -> str:
+        return "ServiceNowBackend(<instance and credentials hidden>)"
+
+    def close(self) -> None:
+        self._client.close()
+
+    def _request(self, method: str, path: str, **kwargs: Any) -> Any:
+        try:
+            response = self._client.request(method, path, **kwargs)
+        except httpx.HTTPError as exc:
+            raise BackendError(f"ticketing system unreachable ({type(exc).__name__})") from None
+        if response.status_code in (401, 403):
+            raise BackendError("ticketing system refused the service account's credentials or role")
+        if response.status_code >= 400:
+            raise BackendError(f"ticketing system returned HTTP {response.status_code}")
+        try:
+            return response.json()["result"]
+        except (ValueError, KeyError, TypeError):
+            raise BackendError("ticketing system returned an unexpected response") from None
+
+    @staticmethod
+    def _ticket(row: dict[str, Any]) -> Ticket:
+        return Ticket(
+            number=_text(row.get("number")),
+            sys_id=_text(row.get("sys_id")),
+            short_description=_text(row.get("short_description")),
+            description=_text(row.get("description")),
+            state=_text(row.get("state")),
+            assignment_group=_text(row.get("assignment_group")),
+            priority=_text(row.get("priority")),
+            version=_text(row.get("sys_mod_count")),
+        )
+
+    def _incidents(self, query: str, limit: int) -> list[Ticket]:
+        rows = self._request(
+            "GET",
+            "/api/now/table/incident",
+            params={
+                "sysparm_query": query,
+                "sysparm_fields": _TICKET_FIELDS,
+                "sysparm_limit": str(limit),
+                "sysparm_display_value": "true",
+            },
+        )
+        return [self._ticket(row) for row in rows]
+
+    def search_tickets(self, text: str, limit: int) -> list[Ticket]:
+        # `text` has passed sanitize.search_term, so it holds no "^" separator.
+        return self._incidents(f"short_descriptionLIKE{text}^ORDERBYDESCsys_updated_on", limit)
+
+    def get_ticket(self, number: str) -> Ticket | None:
+        rows = self._incidents(f"number={number}", 1)
+        return rows[0] if rows else None
+
+    def search_knowledge(self, text: str, limit: int) -> list[Article]:
+        rows = self._request(
+            "GET",
+            "/api/now/table/kb_knowledge",
+            params={
+                "sysparm_query": f"workflow_state=published^short_descriptionLIKE{text}",
+                "sysparm_fields": _ARTICLE_FIELDS,
+                "sysparm_limit": str(limit),
+            },
+        )
+        return [
+            Article(_text(r.get("number")), _text(r.get("short_description")), _text(r.get("text")))
+            for r in rows
+        ]
+
+    def update_ticket(self, ticket: Ticket, change: Change) -> Ticket:
+        body: dict[str, str] = {}
+        if change.work_note is not None:
+            body["work_notes"] = change.work_note
+        if change.state is not None:
+            body["state"] = change.state
+        row = self._request(
+            "PATCH",
+            f"/api/now/table/incident/{ticket.sys_id}",
+            params={
+                "sysparm_fields": _TICKET_FIELDS,
+                "sysparm_display_value": "true",
+                "sysparm_input_display_value": "true",
+            },
+            json=body,
+        )
+        return self._ticket(row)

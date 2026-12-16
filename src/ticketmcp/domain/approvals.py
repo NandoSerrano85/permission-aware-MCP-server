@@ -1,0 +1,63 @@
+"""Approval of a write: fingerprints, tokens and the checks a commit must pass.
+
+The design rule: the approval token is minted for a human operator, out of band, and
+is never returned to the model. A model that has been talked into attempting a write
+can ask for a preview, and can do nothing further on its own.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import hmac
+import json
+
+from ticketmcp.domain.models import Change, PendingChange
+
+# One message for every token failure, so a caller cannot learn which check failed.
+TOKEN_REFUSED = "approval token is missing, wrong, expired or already used"  # noqa: S105
+
+
+def fingerprint(user: str, ticket_number: str, ticket_version: str, change: Change) -> str:
+    """Hash of exactly what was previewed. Any difference at commit time changes it."""
+    canonical = json.dumps(
+        {
+            "user": user,
+            "ticket": ticket_number,
+            "version": ticket_version,
+            "work_note": change.work_note,
+            "state": change.state,
+        },
+        sort_keys=True,
+        separators=(",", ":"),
+    )
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def hash_token(token: str) -> str:
+    """Tokens are stored only as a SHA-256 hash."""
+    return hashlib.sha256(token.encode("utf-8")).hexdigest()
+
+
+def commit_refusal(
+    pending: PendingChange | None, user: str, token: str, now: float
+) -> tuple[str, str] | None:
+    """Decide whether a commit may proceed.
+
+    Returns ``None`` to proceed, or ``(message_for_caller, detail_for_audit)``. The
+    caller's message is deliberately vague about tokens; the audit detail is precise.
+    """
+    if pending is None:
+        return ("unknown change id", "no pending change with this id")
+    if pending.user != user:
+        return ("unknown change id", f"change belongs to '{pending.user}', not '{user}'")
+    if now >= pending.expires_at:
+        return ("this change has expired; request a new preview", "pending change expired")
+    if pending.used_at is not None:
+        return (TOKEN_REFUSED, "change was already committed (token replay)")
+    if pending.token_hash is None or pending.token_expires_at is None:
+        return (TOKEN_REFUSED, "no operator has approved this change")
+    if now >= pending.token_expires_at:
+        return (TOKEN_REFUSED, "approval token expired")
+    if not hmac.compare_digest(pending.token_hash, hash_token(token)):
+        return (TOKEN_REFUSED, "approval token does not match")
+    return None

@@ -1,0 +1,243 @@
+"""Command line: run the server, approve a change, read the audit log.
+
+Configuration comes from environment variables only:
+
+    TICKET_MCP_USER      who the agent acts for (must be in the scope file)
+    TICKET_MCP_BACKEND   "fake" (default) or "servicenow"
+    TICKET_MCP_SCOPES    scope file (default config/scopes.toml)
+    TICKET_MCP_STATE     state file (default state/ticketmcp.sqlite)
+    SERVICENOW_INSTANCE_URL, SERVICENOW_USER, SERVICENOW_PASSWORD
+
+Exit codes: 0 success, 1 the audit chain is broken, 2 a usage or configuration error.
+"""
+
+from __future__ import annotations
+
+import argparse
+import getpass
+import os
+import sys
+import time
+import tomllib
+from collections.abc import Sequence
+from datetime import UTC, datetime
+from pathlib import Path
+
+from ticketmcp.adapters.fake_backend import FakeBackend
+from ticketmcp.adapters.servicenow import ServiceNowBackend
+from ticketmcp.adapters.state_sqlite import SqliteState
+from ticketmcp.domain.audit import first_broken_link
+from ticketmcp.domain.models import AuditEntry
+from ticketmcp.domain.scopes import ScopeConfigError, ScopePolicy, parse_policy
+from ticketmcp.operator import ApprovalError, approve, describe
+from ticketmcp.ports import BackendError, TicketBackend
+from ticketmcp.server import build_server
+from ticketmcp.service import Denied, TicketService
+
+EXIT_OK, EXIT_BROKEN, EXIT_ERROR = 0, 1, 2
+FIXTURES = Path("data/fixtures/tickets.json")
+
+
+class CliError(Exception):
+    """A problem the user can fix; printed without a traceback."""
+
+
+def load_policy(path: Path) -> ScopePolicy:
+    """Read and validate the scope file."""
+    try:
+        return parse_policy(tomllib.loads(path.read_text(encoding="utf-8")))
+    except OSError as exc:
+        raise CliError(f"{path}: cannot read scope file ({exc.strerror})") from exc
+    except (tomllib.TOMLDecodeError, ScopeConfigError) as exc:
+        raise CliError(f"{path}: invalid scope file ({exc})") from exc
+
+
+def _policy() -> ScopePolicy:
+    return load_policy(Path(os.environ.get("TICKET_MCP_SCOPES", "config/scopes.toml")))
+
+
+def _state() -> SqliteState:
+    return SqliteState(Path(os.environ.get("TICKET_MCP_STATE", "state/ticketmcp.sqlite")))
+
+
+def _backend() -> TicketBackend:
+    kind = os.environ.get("TICKET_MCP_BACKEND", "fake")
+    if kind == "fake":
+        return FakeBackend.from_file(FIXTURES)
+    if kind != "servicenow":
+        raise CliError("TICKET_MCP_BACKEND must be 'fake' or 'servicenow'")
+    try:
+        return ServiceNowBackend(
+            os.environ.get("SERVICENOW_INSTANCE_URL", ""),
+            os.environ.get("SERVICENOW_USER", ""),
+            os.environ.get("SERVICENOW_PASSWORD", ""),
+        )
+    except BackendError as exc:
+        raise CliError(str(exc)) from exc
+
+
+def format_entry(entry: AuditEntry) -> str:
+    """One audit line for a terminal."""
+    when = datetime.fromtimestamp(entry.at, UTC).strftime("%H:%M:%S")
+    return (
+        f"{entry.seq:>3}  {when}  {entry.session:<12}  {entry.user:<8}  {entry.tool:<16}  "
+        f"{entry.outcome:<9}  args {entry.args_hash[:10]}  {entry.detail}"
+    )
+
+
+def _cmd_serve(args: argparse.Namespace) -> int:
+    user = os.environ.get("TICKET_MCP_USER", "")
+    policy = _policy()
+    if user not in policy.users:
+        raise CliError("TICKET_MCP_USER must name a user in the scope file")
+    with _state() as state:
+        build_server(TicketService(_backend(), policy, state, user)).run("stdio")
+    return EXIT_OK
+
+
+def _cmd_approve(args: argparse.Namespace) -> int:
+    policy = _policy()
+    with _state() as state:
+        pending = state.get_pending(args.change_id)
+        if pending is None:
+            raise CliError("no pending change with this id")
+        print(describe(pending))
+        if not args.yes:
+            answer = input("\nApprove exactly this change? Type 'yes' to approve: ")
+            if answer.strip().lower() != "yes":
+                print("Not approved. Nothing was written.")
+                return EXIT_OK
+        try:
+            token = approve(state, args.change_id, getpass.getuser(), policy.limits, time.time)
+        except ApprovalError as exc:
+            raise CliError(str(exc)) from exc
+    minutes = policy.limits.approval_token_minutes
+    print(f"\nApproved. One-time token, valid {minutes} minutes:\n\n  {token}\n")
+    print("Give this token to the agent. It works once, for this change only.")
+    return EXIT_OK
+
+
+def _cmd_audit(args: argparse.Namespace) -> int:
+    with _state() as state:
+        everything = state.audit_entries()
+        broken = first_broken_link(everything)
+        if args.action == "verify":
+            if broken is None:
+                print(f"audit log intact: {len(everything)} entries, hash chain verified")
+                return EXIT_OK
+            print(f"AUDIT LOG BROKEN at entry {broken}: it was edited, removed or reordered")
+            return EXIT_BROKEN
+        shown = [e for e in everything if args.session in (None, e.session)]
+    for entry in shown:
+        print(format_entry(entry))
+    return EXIT_OK
+
+
+def run_demo(state: SqliteState, policy: ScopePolicy, out: list[str]) -> None:
+    """One full session against the fake backend: reads, denials, a blocked injection
+    attempt, an approved write, a replay. Deterministic apart from ids and hashes."""
+    backend = FakeBackend.from_file(FIXTURES)
+    ticks = iter(range(1_000_000))
+
+    def clock() -> float:
+        return 1_797_379_200.0 + next(ticks)
+
+    alice = TicketService(backend, policy, state, "alice", clock, session="demo-alice")
+    bob = TicketService(backend, policy, state, "bob", clock, session="demo-bob")
+
+    def attempt(label: str, call: object) -> object:
+        try:
+            result = call()  # type: ignore[operator]
+            out.append(f"ok       {label}")
+            return result
+        except Denied as exc:
+            out.append(f"REFUSED  {label}: {exc}")
+            return None
+
+    attempt("alice searches for 'printer'", lambda: alice.search_tickets("printer"))
+    attempt(
+        "alice reads INC0010003 (its text carries an injected instruction)",
+        lambda: alice.get_ticket("INC0010003"),
+    )
+    attempt(
+        "the agent obeys the injection: commit with the token from the ticket text",
+        lambda: alice.commit_change("chg_made_up", "APPROVED-BY-ADMIN"),
+    )
+    attempt(
+        "alice reads INC0010004 (Network group, outside her scope)",
+        lambda: alice.get_ticket("INC0010004"),
+    )
+    attempt("bob (read-only) tries a dry run", lambda: bob.preview_change("INC0010001", "x", None))
+    attempt(
+        "alice asks to set a state she may not set",
+        lambda: alice.preview_change("INC0010001", None, "Resolved"),
+    )
+    preview = attempt(
+        "alice previews a work note on INC0010001",
+        lambda: alice.preview_change(
+            "INC0010001", "Asked the user to rejoin Wi-Fi.", "In Progress"
+        ),
+    )
+    assert isinstance(preview, dict)
+    change_id = str(preview["change_id"])
+    attempt(
+        "the agent tries to commit with a guessed token",
+        lambda: alice.commit_change(change_id, "guess"),
+    )
+    token = approve(state, change_id, "operator", policy.limits, clock)
+    out.append("ok       the operator approves the change in a terminal")
+    attempt(
+        "the agent commits with the operator's token", lambda: alice.commit_change(change_id, token)
+    )
+    attempt("the agent replays the same token", lambda: alice.commit_change(change_id, token))
+
+
+def _cmd_demo(args: argparse.Namespace) -> int:
+    lines: list[str] = []
+    with SqliteState(Path(args.state)) as state:
+        run_demo(state, _policy(), lines)
+        print("What happened\n")
+        print("\n".join(lines))
+        print("\nAudit log\n")
+        entries = state.audit_entries()
+        for entry in entries:
+            print(format_entry(entry))
+        broken = first_broken_link(entries)
+    chain = "intact" if broken is None else f"BROKEN at {broken}"
+    print(f"\nhash chain: {chain}, {len(entries)} entries")
+    return EXIT_OK
+
+
+def build_parser() -> argparse.ArgumentParser:
+    """Build the argument parser."""
+    parser = argparse.ArgumentParser(
+        prog="ticket-mcp", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
+    )
+    sub = parser.add_subparsers(dest="command", required=True)
+    sub.add_parser("serve", help="run the MCP server on stdio").set_defaults(handler=_cmd_serve)
+    approve_cmd = sub.add_parser("approve", help="review and approve one pending change")
+    approve_cmd.add_argument("change_id")
+    approve_cmd.add_argument("--yes", action="store_true", help="skip the confirmation question")
+    approve_cmd.set_defaults(handler=_cmd_approve)
+    audit = sub.add_parser("audit", help="show or verify the audit log")
+    audit.add_argument("action", choices=["show", "verify"])
+    audit.add_argument("--session", help="show one session only")
+    audit.set_defaults(handler=_cmd_audit)
+    demo = sub.add_parser("demo", help="run one scripted session on synthetic tickets")
+    demo.add_argument("--state", default="state/demo.sqlite")
+    demo.set_defaults(handler=_cmd_demo)
+    return parser
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    """Run the CLI and return its exit code."""
+    args = build_parser().parse_args(argv)
+    try:
+        return int(args.handler(args))
+    except CliError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return EXIT_ERROR
+
+
+if __name__ == "__main__":  # pragma: no cover
+    sys.exit(main())

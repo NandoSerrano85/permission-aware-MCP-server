@@ -1,0 +1,53 @@
+"""Ports: the ticketing system and the state store, as the service sees them."""
+
+from __future__ import annotations
+
+from collections.abc import Sequence
+from typing import Protocol
+
+from ticketmcp.domain.models import Article, AuditEntry, Change, PendingChange, Ticket
+
+
+class BackendError(RuntimeError):
+    """The ticketing system could not answer. The message must never hold a credential."""
+
+
+class TicketBackend(Protocol):
+    """A ticketing system. Implementations raise ``BackendError`` on failure."""
+
+    def search_tickets(self, text: str, limit: int) -> list[Ticket]: ...
+
+    def get_ticket(self, number: str) -> Ticket | None: ...
+
+    def search_knowledge(self, text: str, limit: int) -> list[Article]: ...
+
+    def update_ticket(self, ticket: Ticket, change: Change) -> Ticket: ...
+
+
+class StateStore(Protocol):
+    """Pending changes and the audit log, shared by the server and the approval command."""
+
+    def add_pending(self, pending: PendingChange) -> None: ...
+
+    def get_pending(self, change_id: str) -> PendingChange | None: ...
+
+    def approve(
+        self, change_id: str, token_hash: str, token_expires_at: float, approved_by: str
+    ) -> bool: ...
+
+    def mark_used(self, change_id: str, at: float) -> bool:
+        """Atomically claim the change. False if it was already used."""
+        ...
+
+    def append_audit(
+        self,
+        at: float,
+        session: str,
+        user: str,
+        tool: str,
+        args_hash: str,
+        outcome: str,
+        detail: str,
+    ) -> AuditEntry: ...
+
+    def audit_entries(self, session: str | None = None) -> Sequence[AuditEntry]: ...
