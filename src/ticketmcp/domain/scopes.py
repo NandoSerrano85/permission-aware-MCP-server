@@ -52,6 +52,11 @@ class ScopePolicy:
             return f"tool '{tool}' is not in the scope of user '{user}'"
         return None
 
+    def groups(self, user: str) -> tuple[str, ...]:
+        """The assignment groups this user may read, for the backend to filter on."""
+        scope = self.users.get(user)
+        return tuple(sorted(scope.assignment_groups)) if scope else ()
+
     def check_ticket(self, user: str, ticket: Ticket) -> str | None:
         """May this user see this ticket?"""
         scope = self.users.get(user)
@@ -96,6 +101,9 @@ def parse_policy(raw: Mapping[str, Any]) -> ScopePolicy:
         ):
             if not isinstance(value, list) or not all(isinstance(item, str) for item in value):
                 raise ScopeConfigError(f"users.{name}.{label} must be a list of strings")
+        # "^" separates conditions in a ServiceNow query, and group names go into one.
+        if any(not group or "^" in group for group in groups):
+            raise ScopeConfigError(f"users.{name}.assignment_groups has an invalid group name")
         unknown = sorted(set(tools) - set(TOOLS))
         if unknown:
             raise ScopeConfigError(f"users.{name}.tools names unknown tools: {unknown}")

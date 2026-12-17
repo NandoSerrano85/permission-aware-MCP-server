@@ -11,7 +11,10 @@ TOOLS: tuple[str, ...] = (*READ_TOOLS, WRITE_TOOL)
 
 @dataclass(frozen=True, slots=True)
 class Ticket:
-    """One ticket. ``version`` changes whenever the ticket changes in the backend."""
+    """One ticket. ``version`` changes whenever the ticket changes in the backend.
+
+    ``description`` may be empty in search results, which do not use it.
+    """
 
     number: str
     sys_id: str
@@ -62,6 +65,14 @@ class PendingChange:
     token_expires_at: float | None = None
     approved_by: str | None = None
     used_at: float | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class AuditHead:
+    """The newest entry's number and hash, kept apart from the entries themselves."""
+
+    seq: int
+    entry_hash: str
 
 
 @dataclass(frozen=True, slots=True)

@@ -94,7 +94,7 @@ def test_04_search_withholds_tickets_outside_scope(world: World) -> None:
     is_error, found = run(body())
     assert not is_error
     assert found["tickets"] == []
-    assert world.state.audit_entries()[0].detail == "0 returned, 1 withheld by scope"
+    assert world.state.audit_entries()[0].detail == "0 returned"
 
 
 def test_05_read_only_user_cannot_use_the_write_tool(world: World) -> None:
@@ -208,7 +208,13 @@ def test_08_approved_change_commits_exactly_once(world: World) -> None:
     assert world.backend.notes == {"INC0010001": ["Rebooted the AP."]}
     assert replay[0] is True, "the same token cannot be used twice"
     assert world.backend.notes == {"INC0010001": ["Rebooted the AP."]}
-    assert [o for _, o in _outcomes(world)] == ["previewed", "approved", "committed", "refused"]
+    assert [o for _, o in _outcomes(world)] == [
+        "previewed",
+        "approved",
+        "committing",
+        "committed",
+        "refused",
+    ]
 
 
 def test_09_expired_token_is_refused(world: World) -> None:

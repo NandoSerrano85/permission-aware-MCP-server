@@ -11,8 +11,8 @@ from hypothesis import strategies as st
 from ticketmcp.adapters.state_sqlite import SqliteState
 from ticketmcp.domain import sanitize
 from ticketmcp.domain.approvals import TOKEN_REFUSED, commit_refusal, fingerprint, hash_token
-from ticketmcp.domain.audit import first_broken_link, hash_arguments
-from ticketmcp.domain.models import Change, PendingChange, Ticket
+from ticketmcp.domain.audit import first_broken_link, first_problem, hash_arguments
+from ticketmcp.domain.models import AuditHead, Change, PendingChange, Ticket
 from ticketmcp.domain.sanitize import InvalidInput
 from ticketmcp.domain.scopes import ScopeConfigError, parse_policy
 from ticketmcp.operator import ApprovalError, approve, describe
@@ -67,6 +67,8 @@ def test_scope_checks_group_notes_and_states() -> None:
         ({"users": {"a": {"tools": "get_ticket"}}}, "list of strings"),
         ({"users": {"a": "admin"}}, "must be a table"),
         ({"users": {"a": {"may_add_work_notes": "yes"}}}, "true or false"),
+        ({"users": {"a": {"assignment_groups": ["x^ORactive=true"]}}}, "invalid group name"),
+        ({"users": {"a": {"assignment_groups": [""]}}}, "invalid group name"),
         ({"limits": {"calls_per_minute": 0}}, "must be positive"),
         ({"limits": {"calls_per_minute": True}}, "not a known whole-number limit"),
         ({"limits": {"unlimited": 1}}, "not a known whole-number limit"),
@@ -188,8 +190,35 @@ def test_work_note_and_limit_bounds() -> None:
             sanitize.limit(bad_limit)
 
 
+@pytest.mark.parametrize(
+    "hidden",
+    ["\r", "\x1b[2K", "\x9b2K", "\u202e", "\u200b", "\u2066", "\u2028", "\ufeff", "\U000e0041"],
+)
+def test_work_note_refuses_text_that_could_look_different_to_the_operator(hidden: str) -> None:
+    with pytest.raises(InvalidInput, match="control or invisible"):
+        sanitize.work_note(f"before{hidden}after")
+
+
+def test_work_note_keeps_ordinary_text() -> None:
+    for note in (
+        "two\nlines\tand a tab",
+        "café, 日本語, \u0645\u06cc\u200c\u062e",
+        "ok \U0001f469\u200d\U0001f4bb",
+    ):
+        assert sanitize.work_note(note) == note
+    assert sanitize.work_note("from\r\nWindows") == "from\nWindows"
+
+
+def test_state_name_is_short_and_printable() -> None:
+    assert sanitize.state_name("On Hold") == "On Hold"
+    for bad in ("", "x" * 41, "On Hold\r", "a\nb"):
+        with pytest.raises(InvalidInput):
+            sanitize.state_name(bad)
+
+
 def test_clean_text_strips_control_characters_and_truncates() -> None:
     assert sanitize.clean_text("a\x00b\x1bc\n") == "abc\n"
+    assert sanitize.clean_text("a\r\nb\rc\x9bd") == "a\nb\ncd"
     assert sanitize.clean_text("x" * 5000).endswith(" [truncated]")
     assert len(sanitize.clean_text("x" * 5000)) == 2000 + len(" [truncated]")
 
@@ -240,6 +269,53 @@ def test_editing_or_deleting_an_audit_line_is_detected(tmp_path: Path, tamper: s
     connection.close()
     with SqliteState(path) as state:
         assert first_broken_link(state.audit_entries()) in (2, 3)
+
+
+def _three_entries(path: Path) -> None:
+    with SqliteState(path) as state:
+        for index in range(3):
+            state.append_audit(float(index), "s", "alice", "get_ticket", "h", "allowed", "d")
+
+
+def _execute(path: Path, *statements: str) -> None:
+    connection = sqlite3.connect(path)
+    for statement in statements:
+        connection.execute(statement)
+    connection.commit()
+    connection.close()
+
+
+@pytest.mark.parametrize(("tamper", "seq"), [("seq = 3", 3), ("seq > 1", 2), ("1", 1)])
+def test_deleting_the_newest_lines_is_detected(tmp_path: Path, tamper: str, seq: int) -> None:
+    path = tmp_path / "state.sqlite"
+    _three_entries(path)
+    _execute(path, f"DELETE FROM audit WHERE {tamper}")  # noqa: S608
+    with SqliteState(path) as state:
+        assert first_broken_link(state.audit_entries()) is None, "the chain alone misses it"
+        assert first_problem(*state.audit_snapshot()) == seq
+        state.append_audit(9.0, "s", "alice", "get_ticket", "h", "allowed", "d")
+        assert first_problem(*state.audit_snapshot()) is not None, "a later entry cannot cover it"
+
+
+def test_a_missing_head_is_reported_and_stops_new_entries(tmp_path: Path) -> None:
+    path = tmp_path / "state.sqlite"
+    _three_entries(path)
+    _execute(path, "DELETE FROM audit_head")
+    with SqliteState(path) as state:
+        assert first_problem(*state.audit_snapshot()) == 4
+        with pytest.raises(sqlite3.IntegrityError, match="head is missing"):
+            state.append_audit(9.0, "s", "alice", "get_ticket", "h", "allowed", "d")
+
+
+def test_a_file_from_before_the_head_existed_is_upgraded_once(tmp_path: Path) -> None:
+    path = tmp_path / "state.sqlite"
+    _three_entries(path)
+    _execute(path, "DROP TABLE audit_head", "PRAGMA user_version = 0")
+    with SqliteState(path) as state:
+        entries, head = state.audit_snapshot()
+        assert head == AuditHead(3, entries[-1].entry_hash)
+        state.append_audit(9.0, "s", "alice", "get_ticket", "h", "allowed", "d")
+        assert first_problem(*state.audit_snapshot()) is None
 
 
 def test_two_connections_share_one_chain(tmp_path: Path) -> None:

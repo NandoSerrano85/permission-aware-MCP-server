@@ -45,17 +45,20 @@ def _backend(handler: Any) -> tuple[ServiceNowBackend, list[httpx.Request]]:
 
 def test_search_sends_an_encoded_query_with_basic_auth() -> None:
     backend, seen = _backend(lambda r: httpx.Response(200, json={"result": [ROW]}))
-    tickets = backend.search_tickets("wi-fi", 5)
+    tickets = backend.search_tickets("wi-fi", 5, ["Network", "Service Desk"])
     request = seen[0]
     assert request.method == "GET"
     assert request.url.path == "/api/now/table/incident"
     assert (
         request.url.params["sysparm_query"]
-        == "short_descriptionLIKEwi-fi^ORDERBYDESCsys_updated_on"
+        == "short_descriptionLIKEwi-fi^assignment_group.name=Network"
+        "^ORassignment_group.name=Service Desk^ORDERBYDESCsys_updated_on"
     )
     assert request.url.params["sysparm_limit"] == "5"
     assert request.url.params["sysparm_display_value"] == "true"
-    assert "sys_mod_count" in request.url.params["sysparm_fields"]
+    fields = request.url.params["sysparm_fields"].split(",")
+    assert "sys_mod_count" in fields
+    assert "description" not in fields, "a search does not fetch what it will not return"
     assert (
         request.headers["Authorization"]
         == "Basic " + base64.b64encode(b"svc_user:s3cret-pass").decode()
@@ -75,11 +78,18 @@ def test_search_sends_an_encoded_query_with_basic_auth() -> None:
     backend.close()
 
 
+def test_search_with_no_groups_never_sends_an_unfiltered_query() -> None:
+    backend, seen = _backend(lambda r: httpx.Response(200, json={"result": [ROW]}))
+    assert backend.search_tickets("wi-fi", 5, []) == []
+    assert seen == []
+
+
 def test_get_ticket_queries_by_number() -> None:
     backend, seen = _backend(lambda r: httpx.Response(200, json={"result": [ROW]}))
     ticket = backend.get_ticket("INC0010001")
     assert seen[0].url.params["sysparm_query"] == "number=INC0010001"
     assert seen[0].url.params["sysparm_limit"] == "1"
+    assert "description" in seen[0].url.params["sysparm_fields"].split(",")
     assert ticket is not None
     assert ticket.version == "4"
     empty, _ = _backend(lambda r: httpx.Response(200, json={"result": []}))
@@ -144,7 +154,7 @@ def test_network_errors_do_not_leak_the_address_or_credentials() -> None:
 
     backend, _ = _backend(boom)
     with pytest.raises(BackendError) as excinfo:
-        backend.search_tickets("x", 1)
+        backend.search_tickets("x", 1, ["Service Desk"])
     assert str(excinfo.value) == "ticketing system unreachable (ConnectError)"
     assert excinfo.value.__cause__ is None, (
         "the original error, which may hold the URL, is not chained"

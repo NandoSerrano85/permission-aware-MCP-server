@@ -3,15 +3,20 @@
 Built on version 2 of the MCP Python SDK. A refused call is raised as ``ToolError``,
 which the SDK returns as a tool result with ``isError: true``: the specification's
 channel for errors a model can read and act on.
+
+Everything sent here is read by a model and takes up its context window, so results are
+one copy of compact JSON and a user is only shown the tools they may call.
 """
 
 from __future__ import annotations
 
+import json
 from typing import Any, Literal
 
+from mcp.server.caching import CacheHint
 from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
-from mcp.types import ToolAnnotations
+from mcp.types import Tool, ToolAnnotations
 
 from ticketmcp import __version__
 from ticketmcp.service import Denied, TicketService
@@ -23,40 +28,64 @@ INSTRUCTIONS = (
     "server until a human operator approves it in their own terminal."
 )
 
+# The list depends on the user, so a shared cache must not keep it. Scopes are read once
+# at startup, so it cannot change while the server runs.
+_TOOL_LIST_CACHE = CacheHint(ttl_ms=5 * 60 * 1000, scope="private")
+
 _READ = ToolAnnotations(read_only_hint=True, open_world_hint=False)
 _WRITE = ToolAnnotations(
     read_only_hint=False, destructive_hint=True, idempotent_hint=False, open_world_hint=False
 )
 
 
+class _ScopedServer(MCPServer):
+    """Lists only the tools the user may call.
+
+    The others stay registered: a call to one still reaches the service, which refuses
+    it and writes the attempt to the audit log. Hiding a tool is not the control.
+    """
+
+    def __init__(self, service: TicketService) -> None:
+        super().__init__(
+            "ticket-mcp",
+            version=__version__,
+            instructions=INSTRUCTIONS,
+            cache_hints={"tools/list": _TOOL_LIST_CACHE},
+        )
+        self._service = service
+
+    async def list_tools(self) -> list[Tool]:
+        return [tool for tool in await super().list_tools() if self._service.may_use(tool.name)]
+
+
 def build_server(service: TicketService) -> MCPServer:
     """Create the server for one user's service."""
-    server = MCPServer("ticket-mcp", version=__version__, instructions=INSTRUCTIONS)
+    server = _ScopedServer(service)
 
-    def run(call: Any) -> dict[str, Any]:
+    def run(call: Any) -> str:
         try:
-            result: dict[str, Any] = call()
+            return json.dumps(call(), ensure_ascii=False, separators=(",", ":"))
         except Denied as exc:
             raise ToolError(str(exc)) from None
-        return result
 
-    @server.tool(annotations=_READ)
-    def search_tickets(text: str, limit: int = 10) -> dict[str, Any]:
+    @server.tool(annotations=_READ, structured_output=False)
+    def search_tickets(text: str, limit: int = 10) -> str:
         """Search tickets by words in the short description. Returns at most `limit`
-        (1 to 20) tickets you are allowed to see."""
+        (1 to 20) summaries of tickets you are allowed to see. Use get_ticket for a
+        ticket's description."""
         return run(lambda: service.search_tickets(text, limit))
 
-    @server.tool(annotations=_READ)
-    def get_ticket(number: str) -> dict[str, Any]:
-        """Read one ticket by its number, for example INC0010001."""
+    @server.tool(annotations=_READ, structured_output=False)
+    def get_ticket(number: str) -> str:
+        """Read one ticket, with its description, by its number, for example INC0010001."""
         return run(lambda: service.get_ticket(number))
 
-    @server.tool(annotations=_READ)
-    def search_knowledge(text: str, limit: int = 5) -> dict[str, Any]:
+    @server.tool(annotations=_READ, structured_output=False)
+    def search_knowledge(text: str, limit: int = 5) -> str:
         """Search published knowledge articles by words in the title."""
         return run(lambda: service.search_knowledge(text, limit))
 
-    @server.tool(annotations=_WRITE)
+    @server.tool(annotations=_WRITE, structured_output=False)
     def update_ticket(
         mode: Literal["dry_run", "commit"],
         number: str | None = None,
@@ -64,7 +93,7 @@ def build_server(service: TicketService) -> MCPServer:
         state: str | None = None,
         change_id: str | None = None,
         approval_token: str | None = None,
-    ) -> dict[str, Any]:
+    ) -> str:
         """Propose or apply a change to a ticket. Always two calls.
 
         1. mode "dry_run" with `number` and a `work_note`, a `state`, or both. Nothing is

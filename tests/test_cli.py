@@ -39,7 +39,7 @@ def test_demo_shows_every_control_and_an_intact_chain(
     assert out.count("\nok ") == 5
     assert "the agent obeys the injection" in out
     assert "committed  " in out
-    assert "hash chain: intact, 11 entries" in out
+    assert "hash chain: intact, 12 entries" in out
     assert "APPROVED-BY-ADMIN" not in out, "the injected token is never echoed or audited"
 
 
@@ -49,7 +49,7 @@ def test_approve_then_verify_then_show(
     main(["demo", "--state", str(env)])
     capsys.readouterr()
     assert main(["audit", "verify"]) == EXIT_OK
-    assert "audit log intact: 11 entries" in capsys.readouterr().out
+    assert "audit log intact: 12 entries" in capsys.readouterr().out
     assert main(["audit", "show", "--session", "demo-bob"]) == EXIT_OK
     shown = capsys.readouterr().out.strip().splitlines()
     assert len(shown) == 1
@@ -95,6 +95,46 @@ def test_audit_verify_detects_tampering(env: Path, capsys: pytest.CaptureFixture
     capsys.readouterr()
     assert main(["audit", "verify"]) == EXIT_BROKEN
     assert "AUDIT LOG BROKEN at entry 3" in capsys.readouterr().out
+
+
+def test_audit_verify_detects_a_truncated_or_replaced_log(
+    env: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    main(["demo", "--state", str(env)])
+    capsys.readouterr()
+    main(["audit", "verify"])
+    head = re.search(r"^head (\d+:[0-9a-f]{64})$", capsys.readouterr().out, re.M).group(1)  # type: ignore[union-attr]
+    assert main(["audit", "verify", "--expect-head", head]) == EXIT_OK
+
+    connection = sqlite3.connect(env)
+    connection.execute("DELETE FROM audit WHERE seq = 12")
+    connection.commit()
+    capsys.readouterr()
+    assert main(["audit", "verify"]) == EXIT_BROKEN
+    assert "BROKEN at entry 12" in capsys.readouterr().out
+
+    # Someone who also rewrites the head passes the plain check, not the external one.
+    connection.execute(
+        "UPDATE audit_head SET (seq, entry_hash) = (SELECT seq, entry_hash FROM audit WHERE seq=11)"
+    )
+    connection.commit()
+    connection.close()
+    assert main(["audit", "verify"]) == EXIT_OK
+    assert main(["audit", "verify", "--expect-head", head]) == EXIT_BROKEN
+    assert "no longer contains entry 12" in capsys.readouterr().out
+    for malformed in ("12", "x:abc", "0:abc", "12:"):
+        assert main(["audit", "verify", "--expect-head", malformed]) == EXIT_ERROR
+
+
+def test_audit_show_prints_no_raw_control_characters(
+    env: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    with SqliteState(env) as state:
+        state.append_audit(0.0, "s", "alice", "t", "h", "denied", "hidden\r\x1b[2K  1  fake\nline")
+    assert main(["audit", "show"]) == EXIT_OK
+    out = capsys.readouterr().out
+    assert out.count("\n") == 1
+    assert r"hidden\r\x1b[2K  1  fake\nline" in out
 
 
 def test_serve_refuses_to_start_without_a_known_user(

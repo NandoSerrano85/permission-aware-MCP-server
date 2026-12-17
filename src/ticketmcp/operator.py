@@ -7,11 +7,13 @@ place an approval token is created, and the token is printed once to that termin
 from __future__ import annotations
 
 import secrets
+import unicodedata
 from collections.abc import Callable
 
 from ticketmcp.domain.approvals import hash_token
 from ticketmcp.domain.audit import hash_arguments
 from ticketmcp.domain.models import PendingChange
+from ticketmcp.domain.sanitize import visible
 from ticketmcp.domain.scopes import Limits
 from ticketmcp.ports import StateStore
 
@@ -20,17 +22,50 @@ class ApprovalError(Exception):
     """The change cannot be approved. The message says why."""
 
 
+_NOTE_WIDTH = 64  # with the 12-column label, fits an 80-column terminal
+
+
+def _rows(line: str) -> list[str]:
+    """Split one line into rows of at most ``_NOTE_WIDTH`` terminal cells."""
+    rows, used = [""], 0
+    for ch in visible(line.expandtabs(4)):
+        cells = 2 if unicodedata.east_asian_width(ch) in "WF" else 1
+        if used + cells > _NOTE_WIDTH:
+            rows.append("")
+            used = 0
+        rows[-1] += ch
+        used += cells
+    return rows
+
+
+def _note_lines(note: str) -> list[str]:
+    """The note, laid out so that nothing in it can pass for another field.
+
+    Every row after the first starts with a bar, whether the note broke the line or the
+    width did. The closing count sits next to the question, so a note padded with blank
+    lines to push its start off the screen still shows how long it is.
+    """
+    lines = note.split("\n")
+    rows = [row for line in lines for row in _rows(line)]
+    shown = [f"Add note    {rows[0]}", *(f"          | {row}" for row in rows[1:])]
+    return [*shown, f"End of note ({len(lines)} line(s), {len(note)} characters)"]
+
+
 def describe(pending: PendingChange) -> str:
-    """The exact change, in plain words, for the operator to read before approving."""
+    """The exact change, in plain words, for the operator to read before approving.
+
+    The agent chose this text, so it is treated as hostile: every character that does
+    not print is shown escaped. This holds for changes stored by older versions too.
+    """
     lines = [
         f"Change      {pending.change_id}",
-        f"Requested   by the agent acting for '{pending.user}'",
-        f"Ticket      {pending.ticket_number}",
+        f"Requested   by the agent acting for '{visible(pending.user)}'",
+        f"Ticket      {visible(pending.ticket_number)}",
     ]
     if pending.change.state is not None:
-        lines.append(f"Set state   {pending.change.state}")
+        lines.append(f"Set state   {visible(pending.change.state)}")
     if pending.change.work_note is not None:
-        lines.append(f"Add note    {pending.change.work_note}")
+        lines.extend(_note_lines(pending.change.work_note))
     return "\n".join(lines)
 
 

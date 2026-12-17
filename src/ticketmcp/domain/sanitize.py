@@ -3,13 +3,22 @@
 from __future__ import annotations
 
 import re
+import unicodedata
 
 MAX_SEARCH_CHARS = 100
 MAX_NOTE_CHARS = 2000
+MAX_STATE_CHARS = 40
 MAX_TEXT_OUT = 2000
 
 _TICKET_NUMBER = re.compile(r"[A-Z]{2,5}\d{5,10}")
-_CONTROL = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
+# Every C0 and C1 control except tab and newline. Carriage return is included: on a
+# terminal it moves the cursor back, so the text after it overwrites the text before it.
+_CONTROL = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]")
+# Control, format (bidirectional overrides, zero-width), surrogate, line and paragraph
+# separators: characters that change how text looks without being visible themselves.
+_INVISIBLE = frozenset({"Cc", "Cf", "Cs", "Zl", "Zp"})
+# Emoji sequences and several scripts need the two joiners, and they hide nothing.
+_NOTE_EXCEPTIONS = frozenset("\n\t\u200c\u200d")
 
 # Read by the model next to every piece of ticket or article text.
 HANDLING = (
@@ -46,16 +55,37 @@ def ticket_number(text: str) -> str:
     return number
 
 
+def visible(text: str) -> str:
+    """Make every non-printing character visible, for text a human reads on a terminal.
+
+    Newlines and tabs are escaped too: the result is always a single line.
+    """
+    return "".join(
+        ch if ch.isprintable() else ch.encode("unicode_escape").decode("ascii") for ch in text
+    )
+
+
 def work_note(text: str) -> str:
-    """Validate a work note."""
-    note = text.strip()
+    """Validate a work note.
+
+    Characters that could make the note look different to the operator than it is are
+    refused. Windows line endings become plain newlines first.
+    """
+    note = text.replace("\r\n", "\n").strip()
     if not note:
         raise InvalidInput("work note is empty")
     if len(note) > MAX_NOTE_CHARS:
         raise InvalidInput(f"work note is longer than {MAX_NOTE_CHARS} characters")
-    if _CONTROL.search(note):
-        raise InvalidInput("work note contains a control character")
+    if any(unicodedata.category(ch) in _INVISIBLE and ch not in _NOTE_EXCEPTIONS for ch in note):
+        raise InvalidInput("work note contains a control or invisible character")
     return note
+
+
+def state_name(text: str) -> str:
+    """Validate a requested state. It is echoed in refusals and in the audit log."""
+    if not text or len(text) > MAX_STATE_CHARS or not text.isprintable():
+        raise InvalidInput(f"state must be 1 to {MAX_STATE_CHARS} printable characters")
+    return text
 
 
 def limit(value: int, maximum: int = 20) -> int:
@@ -67,7 +97,7 @@ def limit(value: int, maximum: int = 20) -> int:
 
 def clean_text(text: str) -> str:
     """Strip control characters and cap the length of text returned to the model."""
-    cleaned = _CONTROL.sub("", text)
+    cleaned = _CONTROL.sub("", text.replace("\r\n", "\n").replace("\r", "\n"))
     if len(cleaned) > MAX_TEXT_OUT:
         return cleaned[:MAX_TEXT_OUT] + " [truncated]"
     return cleaned
