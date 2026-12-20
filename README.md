@@ -283,6 +283,10 @@ Retrieved 2026-12-16.
 4. ServiceNow. "Table API" reference: `GET` and `PATCH /api/now/table/{tableName}`, `sysparm_query`, `sysparm_fields`, `sysparm_limit`, encoded query operators. https://www.servicenow.com/docs/r/api-reference/rest-apis/c_TableAPI.html
 5. MCP Python SDK, version 2 migration guide. https://py.sdk.modelcontextprotocol.io/v2/migration/
 
+## Eval
+
+`evals/` holds 49 labelled scenarios, adapted from the eval-gate project, that run through a real MCP client and are graded on what was allowed or refused, what came back, and what the audit log recorded. `make eval` runs them; `make eval-gate` compares this tree with `main` case by case, as the pull-request workflow does. Details, and the planted bugs it caught: [evals/README.md](evals/README.md).
+
 ## Security
 
 How to report a problem, and what counts as one: [SECURITY.md](SECURITY.md). Changes between versions: [CHANGELOG.md](CHANGELOG.md).

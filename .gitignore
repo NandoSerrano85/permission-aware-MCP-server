@@ -10,6 +10,8 @@ build/
 dist/
 # Local state: pending changes, approval-token hashes and the audit log.
 state/
+# Eval runs: results/eval/*.jsonl and the reports made from them.
+results/
 # Credentials are read from the environment. Never commit an env file.
 .env
 .env.*

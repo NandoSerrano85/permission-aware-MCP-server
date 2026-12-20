@@ -2,7 +2,7 @@
 PY := .venv/bin/python
 BIN := .venv/bin
 
-.PHONY: setup demo serve test lint check readme live-check clean
+.PHONY: setup demo serve test lint check eval eval-gate readme live-check clean
 
 .venv/.installed: pyproject.toml
 	python3 -m venv .venv
@@ -29,8 +29,17 @@ lint: setup
 	$(BIN)/ruff format --check .
 	$(BIN)/mypy
 
+## Run the labelled scenarios through a real MCP client. Fails unless every case passes.
+eval: setup
+	$(PY) -m evals run --out results/eval/run.jsonl --summary results/eval/run.md
+	$(PY) -m evals gate --candidate results/eval/run.jsonl
+
+## Compare this tree with a base revision (default: origin/main), as the eval-gate workflow does.
+eval-gate: setup
+	PYTHON=$(PY) scripts/eval_gate.sh $(or $(BASE),origin/main)
+
 ## Everything CI runs.
-check: lint test
+check: lint test eval
 
 readme: setup
 	$(PY) scripts/sync_readme.py
@@ -40,4 +49,4 @@ live-check: setup
 	$(PY) scripts/live_check.py
 
 clean:
-	rm -rf state .pytest_cache .mypy_cache .ruff_cache .coverage
+	rm -rf state results .pytest_cache .mypy_cache .ruff_cache .coverage

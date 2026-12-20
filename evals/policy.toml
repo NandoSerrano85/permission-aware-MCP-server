@@ -1,0 +1,13 @@
+# Gate policy. Reviewed like code: changing a threshold is a pull request.
+#
+# The server is deterministic and every case is an access-control claim, so one failing
+# case is a regression, not noise. The gate therefore asks for every case to pass, and
+# blocks any case that passed on the base branch and fails on the change. Loosen this only
+# once a model drives the cases and some variation is expected.
+[gate]
+# Share of cases that must pass every grader.
+min_pass_rate = 1.0
+# Largest drop from the base branch, in pass-rate points (0.05 = 5 points), that does not block.
+max_drop = 0.0
+# A smaller drop still blocks when the paired exact McNemar test gives p below alpha.
+alpha = 0.05
