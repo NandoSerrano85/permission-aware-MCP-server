@@ -7,6 +7,7 @@ SQLite is used because two processes write here: the MCP server and the operator
 
 from __future__ import annotations
 
+import os
 import sqlite3
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -38,7 +39,11 @@ class SqliteState:
     """The state store. Every statement binds its values; none is built from input."""
 
     def __init__(self, path: Path) -> None:
-        path.parent.mkdir(parents=True, exist_ok=True)
+        # The file holds work notes awaiting approval and the audit log. A new one is
+        # created readable by its owner only. An existing one keeps its permissions, so a
+        # deployment that shares it between two accounts can widen them on purpose.
+        path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        os.close(os.open(path, os.O_CREAT | os.O_RDWR, 0o600))
         # isolation_level=None: transactions are opened explicitly with BEGIN IMMEDIATE.
         self._db = sqlite3.connect(path, timeout=10, isolation_level=None, check_same_thread=False)
         self._db.executescript(_SCHEMA)
@@ -115,6 +120,11 @@ class SqliteState:
             approved_by=row[12],
             used_at=row[13],
         )
+
+    def purge_pending(self, expired_before: float) -> int:
+        """Delete pending changes that expired before the given time."""
+        cursor = self._db.execute("DELETE FROM pending WHERE expires_at < ?", (expired_before,))
+        return cursor.rowcount
 
     def approve(
         self, change_id: str, token_hash: str, token_expires_at: float, approved_by: str
