@@ -40,7 +40,7 @@ matter once a model drives the cases and some variation is expected.
 
 ## What it has been shown to catch
 
-Five bugs were planted, one at a time, in a copy of the server, and the eval run against
+Five bugs were planted, when the set had 49 cases,, one at a time, in a copy of the server, and the eval run against
 each:
 
 | Planted bug | Cases that failed |
@@ -55,5 +55,3 @@ each:
 
 - No model drives these cases. They are what an agent could send, written by hand.
 - Only the synthetic backend is exercised, not ServiceNow.
-- A refusal raised by the MCP layer before the service, such as a commit with no token,
-  is not written to the audit log. `write-16` checks the refusal and the chain only.

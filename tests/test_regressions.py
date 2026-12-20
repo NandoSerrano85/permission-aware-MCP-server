@@ -16,6 +16,7 @@ from hypothesis import strategies as st
 
 from ticketmcp.adapters.fake_backend import FakeBackend
 from ticketmcp.adapters.state_sqlite import SqliteState
+from ticketmcp.domain.audit import hash_arguments
 from ticketmcp.domain.models import Change, PendingChange, Ticket
 from ticketmcp.domain.scopes import ScopePolicy, UserScope
 from ticketmcp.operator import approve, describe
@@ -215,3 +216,85 @@ def test_a_work_note_is_deleted_an_hour_after_its_change_expires(world: World) -
     newest = service.preview_change("INC0010002", "third", None)["change_id"]
     assert world.state.get_pending(old) is None
     assert world.state.get_pending(newest) is not None
+
+
+# --- a call refused before it reaches a tool is still logged ------------------------------
+
+
+@pytest.mark.parametrize(
+    ("user", "tool", "arguments", "message"),
+    [
+        ("alice", "update_ticket", {"mode": "commit", "change_id": "chg_x"}, "invalid input"),
+        ("alice", "update_ticket", {"mode": "commit", "approval_token": "t"}, "invalid input"),
+        ("alice", "update_ticket", {"mode": "dry_run", "work_note": "n"}, "invalid input"),
+        ("alice", "update_ticket", {"mode": "delete", "number": "INC0010001"}, "validation"),
+        ("alice", "search_tickets", {"text": "wi-fi", "limit": "lots"}, "validation"),
+        ("alice", "get_ticket", {}, "validation"),
+        ("alice", "drop_tables", {}, "not permitted"),
+        ("bob", "update_ticket", {"mode": "delete"}, "not permitted"),
+    ],
+)
+def test_every_refused_call_is_logged_once(
+    world: World, user: str, tool: str, arguments: dict[str, Any], message: str
+) -> None:
+    async def body() -> tuple[bool, Any]:
+        async with client_for(world, user) as client:
+            return await call(client, tool, arguments)
+
+    is_error, text = run(body())
+    assert is_error
+    assert message in text
+    entries = world.state.audit_entries()
+    assert [(e.user, e.tool, e.outcome) for e in entries] == [(user, tool, "denied")]
+
+
+def test_an_approval_token_is_left_out_of_a_logged_refusal(world: World) -> None:
+    async def body() -> None:
+        async with client_for(world, "alice") as client:
+            await call(client, "update_ticket", {"mode": "commit", "approval_token": "secret"})
+
+    run(body())
+    (entry,) = world.state.audit_entries()
+    assert entry.args_hash == hash_arguments({"mode": "commit", "change_id": None})
+
+
+def test_malformed_calls_count_against_the_rate_limit(world: World) -> None:
+    async def body() -> tuple[bool, Any]:
+        async with client_for(world, "alice") as client:
+            for _ in range(world.policy.limits.calls_per_minute):
+                await call(client, "get_ticket", {})
+            return await call(client, "get_ticket", {"number": "INC0010001"})
+
+    is_error, text = run(body())
+    assert is_error
+    assert "rate limit" in text
+
+
+def test_a_caller_chosen_tool_name_is_stored_escaped_and_short(world: World) -> None:
+    async def body() -> None:
+        async with client_for(world, "alice") as client:
+            await call(client, "x\x1b[2J" + "y" * 200, {})
+
+    run(body())
+    (entry,) = world.state.audit_entries()
+    assert entry.tool.startswith("x\\x1b[2J")
+    assert len(entry.tool) == 64
+
+
+def test_a_crash_inside_a_tool_is_logged_as_an_error(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def crash(number: str) -> Ticket | None:
+        raise RuntimeError("disk on fire")
+
+    monkeypatch.setattr(world.backend, "get_ticket", crash)
+
+    async def body() -> tuple[bool, Any]:
+        async with client_for(world, "alice") as client:
+            return await call(client, "get_ticket", {"number": "INC0010001"})
+
+    is_error, text = run(body())
+    assert is_error
+    assert "disk on fire" not in text
+    (entry,) = world.state.audit_entries()
+    assert (entry.tool, entry.outcome) == ("get_ticket", "error")
