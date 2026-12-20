@@ -36,6 +36,16 @@ class Denied(Exception):  # noqa: N818
     """The call was refused. The message is safe to show to the model."""
 
 
+def _tool_name(name: str) -> str:
+    """A tool name the caller chose, made safe to store and to show on a terminal."""
+    return sanitize.visible(name)[:64]
+
+
+def _without_token(arguments: Mapping[str, Any]) -> dict[str, Any]:
+    """The arguments to hash for the audit log. A token is never part of them."""
+    return {key: value for key, value in arguments.items() if key != "approval_token"}
+
+
 def _ticket_summary(ticket: Ticket) -> dict[str, str]:
     return {
         "number": ticket.number,
@@ -120,6 +130,26 @@ class TicketService:
             raise self._deny(
                 tool, arguments, f"ticketing system error: {exc}", str(exc), "error"
             ) from None
+
+    def reject(self, tool: str, arguments: Mapping[str, Any], reason: str) -> Denied:
+        """Refuse a call that never reached a tool: an unknown tool, or arguments that do
+        not fit the tool's schema. It counts against the rate limit and is audited like
+        any other refusal. Returns the refusal; raises one first if the rate limit or the
+        tool scope refuses the call.
+        """
+        tool = _tool_name(tool)
+        arguments = _without_token(arguments)
+        self._enter(tool, arguments)
+        return self._deny(tool, arguments, f"invalid input: {reason}", f"invalid input: {reason}")
+
+    def record_crash(self, tool: str, arguments: Mapping[str, Any]) -> None:
+        """Audit a call that failed unexpectedly. The cause stays in the server log."""
+        self._audit(
+            _tool_name(tool),
+            _without_token(arguments),
+            "error",
+            "unexpected error; see the server log",
+        )
 
     def may_use(self, tool: str) -> bool:
         """Whether to offer a tool to this user. Every call is still checked and audited."""

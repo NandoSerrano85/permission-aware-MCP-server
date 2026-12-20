@@ -3,6 +3,15 @@
 Versions follow [semantic versioning](https://semver.org). Before 1.0, a minor version may
 change what tools return.
 
+## Unreleased
+
+### Security
+
+- Every refused call is now logged. A call to an unknown tool, arguments that do not fit
+  a tool, a commit with no token and a dry run with no ticket number were refused
+  without an audit entry. They are logged as `denied` and count against the rate limit.
+- A call that crashes is logged as `error`. The cause stays in the server log.
+
 ## 0.2.0
 
 ### Security

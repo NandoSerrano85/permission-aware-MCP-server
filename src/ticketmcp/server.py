@@ -11,12 +11,14 @@ one copy of compact JSON and a user is only shown the tools they may call.
 from __future__ import annotations
 
 import json
-from typing import Any, Literal
+from typing import Any, Literal, NoReturn
 
 from mcp.server.caching import CacheHint
 from mcp.server.mcpserver import MCPServer
-from mcp.server.mcpserver.exceptions import ToolError
-from mcp.types import Tool, ToolAnnotations
+from mcp.server.mcpserver.context import Context
+from mcp.server.mcpserver.exceptions import ToolError, UnexpectedToolError
+from mcp.types import CallToolResult, InputRequiredResult, Tool, ToolAnnotations
+from pydantic import ValidationError
 
 from ticketmcp import __version__
 from ticketmcp.service import Denied, TicketService
@@ -64,6 +66,34 @@ class _ScopedServer(MCPServer):
     async def list_tools(self) -> list[Tool]:
         return [tool for tool in await super().list_tools() if self._service.may_use(tool.name)]
 
+    async def call_tool(
+        self, name: str, arguments: dict[str, Any], context: Context[Any, Any] | None = None
+    ) -> CallToolResult | InputRequiredResult:
+        """Audit the calls the SDK refuses or that crash before a tool can audit them.
+
+        Every refusal from inside a tool is already audited by the service. What is left
+        is an unknown tool, arguments that do not fit the tool's schema, and a crash.
+        """
+        try:
+            return await super().call_tool(name, arguments, context)
+        except UnexpectedToolError:
+            self._service.record_crash(name, arguments)
+            raise
+        except ToolError as exc:
+            if isinstance(exc.__cause__, ValidationError):
+                # Field names only, as the SDK logs them: the values are the caller's data.
+                fields = sorted({".".join(map(str, e["loc"])) for e in exc.__cause__.errors()})
+                reason = "arguments do not fit the tool: " + ", ".join(fields)
+            elif name not in {tool.name for tool in await super().list_tools()}:
+                reason = "unknown tool"
+            else:
+                raise
+            try:
+                self._service.reject(name, arguments, reason)
+            except Denied as denied:
+                raise ToolError(str(denied)) from None
+            raise
+
 
 def build_server(service: TicketService) -> MCPServer:
     """Create the server for one user's service."""
@@ -74,6 +104,13 @@ def build_server(service: TicketService) -> MCPServer:
             return json.dumps(call(), ensure_ascii=False, separators=(",", ":"))
         except Denied as exc:
             raise ToolError(str(exc)) from None
+
+    def refuse(arguments: dict[str, Any], reason: str) -> NoReturn:
+        try:
+            denied = service.reject("update_ticket", arguments, reason)
+        except Denied as exc:
+            denied = exc
+        raise ToolError(str(denied))
 
     @server.tool(title="Search tickets", annotations=_READ, structured_output=False)
     def search_tickets(text: str, limit: int = 10) -> str:
@@ -113,10 +150,16 @@ def build_server(service: TicketService) -> MCPServer:
         """
         if mode == "dry_run":
             if number is None:
-                raise ToolError("invalid input: a dry run needs a ticket number")
+                refuse(
+                    {"mode": mode, "work_note": work_note, "state": state},
+                    "a dry run needs a ticket number",
+                )
             return run(lambda: service.preview_change(number, work_note, state))
         if change_id is None or approval_token is None:
-            raise ToolError("invalid input: a commit needs change_id and approval_token")
+            refuse(
+                {"mode": mode, "change_id": change_id},
+                "a commit needs change_id and approval_token",
+            )
         return run(lambda: service.commit_change(change_id, approval_token))
 
     return server
