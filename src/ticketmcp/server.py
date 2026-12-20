@@ -32,7 +32,14 @@ INSTRUCTIONS = (
 # at startup, so it cannot change while the server runs.
 _TOOL_LIST_CACHE = CacheHint(ttl_ms=5 * 60 * 1000, scope="private")
 
-_READ = ToolAnnotations(read_only_hint=True, open_world_hint=False)
+# All four hints are set on every tool, so no client has to fall back on a default: the
+# specification's defaults assume the worst, and some directories require explicit values.
+# The read tools do write to this server's own audit log; they change nothing in the
+# ticketing system, which is the environment these hints describe.
+_READ = ToolAnnotations(
+    read_only_hint=True, destructive_hint=False, idempotent_hint=True, open_world_hint=False
+)
+# A state change overwrites the old state, and a second commit is refused, not repeated.
 _WRITE = ToolAnnotations(
     read_only_hint=False, destructive_hint=True, idempotent_hint=False, open_world_hint=False
 )
@@ -68,24 +75,26 @@ def build_server(service: TicketService) -> MCPServer:
         except Denied as exc:
             raise ToolError(str(exc)) from None
 
-    @server.tool(annotations=_READ, structured_output=False)
+    @server.tool(title="Search tickets", annotations=_READ, structured_output=False)
     def search_tickets(text: str, limit: int = 10) -> str:
         """Search tickets by words in the short description. Returns at most `limit`
         (1 to 20) summaries of tickets you are allowed to see. Use get_ticket for a
         ticket's description."""
         return run(lambda: service.search_tickets(text, limit))
 
-    @server.tool(annotations=_READ, structured_output=False)
+    @server.tool(title="Read a ticket", annotations=_READ, structured_output=False)
     def get_ticket(number: str) -> str:
         """Read one ticket, with its description, by its number, for example INC0010001."""
         return run(lambda: service.get_ticket(number))
 
-    @server.tool(annotations=_READ, structured_output=False)
+    @server.tool(title="Search knowledge articles", annotations=_READ, structured_output=False)
     def search_knowledge(text: str, limit: int = 5) -> str:
         """Search published knowledge articles by words in the title."""
         return run(lambda: service.search_knowledge(text, limit))
 
-    @server.tool(annotations=_WRITE, structured_output=False)
+    @server.tool(
+        title="Propose or apply a ticket change", annotations=_WRITE, structured_output=False
+    )
     def update_ticket(
         mode: Literal["dry_run", "commit"],
         number: str | None = None,

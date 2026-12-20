@@ -1,14 +1,27 @@
 [build-system]
-requires = ["setuptools>=68"]
+requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "ticketmcp"
-version = "0.1.0"
+version = "0.2.0"
 description = "A permission-aware MCP server for a ticketing system: scoped reads, approved writes, a tamper-evident audit log."
 readme = "README.md"
 requires-python = ">=3.11"
-license = { text = "MIT" }
+license = "MIT"
+license-files = ["LICENSE"]
+keywords = ["mcp", "model-context-protocol", "servicenow", "authorization", "audit-log", "prompt-injection"]
+classifiers = [
+  "Development Status :: 3 - Alpha",
+  "Intended Audience :: Developers",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Programming Language :: Python :: 3.13",
+  "Programming Language :: Python :: 3.14",
+  "Topic :: Security",
+  "Typing :: Typed",
+]
 authors = [{ name = "Fernando Serrano" }]
 dependencies = [
   # Major version 2 renamed FastMCP to MCPServer and targets the 2026-07-28 specification.
@@ -19,11 +32,19 @@ dependencies = [
 [project.optional-dependencies]
 dev = ["pytest>=8", "pytest-cov>=5", "hypothesis>=6.100", "ruff>=0.6", "mypy>=1.10"]
 
+[project.urls]
+Repository = "https://github.com/NandoSerrano85/permission-aware-MCP-server"
+Issues = "https://github.com/NandoSerrano85/permission-aware-MCP-server/issues"
+Changelog = "https://github.com/NandoSerrano85/permission-aware-MCP-server/blob/main/CHANGELOG.md"
+
 [project.scripts]
 ticket-mcp = "ticketmcp.cli:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]
+
+[tool.setuptools.package-data]
+ticketmcp = ["py.typed"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

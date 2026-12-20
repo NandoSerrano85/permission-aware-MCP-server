@@ -25,6 +25,10 @@ from ticketmcp.ports import BackendError, StateStore, TicketBackend
 
 # The same words for "does not exist" and "outside your scope", so a caller cannot
 # probe for the existence of tickets it may not see. The audit log records which it was.
+# A pending change holds the text of its work note. It is kept this long after it
+# expires, so a late commit is told "expired" and not "unknown", and then deleted.
+PENDING_RETENTION_SECONDS = 3600
+
 NOT_FOUND = "ticket not found, or outside your scope"
 
 
@@ -225,6 +229,7 @@ class TicketService:
             created_at=now,
             expires_at=now + self._policy.limits.pending_change_minutes * 60,
         )
+        self._state.purge_pending(now - PENDING_RETENTION_SECONDS)
         self._state.add_pending(pending)
         self._audit(
             "update_ticket",

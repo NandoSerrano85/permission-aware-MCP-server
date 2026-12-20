@@ -39,10 +39,16 @@ def test_01_tool_list_declares_four_tools_with_honest_annotations(world: World) 
         async with client_for(world, "alice") as client:
             tools = {tool.name: tool for tool in (await client.list_tools()).tools}
         assert set(tools) == {"search_tickets", "get_ticket", "search_knowledge", "update_ticket"}
+        hints = ("read_only_hint", "destructive_hint", "idempotent_hint", "open_world_hint")
+        for tool in tools.values():
+            assert tool.title
+            for hint in hints:
+                assert isinstance(getattr(tool.annotations, hint), bool), (tool.name, hint)
         for name in ("search_tickets", "get_ticket", "search_knowledge"):
-            assert tools[name].annotations.read_only_hint is True
-        assert tools["update_ticket"].annotations.read_only_hint is False
-        assert tools["update_ticket"].annotations.destructive_hint is True
+            read = tools[name].annotations
+            assert [getattr(read, hint) for hint in hints] == [True, False, True, False]
+        write = tools["update_ticket"].annotations
+        assert [getattr(write, hint) for hint in hints] == [False, True, False, False]
 
     run(body())
 

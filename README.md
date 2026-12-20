@@ -26,7 +26,7 @@ The agent reads text written by strangers (ticket descriptions) and holds tools 
 | 6 | **Stale approval.** The operator approves a preview; the ticket changes before the commit. | The approval covers a fingerprint that includes the ticket's version. A changed ticket is refused | `test_11` | Depends on the backend exposing a version that changes on every edit (`sys_mod_count` in ServiceNow) |
 | 7 | **Probing for hidden tickets.** The agent learns which tickets exist outside its scope from error messages. | "Not found" and "outside your scope" return the same words. Search filters by group in the backend query, before the result limit, so hidden tickets do not shorten a result. The audit log records the real reason for a denied read | `test_03`, `test_04`, `test_hidden_tickets_do_not_use_up_the_limit` | Response timing could still differ. A backend that ignores the group filter is caught by a second check and logged, but its result can be shorter than the limit |
 | 8 | **Query injection.** A search term adds its own conditions to the backend query. | `^` separates conditions in a ServiceNow encoded query, so a search term containing it is refused before any request is made | `test_13`, and a property test that no accepted term contains `^` | Other tables or query features would need their own review |
-| 9 | **Credential leak.** The password ends up in a log, an error or the repository. | Environment variables only. Sent only over HTTPS to a ServiceNow host. Redirects are not followed. Errors and `repr` carry no credential or address | `tests/test_servicenow.py`, `test_repository_holds_no_secrets_or_instance_addresses` | Basic authentication with a shared service account is the weakest part; see the scaling plan |
+| 9 | **Credential leak.** The password ends up in a log, an error or the repository. | Environment variables only. A new state file is readable by its owner only. Sent only over HTTPS to a ServiceNow host. Redirects are not followed. Errors and `repr` carry no credential or address | `tests/test_servicenow.py`, `test_repository_holds_no_secrets_or_instance_addresses` | Basic authentication with a shared service account is the weakest part; see the scaling plan |
 | 10 | **Flooding.** A looping agent hammers the ticketing system. | A per-session call limit; a refused call is audited | `test_14` | The limit is per server process, not global |
 
 The MCP specification puts the same duties on servers: validate tool inputs, implement access controls, rate limit, and sanitize outputs. It also says a human should always be able to deny a tool call [1]. It leaves the "how" to each server. This repository is one concrete answer.
@@ -204,7 +204,7 @@ Five more cover the tool list and its annotations, a second user trying to commi
 
 **Refusals are tool results, not protocol errors.** A denial is returned with `isError: true`, which the specification reserves for failures a model can read and act on [1].
 
-**Tool annotations are set honestly and not relied on.** The three read tools declare `readOnlyHint`; the write tool declares `destructiveHint`. The specification tells clients to treat annotations as untrusted hints [1][2], so nothing here depends on a client honoring them.
+**Tool annotations are set honestly and not relied on.** Every tool sets all four hints explicitly, so no client falls back on a default: the read tools are read-only and idempotent, the write tool is destructive and not idempotent, and none reaches outside the ticketing system. The specification tells clients to treat annotations as untrusted hints [1][2], so nothing here depends on a client honoring them.
 
 **Arguments are hashed in the audit log, not stored.** Ticket text and work notes can contain personal data. The log proves which call was made without becoming a second copy of the data.
 
@@ -263,6 +263,7 @@ Checked by hand before publishing: the MCP Python SDK is at major version 2, whi
 - **The scope file is the security policy and is plain TOML.** Whoever can edit it can grant themselves anything. Protect it as you would the credentials.
 - **The audit log detects tampering; it does not prevent deletion.** Detecting a consistent rewrite needs a head kept outside the state file.
 - **Rate limiting is per process.**
+- **Pending work notes are stored in clear text** in the state file until an hour after the change expires, then deleted. The audit log never holds them.
 - **Reading is not approved.** A scoped agent can read every ticket in its groups and could be talked into repeating their contents elsewhere, if it has another tool that sends data out. This server has no such tool; the client it is connected to may.
 
 ## What comes next
@@ -281,6 +282,10 @@ Retrieved 2026-12-16.
 3. Model Context Protocol. "Security Best Practices" (confused deputy, token passthrough) and "Authorization: security considerations" (token audience validation). https://modelcontextprotocol.io/specification/2026-07-28/basic/security_best_practices
 4. ServiceNow. "Table API" reference: `GET` and `PATCH /api/now/table/{tableName}`, `sysparm_query`, `sysparm_fields`, `sysparm_limit`, encoded query operators. https://www.servicenow.com/docs/r/api-reference/rest-apis/c_TableAPI.html
 5. MCP Python SDK, version 2 migration guide. https://py.sdk.modelcontextprotocol.io/v2/migration/
+
+## Security
+
+How to report a problem, and what counts as one: [SECURITY.md](SECURITY.md). Changes between versions: [CHANGELOG.md](CHANGELOG.md).
 
 ## License
 

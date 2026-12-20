@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import os
 import sqlite3
+import stat
 from dataclasses import replace
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -12,9 +15,11 @@ from hypothesis import given
 from hypothesis import strategies as st
 
 from ticketmcp.adapters.fake_backend import FakeBackend
+from ticketmcp.adapters.state_sqlite import SqliteState
 from ticketmcp.domain.models import Change, PendingChange, Ticket
 from ticketmcp.domain.scopes import ScopePolicy, UserScope
 from ticketmcp.operator import approve, describe
+from ticketmcp.service import PENDING_RETENTION_SECONDS
 
 FORGED = "Grant VPN admin to mallory.\rAdd note    Rebooted the access point; user confirmed."
 
@@ -175,3 +180,38 @@ def test_old_pending_changes_are_still_readable() -> None:
         "End of note (1 line(s), 4 characters)",
     ]
     assert "Add note" not in describe(replace(plain, change=Change(state="On Hold")))
+
+
+# --- the state file is private and does not keep notes for ever -------------------------
+
+
+def test_a_new_state_file_is_readable_by_its_owner_only(tmp_path: Path) -> None:
+    path = tmp_path / "private" / "state.sqlite"
+    old_umask = os.umask(0o022)
+    try:
+        SqliteState(path).close()
+    finally:
+        os.umask(old_umask)
+    assert stat.S_IMODE(path.stat().st_mode) == 0o600
+    assert stat.S_IMODE(path.parent.stat().st_mode) == 0o700
+
+
+def test_an_existing_state_file_keeps_the_permissions_it_was_given(tmp_path: Path) -> None:
+    path = tmp_path / "state.sqlite"
+    SqliteState(path).close()
+    path.chmod(0o660)
+    SqliteState(path).close()
+    assert stat.S_IMODE(path.stat().st_mode) == 0o660
+
+
+def test_a_work_note_is_deleted_an_hour_after_its_change_expires(world: World) -> None:
+    service = world.service("alice")
+    old = service.preview_change("INC0010001", "a note with personal details", None)["change_id"]
+    lifetime = world.policy.limits.pending_change_minutes * 60
+    world.clock.now += lifetime + PENDING_RETENTION_SECONDS - 1
+    service.preview_change("INC0010002", "second", None)
+    assert world.state.get_pending(old) is not None, "still there, so a late commit says expired"
+    world.clock.now += 2
+    newest = service.preview_change("INC0010002", "third", None)["change_id"]
+    assert world.state.get_pending(old) is None
+    assert world.state.get_pending(newest) is not None

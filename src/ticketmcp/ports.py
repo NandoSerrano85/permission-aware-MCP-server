@@ -37,6 +37,10 @@ class StateStore(Protocol):
 
     def get_pending(self, change_id: str) -> PendingChange | None: ...
 
+    def purge_pending(self, expired_before: float) -> int:
+        """Delete pending changes that expired before the given time. Returns how many."""
+        ...
+
     def approve(
         self, change_id: str, token_hash: str, token_expires_at: float, approved_by: str
     ) -> bool: ...
