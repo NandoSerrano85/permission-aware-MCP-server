@@ -299,13 +299,14 @@ def test_an_older_state_file_gains_the_outcome_column(tmp_path: Path) -> None:
         old = state.get_pending("chg_old")
         assert old is not None
         assert old.outcome is None
+        assert (old.risk, old.approvals_needed) == ("normal", 1)
         assert state.mark_used("chg_old", 1.5)
         assert state.record_outcome("chg_old", kept_result({"written": True}))
         head = state._head()
         assert head is not None
         assert head.entry_hash == "0", "the head is not recreated"
     db = sqlite3.connect(path)
-    assert db.execute("PRAGMA user_version").fetchone()[0] == 2
+    assert db.execute("PRAGMA user_version").fetchone()[0] == 3
     db.close()
     with SqliteState(path) as state:  # opening it again changes nothing
         assert state.get_pending("chg_old") is not None

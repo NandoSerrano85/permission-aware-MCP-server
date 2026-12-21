@@ -31,9 +31,14 @@ from typing import Any
 
 from ticketmcp.domain.models import AuditEntry, AuditHead, Change, PendingChange, SearchCursor
 
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 # Applied in order; each is safe to apply again.
-_MIGRATIONS = ("001_initial.sql", "002_commit_outcome.sql", "003_rate_limits.sql")
+_MIGRATIONS = (
+    "001_initial.sql",
+    "002_commit_outcome.sql",
+    "003_rate_limits.sql",
+    "004_approval_levels.sql",
+)
 _SCHEMA_NAME = re.compile(r"[a-z_][a-z0-9_]{0,62}")
 
 
@@ -203,8 +208,8 @@ class PostgresState:
         with self._pool.connection() as conn:
             conn.execute(
                 'INSERT INTO pending (change_id, "user", ticket_number, ticket_sys_id, '
-                "ticket_version, work_note, state, fingerprint, created_at, expires_at) "
-                "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)",
+                "ticket_version, work_note, state, fingerprint, created_at, expires_at, risk, "
+                "approvals_needed) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)",
                 (
                     pending.change_id,
                     pending.user,
@@ -216,6 +221,8 @@ class PostgresState:
                     pending.fingerprint,
                     pending.created_at,
                     pending.expires_at,
+                    pending.risk,
+                    pending.approvals_needed,
                 ),
             )
 
@@ -224,7 +231,8 @@ class PostgresState:
             row = conn.execute(
                 'SELECT change_id, "user", ticket_number, ticket_sys_id, ticket_version, '
                 "work_note, state, fingerprint, created_at, expires_at, token_hash, "
-                "token_expires_at, approved_by, used_at, outcome FROM pending WHERE change_id = %s",
+                "token_expires_at, approved_by, used_at, outcome, risk, approvals_needed "
+                "FROM pending WHERE change_id = %s",
                 (change_id,),
             ).fetchone()
         if row is None:
@@ -244,6 +252,8 @@ class PostgresState:
             approved_by=row[12],
             used_at=row[13],
             outcome=row[14],
+            risk=row[15] or "normal",
+            approvals_needed=row[16] or 1,
         )
 
     def purge_pending(self, expired_before: float) -> int:
@@ -284,6 +294,43 @@ class PostgresState:
                 (outcome, change_id),
             )
             return bool(cursor.rowcount == 1)
+
+    def add_approval(self, change_id: str, approver: str, at: float) -> tuple[bool, list[str]]:
+        with self._transaction() as conn:
+            added = conn.execute(
+                "INSERT INTO approvals VALUES (%s, %s, %s) ON CONFLICT DO NOTHING",
+                (change_id, approver, at),
+            ).rowcount
+            rows = conn.execute(
+                "SELECT approver FROM approvals WHERE change_id = %s ORDER BY at, approver",
+                (change_id,),
+            ).fetchall()
+        return added == 1, [str(row[0]) for row in rows]
+
+    def approvals(self, change_id: str) -> list[str]:
+        with self._pool.connection() as conn:
+            rows = conn.execute(
+                "SELECT approver FROM approvals WHERE change_id = %s ORDER BY at, approver",
+                (change_id,),
+            ).fetchall()
+        return [str(row[0]) for row in rows]
+
+    def get_setting(self, key: str) -> str | None:
+        with self._pool.connection() as conn:
+            row = conn.execute("SELECT value FROM settings WHERE key = %s", (key,)).fetchone()
+        return str(row[0]) if row else None
+
+    def set_setting(self, key: str, value: str) -> str | None:
+        with self._transaction() as conn:
+            row = conn.execute(
+                "SELECT value FROM settings WHERE key = %s FOR UPDATE", (key,)
+            ).fetchone()
+            conn.execute(
+                "INSERT INTO settings VALUES (%s, %s) "
+                "ON CONFLICT (key) DO UPDATE SET value = excluded.value",
+                (key, value),
+            )
+        return str(row[0]) if row else None
 
     # --- rate limits --------------------------------------------------------------------
 

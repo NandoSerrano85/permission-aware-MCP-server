@@ -2,7 +2,9 @@
 
 The design rule: the approval token is minted for a human operator, out of band, and
 is never returned to the model. A model that has been talked into attempting a write
-can ask for a preview, and can do nothing further on its own.
+can ask for a preview, and can do nothing further on its own. The one exception is one
+an operator chooses: with automatic approval switched on, a low-risk change's preview
+carries its token (see ``operator.auto_approve``).
 """
 
 from __future__ import annotations
@@ -18,16 +20,26 @@ from ticketmcp.domain.sanitize import visible
 TOKEN_REFUSED = "approval token is missing, wrong, expired or already used"  # noqa: S105
 
 
-def fingerprint(user: str, ticket_number: str, ticket_version: str, change: Change) -> str:
-    """Hash of exactly what was previewed. Any difference at commit time changes it."""
+def fingerprint(
+    user: str, ticket_number: str, ticket_version: str, change: Change, approvals_needed: int = 1
+) -> str:
+    """Hash of exactly what was previewed. Any difference at commit time changes it.
+
+    How many operators must approve is part of it, so lowering that number in the store
+    leaves a change no one can approve. It is left out when it is one, so changes stored
+    before approval levels keep their fingerprints.
+    """
+    fields: dict[str, object] = {
+        "user": user,
+        "ticket": ticket_number,
+        "version": ticket_version,
+        "work_note": change.work_note,
+        "state": change.state,
+    }
+    if approvals_needed != 1:
+        fields["approvals_needed"] = approvals_needed
     canonical = json.dumps(
-        {
-            "user": user,
-            "ticket": ticket_number,
-            "version": ticket_version,
-            "work_note": change.work_note,
-            "state": change.state,
-        },
+        fields,
         sort_keys=True,
         separators=(",", ":"),
     )

@@ -23,7 +23,12 @@ CREATE TABLE IF NOT EXISTS pending (
     change_id TEXT PRIMARY KEY, user TEXT NOT NULL, ticket_number TEXT NOT NULL,
     ticket_sys_id TEXT NOT NULL, ticket_version TEXT NOT NULL, work_note TEXT, state TEXT,
     fingerprint TEXT NOT NULL, created_at REAL NOT NULL, expires_at REAL NOT NULL,
-    token_hash TEXT, token_expires_at REAL, approved_by TEXT, used_at REAL, outcome TEXT
+    token_hash TEXT, token_expires_at REAL, approved_by TEXT, used_at REAL, outcome TEXT,
+    risk TEXT, approvals_needed INTEGER
+);
+CREATE TABLE IF NOT EXISTS approvals (
+    change_id TEXT NOT NULL, approver TEXT NOT NULL, at REAL NOT NULL,
+    PRIMARY KEY (change_id, approver)
 );
 CREATE TABLE IF NOT EXISTS audit (
     seq INTEGER PRIMARY KEY, at REAL NOT NULL, session TEXT NOT NULL, user TEXT NOT NULL,
@@ -46,11 +51,12 @@ CREATE INDEX IF NOT EXISTS rate_windows_start ON rate_windows (window_start);
 CREATE TABLE IF NOT EXISTS holds (key TEXT PRIMARY KEY, until REAL NOT NULL);
 """
 # Version 0: no recorded head. Version 1: the head. Version 2: a commit's outcome.
-_VERSION = 2
+# Version 3: a change's risk and how many approvals it needs.
+_VERSION = 3
 _PENDING_COLUMNS = (
     "change_id, user, ticket_number, ticket_sys_id, ticket_version, work_note, state, "
     "fingerprint, created_at, expires_at, token_hash, token_expires_at, approved_by, "
-    "used_at, outcome"
+    "used_at, outcome, risk, approvals_needed"
 )
 
 
@@ -93,6 +99,11 @@ class SqliteState:
                 columns = {row[1] for row in self._db.execute("PRAGMA table_info(pending)")}
                 if "outcome" not in columns:
                     self._db.execute("ALTER TABLE pending ADD COLUMN outcome TEXT")
+            if version < 3:
+                columns = {row[1] for row in self._db.execute("PRAGMA table_info(pending)")}
+                if "risk" not in columns:
+                    self._db.execute("ALTER TABLE pending ADD COLUMN risk TEXT")
+                    self._db.execute("ALTER TABLE pending ADD COLUMN approvals_needed INTEGER")
             self._db.execute(f"PRAGMA user_version = {_VERSION}")
 
     @contextmanager
@@ -131,8 +142,8 @@ class SqliteState:
     def add_pending(self, pending: PendingChange) -> None:
         self._db.execute(
             "INSERT INTO pending (change_id, user, ticket_number, ticket_sys_id, "
-            "ticket_version, work_note, state, fingerprint, created_at, expires_at) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "ticket_version, work_note, state, fingerprint, created_at, expires_at, risk, "
+            "approvals_needed) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (
                 pending.change_id,
                 pending.user,
@@ -144,6 +155,8 @@ class SqliteState:
                 pending.fingerprint,
                 pending.created_at,
                 pending.expires_at,
+                pending.risk,
+                pending.approvals_needed,
             ),
         )
 
@@ -169,12 +182,53 @@ class SqliteState:
             approved_by=row[12],
             used_at=row[13],
             outcome=row[14],
+            risk=row[15] or "normal",
+            approvals_needed=row[16] or 1,
         )
 
     def purge_pending(self, expired_before: float) -> int:
         """Delete pending changes that expired before the given time."""
-        cursor = self._db.execute("DELETE FROM pending WHERE expires_at < ?", (expired_before,))
+        with self._transaction():
+            self._db.execute(
+                "DELETE FROM approvals WHERE change_id IN "
+                "(SELECT change_id FROM pending WHERE expires_at < ?)",
+                (expired_before,),
+            )
+            cursor = self._db.execute("DELETE FROM pending WHERE expires_at < ?", (expired_before,))
         return cursor.rowcount
+
+    def add_approval(self, change_id: str, approver: str, at: float) -> tuple[bool, list[str]]:
+        with self._transaction():
+            added = self._db.execute(
+                "INSERT INTO approvals VALUES (?, ?, ?) ON CONFLICT DO NOTHING",
+                (change_id, approver, at),
+            ).rowcount
+            rows = self._db.execute(
+                "SELECT approver FROM approvals WHERE change_id = ? ORDER BY at, approver",
+                (change_id,),
+            ).fetchall()
+        return added == 1, [str(row[0]) for row in rows]
+
+    def approvals(self, change_id: str) -> list[str]:
+        rows = self._db.execute(
+            "SELECT approver FROM approvals WHERE change_id = ? ORDER BY at, approver",
+            (change_id,),
+        ).fetchall()
+        return [str(row[0]) for row in rows]
+
+    def get_setting(self, key: str) -> str | None:
+        row = self._db.execute("SELECT value FROM settings WHERE key = ?", (key,)).fetchone()
+        return str(row[0]) if row else None
+
+    def set_setting(self, key: str, value: str) -> str | None:
+        with self._transaction():
+            before = self.get_setting(key)
+            self._db.execute(
+                "INSERT INTO settings VALUES (?, ?) "
+                "ON CONFLICT (key) DO UPDATE SET value = excluded.value",
+                (key, value),
+            )
+        return before
 
     def add_cursor(self, cursor: SearchCursor) -> None:
         self._db.execute(

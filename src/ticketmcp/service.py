@@ -34,8 +34,10 @@ from ticketmcp.domain.models import (
     Ticket,
 )
 from ticketmcp.domain.outcomes import discrepancy, kept_refusal, kept_result, landed, read_kept
+from ticketmcp.domain.risk import HIGH, LOW, approvals_needed, classify
 from ticketmcp.domain.sanitize import HANDLING, InvalidInput, clean_text
 from ticketmcp.domain.scopes import ScopePolicy
+from ticketmcp.operator import AUTO_APPROVER, auto_approval_on, auto_approve
 from ticketmcp.ports import BackendError, RateLimitedError, StateStore, TicketBackend
 
 # The same words for "does not exist" and "outside your scope", so a caller cannot
@@ -451,6 +453,8 @@ class TicketService:
             raise self._deny("update_ticket", arguments, f"not permitted: {reason}", reason)
         ticket = self._scoped_ticket("update_ticket", arguments, number)
         now = self._clock()
+        risk = classify(self._policy.approvals, ticket, change)
+        needed = approvals_needed(self._policy.approvals, risk)
         pending = PendingChange(
             change_id="chg_" + secrets.token_urlsafe(12),
             user=self._user,
@@ -458,9 +462,11 @@ class TicketService:
             ticket_sys_id=ticket.sys_id,
             ticket_version=ticket.version,
             change=change,
-            fingerprint=fingerprint(self._user, ticket.number, ticket.version, change),
+            fingerprint=fingerprint(self._user, ticket.number, ticket.version, change, needed),
             created_at=now,
             expires_at=now + self._policy.limits.pending_change_minutes * 60,
+            risk=risk,
+            approvals_needed=needed,
         )
         self._state.purge_pending(now - PENDING_RETENTION_SECONDS)
         self._state.add_pending(pending)
@@ -468,11 +474,13 @@ class TicketService:
             "update_ticket",
             arguments,
             "previewed",
-            f"{pending.change_id} on {ticket.number}: nothing written",
+            f"{pending.change_id} on {ticket.number}, {risk} risk: nothing written",
         )
-        return {
+        result: dict[str, Any] = {
             "change_id": pending.change_id,
             "written": False,
+            "risk": risk,
+            "approvals_needed": needed,
             "preview": {
                 "ticket": ticket.number,
                 "state_now": ticket.state,
@@ -481,12 +489,28 @@ class TicketService:
                 "attribution_to_add": attribution(pending, APPROVER_PLACEHOLDER),
             },
             "expires_in_minutes": self._policy.limits.pending_change_minutes,
-            "next_step": (
-                "Nothing has been written. A human operator must approve this change in a "
-                f"terminal with: ticket-mcp approve {pending.change_id}. The approval token is "
-                "shown to the operator only. Ask the user for it; do not guess it."
-            ),
         }
+        if risk == LOW and auto_approval_on(self._state):
+            token = auto_approve(self._state, pending.change_id, self._policy.limits, self._clock)
+            result["preview"]["attribution_to_add"] = attribution(pending, AUTO_APPROVER)
+            result["approval_token"] = token
+            result["next_step"] = (
+                "Nothing has been written. This change is low risk and an operator has "
+                "switched automatic approval on, so it is approved. Commit it with this "
+                "approval_token if the user still wants it."
+            )
+            return result
+        who = (
+            f"{needed} different human operators, other than {self._user}, must each approve"
+            if risk == HIGH
+            else "A human operator must approve"
+        )
+        result["next_step"] = (
+            f"Nothing has been written. {who} this change: in a terminal with ticket-mcp "
+            f"approve {pending.change_id}, or on the approval page. The approval token is "
+            "shown to the operator only. Ask the user for it; do not guess it."
+        )
+        return result
 
     def commit_change(self, change_id: str, approval_token: str) -> dict[str, Any]:
         """Apply a previewed change, if an operator approved exactly that change."""
@@ -508,7 +532,9 @@ class TicketService:
         reason = self._policy.check_change(self._user, pending.change)
         if reason:
             raise self._deny("update_ticket", arguments, f"not permitted: {reason}", reason)
-        current = fingerprint(self._user, ticket.number, ticket.version, pending.change)
+        current = fingerprint(
+            self._user, ticket.number, ticket.version, pending.change, pending.approvals_needed
+        )
         if current != pending.fingerprint:
             raise self._deny(
                 "update_ticket",

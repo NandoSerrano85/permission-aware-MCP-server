@@ -12,6 +12,7 @@ import secrets
 import threading
 import time
 from collections.abc import Iterator
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -259,6 +260,63 @@ def test_a_hold_keeps_the_later_time(store: StateStore) -> None:
     assert store.held_until("account:user:bob") is None
 
 
+def test_risk_and_approvals_are_kept_and_each_operator_counts_once(store: StateStore) -> None:
+    store.add_pending(replace(_pending(), risk="high", approvals_needed=3))
+    kept = store.get_pending("chg_1")
+    assert kept is not None
+    assert (kept.risk, kept.approvals_needed) == ("high", 3)
+    assert store.approvals("chg_1") == []
+    assert store.add_approval("chg_1", "bob", 1_001.0) == (True, ["bob"])
+    assert store.add_approval("chg_1", "bob", 1_002.0) == (False, ["bob"])
+    assert store.add_approval("chg_1", "carol", 1_003.0) == (True, ["bob", "carol"])
+    assert store.approvals("chg_1") == ["bob", "carol"]
+
+
+def test_approvals_go_with_their_expired_change(store: StateStore) -> None:
+    store.add_pending(_pending("chg_old", expires_at=1_500.0))
+    store.add_pending(_pending("chg_new", expires_at=5_000.0))
+    store.add_approval("chg_old", "bob", 1_001.0)
+    store.add_approval("chg_new", "bob", 1_001.0)
+    assert store.purge_pending(2_000.0) == 1
+    assert store.approvals("chg_old") == []
+    assert store.approvals("chg_new") == ["bob"]
+
+
+def test_settings_return_what_they_replace(store: StateStore) -> None:
+    assert store.get_setting("auto_approve") is None
+    assert store.set_setting("auto_approve", "on") is None
+    assert store.set_setting("auto_approve", "off") == "on"
+    assert store.get_setting("auto_approve") == "off"
+    assert store.get_mode() == "normal", "other settings are left alone"
+
+
+def _approve_from_process(kind: str, where: str, approver: str) -> None:
+    opened = _open(kind, where)
+    try:
+        opened.add_approval("chg_1", approver, 1_001.0)
+    finally:
+        opened.close()
+
+
+def test_operators_approving_at_once_from_many_processes_are_all_recorded(
+    store: StateStore, target: tuple[str, str]
+) -> None:
+    store.add_pending(replace(_pending(), risk="high", approvals_needed=5))
+    kind = "sqlite" if target[0] == "sqlite-threads" else target[0]
+    context = multiprocessing.get_context("spawn")
+    names = [f"op{i}" for i in range(5)]
+    workers = [
+        context.Process(target=_approve_from_process, args=(kind, target[1], name))
+        for name in names
+    ]
+    for worker in workers:
+        worker.start()
+    for worker in workers:
+        worker.join(timeout=60)
+        assert worker.exitcode == 0
+    assert sorted(store.approvals("chg_1")) == names
+
+
 def test_concurrent_appends_from_processes_keep_one_chain(
     store: StateStore, target: tuple[str, str]
 ) -> None:
@@ -346,6 +404,10 @@ def test_the_server_role_has_only_its_grants(pg_schema: str) -> None:
             assert limited.count_calls([("user:alice", 5)], 0.0, 0.0) == [1]
             limited.hold("account:shared", 5.0)
             assert limited.held_until("account:shared") == 5.0
+            assert limited.add_approval("chg_1", "bob", 3.0) == (True, ["bob"])
+            assert limited.approvals("chg_1") == ["bob"]
+            assert limited.set_setting("auto_approve", "on") is None
+            assert limited.get_setting("auto_approve") == "on"
             limited.set_mode("paused")
         import psycopg
 
@@ -382,9 +444,9 @@ def test_a_version_1_schema_is_refused_until_migrated_and_keeps_its_rows() -> No
                 "ticket_sys_id, ticket_version, fingerprint, created_at, expires_at) "
                 "VALUES ('chg_old', 'alice', 'INC1', 's', '1', 'f', 1, 2)"
             )
-        with pytest.raises(StateUnavailableError, match="version 1; this server needs 3"):
+        with pytest.raises(StateUnavailableError, match="version 1; this server needs 4"):
             PostgresState(PG_URL, schema, timeout_seconds=5)
-        assert migrate(PG_URL, schema) == SCHEMA_VERSION == 3
+        assert migrate(PG_URL, schema) == SCHEMA_VERSION == 4
         assert migrate(PG_URL, schema) == SCHEMA_VERSION, "migrating again changes nothing"
         with PostgresState(PG_URL, schema) as upgraded:
             old = upgraded.get_pending("chg_old")
@@ -432,7 +494,7 @@ def test_the_commands_use_postgres_when_configured(
     monkeypatch.setenv("TICKET_MCP_STATE_SCHEMA", schema)
     try:
         assert main(["state", "migrate"]) == 0
-        assert "version 3" in capsys.readouterr().out
+        assert "version 4" in capsys.readouterr().out
         assert main(["mode", "read-only"]) == 0
         assert main(["mode"]) == 0
         assert "read-only" in capsys.readouterr().out

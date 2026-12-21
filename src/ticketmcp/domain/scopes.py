@@ -7,10 +7,11 @@ ticketing system's own access rules and does not replace them.
 from __future__ import annotations
 
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 from ticketmcp.domain.models import TOOLS, Change, Ticket
+from ticketmcp.domain.risk import MAX_APPROVERS, RiskRules
 
 
 class ScopeConfigError(ValueError):
@@ -51,6 +52,7 @@ class ScopePolicy:
 
     users: Mapping[str, UserScope]
     limits: Limits = Limits()
+    approvals: RiskRules = field(default_factory=RiskRules)
 
     def user_for_subject(self, subject: str) -> str | None:
         """The user whose `subject` is this token's `sub`, if any. Never a name match:
@@ -158,4 +160,41 @@ def parse_policy(raw: Mapping[str, Any]) -> ScopePolicy:
             raise ScopeConfigError(f"limits.{key} is not a known whole-number limit")
         if value <= 0:
             raise ScopeConfigError(f"limits.{key} must be positive")
-    return ScopePolicy(users=users, limits=Limits(**limits_raw))
+    return ScopePolicy(
+        users=users, limits=Limits(**limits_raw), approvals=_risk_rules(raw.get("approvals", {}))
+    )
+
+
+def _risk_rules(section: Any) -> RiskRules:
+    """The ``[approvals]`` section: which changes are high or low risk."""
+    if not isinstance(section, Mapping):
+        raise ScopeConfigError("approvals must be a table")
+    lists = ("high_risk_states", "high_risk_priorities", "low_risk_priorities")
+    unknown = sorted(set(section) - {*lists, "high_risk_approvers"})
+    if unknown:
+        raise ScopeConfigError(f"approvals has unknown keys: {unknown}")
+    values: dict[str, Any] = {}
+    for key in lists:
+        value = section.get(key, [])
+        if not isinstance(value, list) or not all(
+            isinstance(item, str) and item.strip() for item in value
+        ):
+            raise ScopeConfigError(f"approvals.{key} must be a list of non-empty strings")
+        values[key] = tuple(value)
+    approvers = section.get("high_risk_approvers", 2)
+    if (
+        isinstance(approvers, bool)
+        or not isinstance(approvers, int)
+        or not 2 <= approvers <= MAX_APPROVERS
+    ):
+        raise ScopeConfigError(
+            f"approvals.high_risk_approvers must be a whole number from 2 to {MAX_APPROVERS}"
+        )
+    overlap = {p.casefold() for p in values["high_risk_priorities"]} & {
+        p.casefold() for p in values["low_risk_priorities"]
+    }
+    if overlap:
+        raise ScopeConfigError(
+            f"approvals: a priority cannot be both high and low risk: {sorted(overlap)}"
+        )
+    return RiskRules(**values, high_risk_approvers=approvers)

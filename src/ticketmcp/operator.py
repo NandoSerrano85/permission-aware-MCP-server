@@ -1,21 +1,33 @@
 """What the human operator does: read a pending change and approve it.
 
-This runs in the operator's own terminal, outside the model's reach. It is the only
-place an approval token is created, and the token is printed once to that terminal.
+This runs outside the model's reach: in the operator's terminal, or behind the approval
+page or Slack. It is the only place an approval token is created, and the token is shown
+once, to the operator who completes the approval.
+
+A change needs as many different operators as its risk says (see ``domain.risk``). The
+one exception is a low-risk change while an operator has switched automatic approval
+on: the server then approves it itself, and says so in the audit log and on the ticket.
 """
 
 from __future__ import annotations
 
 import secrets
 import unicodedata
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass, replace
 
 from ticketmcp.domain.approvals import fingerprint, hash_token
 from ticketmcp.domain.audit import hash_arguments
 from ticketmcp.domain.models import MODES, PendingChange
+from ticketmcp.domain.risk import HIGH, LOW
 from ticketmcp.domain.sanitize import visible
 from ticketmcp.domain.scopes import Limits
 from ticketmcp.ports import StateStore
+
+# Who approved a change the server approved itself. A login name cannot contain spaces
+# or parentheses, so no operator can be mistaken for it.
+AUTO_APPROVER = "automatic approval (low risk)"
+AUTO_APPROVE_SETTING = "auto_approve"
 
 
 class ApprovalError(Exception):
@@ -51,19 +63,30 @@ def _note_lines(note: str) -> list[str]:
     return [*shown, f"End of note ({len(lines)} line(s), {len(note)} characters)"]
 
 
-def describe(pending: PendingChange) -> str:
+def describe(pending: PendingChange, approvers: Sequence[str] = ()) -> str:
     """The exact change, in plain words, for the operator to read before approving.
 
     The agent chose this text, so it is treated as hostile: every character that does
     not print is shown escaped. This holds for changes stored by older versions too.
+    ``approvers`` are the operators who have approved it so far.
     """
     lines = [
         f"Change      {pending.change_id}",
         f"Requested   by the agent acting for '{visible(pending.user)}'",
         f"Ticket      {visible(pending.ticket_number)}",
-        # Before the note, so the note's length stays next to the question.
-        f"Signed      a note on the ticket names '{visible(pending.user)}' and you as approver",
     ]
+    if pending.risk == HIGH or pending.approvals_needed > 1:
+        so_far = ", ".join(f"'{visible(a)}'" for a in approvers) or "none"
+        lines.append(
+            f"Risk        {visible(pending.risk)}: needs {pending.approvals_needed} different "
+            f"operators, not '{visible(pending.user)}'; so far {so_far}"
+        )
+    elif pending.risk == LOW:
+        lines.append("Risk        low")
+    # Before the note, so the note's length stays next to the question.
+    lines.append(
+        f"Signed      a note on the ticket names '{visible(pending.user)}' and you as approver"
+    )
     if pending.change.state is not None:
         lines.append(f"Set state   {visible(pending.change.state)}")
     if pending.change.work_note is not None:
@@ -94,6 +117,108 @@ def set_mode(state: StateStore, mode: str, operator: str, clock: Callable[[], fl
     return before
 
 
+@dataclass(frozen=True, slots=True)
+class ApprovalProgress:
+    """Where a change's approval stands after one operator approved it."""
+
+    approvers: tuple[str, ...]
+    needed: int
+    # The one-time token, once enough different operators have approved; else None.
+    token: str | None
+
+
+def _as_stored(pending: PendingChange) -> PendingChange:
+    """The parts of a change that define it, without what approving and committing set."""
+    return replace(
+        pending,
+        token_hash=None,
+        token_expires_at=None,
+        approved_by=None,
+        used_at=None,
+        outcome=None,
+    )
+
+
+def record_approval(
+    state: StateStore,
+    change_id: str,
+    approver: str,
+    limits: Limits,
+    clock: Callable[[], float],
+    shown: PendingChange | None = None,
+) -> ApprovalProgress:
+    """Record one operator's approval. The token is minted when the last one needed is in.
+
+    ``shown`` is the change as the operator was shown it. If the stored change differs
+    from it, or no longer matches its own fingerprint, nothing is approved: what the
+    operators approve is exactly what can be committed.
+
+    Raises:
+        ApprovalError: if the change is unknown, expired, used, already approved, altered
+            since it was stored or shown, already approved by this operator, or high risk
+            and this operator is the person the agent acts for.
+    """
+    pending = state.get_pending(change_id)
+    now = clock()
+    arguments = hash_arguments({"change_id": change_id})
+
+    def refuse(detail: str, message: str) -> ApprovalError:
+        state.append_audit(now, "operator", approver, "approve", arguments, "refused", detail)
+        return ApprovalError(message)
+
+    if pending is None:
+        raise ApprovalError("no pending change with this id")
+    if now >= pending.expires_at:
+        raise ApprovalError("this change has expired; ask the agent for a new preview")
+    recomputed = fingerprint(
+        pending.user,
+        pending.ticket_number,
+        pending.ticket_version,
+        pending.change,
+        pending.approvals_needed,
+    )
+    if recomputed != pending.fingerprint or (
+        shown is not None and _as_stored(shown) != _as_stored(pending)
+    ):
+        raise refuse(
+            f"{change_id} was altered after it was stored or shown; not approved",
+            "this change was altered after it was shown; nothing was approved",
+        )
+    if pending.used_at is not None or pending.token_hash is not None:
+        raise ApprovalError("this change was already approved or committed")
+    if pending.risk == HIGH and approver == pending.user:
+        raise refuse(
+            f"{change_id} is high risk; '{visible(approver)}' asked for it and cannot approve it",
+            "you asked for this change; a high-risk change needs other operators",
+        )
+    added, approvers = state.add_approval(change_id, approver, now)
+    if not added:
+        raise ApprovalError("you have already approved this change; it needs a different operator")
+    where = f"{change_id} on {pending.ticket_number} for '{pending.user}'"
+    if len(approvers) < pending.approvals_needed:
+        state.append_audit(
+            now,
+            "operator",
+            approver,
+            "approve",
+            arguments,
+            "approval-recorded",
+            f"{where}: approval {len(approvers)} of {pending.approvals_needed}",
+        )
+        return ApprovalProgress(tuple(approvers), pending.approvals_needed, None)
+    token = secrets.token_urlsafe(18)
+    if not state.approve(
+        change_id,
+        hash_token(token, pending.fingerprint),
+        now + limits.approval_token_minutes * 60,
+        " and ".join(approvers),
+    ):
+        raise ApprovalError("this change was already approved or committed")
+    detail = where if pending.approvals_needed == 1 else f"{where}, by {', '.join(approvers)}"
+    state.append_audit(now, "operator", approver, "approve", arguments, "approved", detail)
+    return ApprovalProgress(tuple(approvers), pending.approvals_needed, token)
+
+
 def approve(
     state: StateStore,
     change_id: str,
@@ -102,51 +227,55 @@ def approve(
     clock: Callable[[], float],
     shown: PendingChange | None = None,
 ) -> str:
-    """Approve one pending change and return its one-time token.
-
-    ``shown`` is the change as the operator was shown it. If the stored change differs
-    from it, or no longer matches its own fingerprint, nothing is approved: what the
-    operator approves is exactly what can be committed.
+    """Approve a change one operator is enough for, and return its one-time token.
 
     Raises:
-        ApprovalError: if the change is unknown, expired, used, already approved, or
-            altered since it was stored or shown.
+        ApprovalError: as ``record_approval`` does, and if the change needs more
+            operators: this approval is then recorded, and the others must follow.
+    """
+    progress = record_approval(state, change_id, approver, limits, clock, shown)
+    if progress.token is None:
+        raise ApprovalError(
+            f"approval {len(progress.approvers)} of {progress.needed} recorded; this change "
+            "needs other operators to approve it too"
+        )
+    return progress.token
+
+
+def auto_approval_on(state: StateStore) -> bool:
+    """Whether an operator has switched automatic approval of low-risk changes on."""
+    return state.get_setting(AUTO_APPROVE_SETTING) == "on"
+
+
+def auto_approve(
+    state: StateStore, change_id: str, limits: Limits, clock: Callable[[], float]
+) -> str:
+    """Approve a low-risk change without an operator, while automatic approval is on.
+
+    Raises:
+        ApprovalError: if it is off, or the change is not low risk.
     """
     pending = state.get_pending(change_id)
-    now = clock()
-    if pending is None:
-        raise ApprovalError("no pending change with this id")
-    if now >= pending.expires_at:
-        raise ApprovalError("this change has expired; ask the agent for a new preview")
-    recomputed = fingerprint(
-        pending.user, pending.ticket_number, pending.ticket_version, pending.change
-    )
-    if recomputed != pending.fingerprint or (shown is not None and shown != pending):
-        state.append_audit(
-            now,
-            "operator",
-            approver,
-            "approve",
-            hash_arguments({"change_id": change_id}),
-            "refused",
-            f"{change_id} was altered after it was stored or shown; not approved",
-        )
-        raise ApprovalError("this change was altered after it was shown; nothing was approved")
-    token = secrets.token_urlsafe(18)
-    if not state.approve(
-        change_id,
-        hash_token(token, pending.fingerprint),
-        now + limits.approval_token_minutes * 60,
-        approver,
-    ):
-        raise ApprovalError("this change was already approved or committed")
+    if not auto_approval_on(state) or pending is None or pending.risk != LOW:
+        raise ApprovalError("only a low-risk change, while automatic approval is on")
+    return approve(state, change_id, AUTO_APPROVER, limits, clock)
+
+
+def set_auto_approval(
+    state: StateStore, on: bool, operator: str, clock: Callable[[], float]
+) -> bool:
+    """Switch automatic approval of low-risk changes on or off, and log it.
+
+    Returns whether it was on. It affects changes previewed after the switch.
+    """
+    before = state.set_setting(AUTO_APPROVE_SETTING, "on" if on else "off") == "on"
     state.append_audit(
-        now,
+        clock(),
         "operator",
-        approver,
-        "approve",
-        hash_arguments({"change_id": change_id}),
-        "approved",
-        f"{change_id} on {pending.ticket_number} for '{pending.user}'",
+        operator,
+        "auto-approve",
+        hash_arguments({"on": on}),
+        "changed",
+        f"{'on' if before else 'off'} -> {'on' if on else 'off'}",
     )
-    return token
+    return before

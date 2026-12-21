@@ -306,3 +306,19 @@ evidence = [
   "tests/test_agent_level.py::test_08_approved_change_commits_exactly_once",
   "eval:write-02", "eval:write-04",
 ]
+
+[[control]]
+id = "C21"
+threat = "One operator, or the person who asked, approves a change too risky for one person to decide, such as closing a critical ticket; or every routine note waits on an operator until approvals are clicked through unread."
+control = "The scope file's [approvals] section grades each change at its preview: high risk (named states or priorities) needs two to five different operators, none of them the person the agent acts for, and the token is minted only when the last one approves; low risk (a note only, on named priorities) needs one, or none while an operator has switched automatic approval on. The number needed is part of the change's fingerprint. Every approval, refusal and switch is logged, and the ticket's note names every approver, or automatic approval."
+owasp_mcp = ["MCP06"]
+owasp_asi = ["ASI03", "ASI09"]
+cosai = ["T2", "T4"]
+evidence = [
+  "tests/test_approval_levels.py::test_a_high_risk_change_needs_two_different_operators",
+  "tests/test_approval_levels.py::test_the_person_the_agent_acts_for_cannot_approve_a_high_risk_change",
+  "tests/test_approval_levels.py::test_lowering_the_number_needed_in_the_store_leaves_a_change_no_one_can_approve",
+  "tests/test_approval_levels.py::test_with_automatic_approval_on_a_low_risk_preview_carries_its_token",
+  "tests/test_approval_levels.py::test_automatic_approval_never_covers_a_normal_or_high_risk_change",
+  "tests/test_state_contract.py::test_operators_approving_at_once_from_many_processes_are_all_recorded",
+]
