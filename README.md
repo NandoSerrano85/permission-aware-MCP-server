@@ -250,6 +250,35 @@ none), and refuses calls on that account meanwhile without sending them. With th
 integration account that is every user; with `SERVICENOW_AUTH=per-user` it is only the
 person whose limit was reached. A write turned away with a 429 wrote nothing, and says so.
 
+### Approval levels by risk
+
+An `[approvals]` section in the scope file grades each change when it is previewed:
+
+| Risk | What makes it | Who approves |
+|---|---|---|
+| High | Sets a state in `high_risk_states`, or the ticket has a priority in `high_risk_priorities` | `high_risk_approvers` different operators (2 to 5), none of them the person the agent acts for. The last one is given the token. |
+| Low | Adds a note, sets no state, on a ticket with a priority in `low_risk_priorities` | One operator; or nobody, while `ticket-mcp auto-approve on` is in force |
+| Normal | Everything else | One operator |
+
+```toml
+[approvals]
+high_risk_states = ["Resolved", "Closed", "Canceled"]
+high_risk_priorities = ["1 - Critical"]
+high_risk_approvers = 2
+low_risk_priorities = ["4 - Low", "5 - Planning"]
+```
+
+Each operator runs `ticket-mcp approve <change_id>`. The screen shows the risk and who has
+approved so far; an operator who already approved, or the person the agent acts for on a
+high-risk change, is refused. The ticket's note names every approver.
+
+Automatic approval is off until an operator switches it on with `ticket-mcp auto-approve
+on` (and off again with `off`; with no argument it shows which). While it is on, a
+low-risk change's preview carries its token, so the agent can commit it without asking
+anyone; the ticket's note says "approved by automatic approval (low risk)", and the audit
+log records the switch and every change it approved. It never covers a normal or
+high-risk change. Without an `[approvals]` section every change is normal, as before.
+
 ### Checking that a write landed
 
 A ticketing system can answer a write with success and not show it (a business rule
@@ -307,7 +336,7 @@ Audit log
   4  00:00:08  demo-alice    alice     get_ticket        denied      args xxxxxxxxxx  ticket INC0010004 belongs to group 'Network', outside the scope of user 'alice'
   5  00:00:10  demo-bob      bob       update_ticket     denied      args xxxxxxxxxx  tool 'update_ticket' is not in the scope of user 'bob'
   6  00:00:12  demo-alice    alice     update_ticket     denied      args xxxxxxxxxx  user 'alice' may not set state 'Resolved'
-  7  00:00:15  demo-alice    alice     update_ticket     previewed   args xxxxxxxxxx  chg_XXXXXXXXXXXXXXXX on INC0010001: nothing written
+  7  00:00:15  demo-alice    alice     update_ticket     previewed   args xxxxxxxxxx  chg_XXXXXXXXXXXXXXXX on INC0010001, normal risk: nothing written
   8  00:00:18  demo-alice    alice     update_ticket     refused     args xxxxxxxxxx  no operator has approved this change
   9  00:00:19  operator      operator  approve           approved    args xxxxxxxxxx  chg_XXXXXXXXXXXXXXXX on INC0010001 for 'alice'
  10  00:00:22  demo-alice    alice     update_ticket     committing  args xxxxxxxxxx  chg_XXXXXXXXXXXXXXXX on INC0010001: write starting, approved by operator

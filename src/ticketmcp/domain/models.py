@@ -71,6 +71,10 @@ class PendingChange:
     used_at: float | None = None
     # What the commit returned, as JSON, so that repeating it returns the same answer.
     outcome: str | None = None
+    # "low", "normal" or "high", fixed at the preview, and how many different operators
+    # must approve it. Changes stored before risk existed are normal, needing one.
+    risk: str = "normal"
+    approvals_needed: int = 1
 
 
 @dataclass(frozen=True, slots=True)

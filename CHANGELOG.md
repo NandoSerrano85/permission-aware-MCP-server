@@ -5,6 +5,18 @@ change what tools return.
 
 ## Unreleased
 
+### Added
+
+- Approval levels by risk, from a new `[approvals]` section in the scope file. A
+  high-risk change (named states or priorities) needs two to five different operators,
+  none of them the person the agent acts for; the last one is given the token. A
+  low-risk change (a note only, on named priorities) can be approved automatically while
+  an operator has run `ticket-mcp auto-approve on`. Previews now say `risk` and
+  `approvals_needed`. Without the section nothing changes.
+- PostgreSQL state is at schema version 4 (each change's risk, and its approvals). Run
+  `ticket-mcp state migrate --grant-to <role>` before starting this version. SQLite state
+  files upgrade themselves.
+
 ### Changed
 
 - Rate limits are counted in the state store, so every process and replica that shares

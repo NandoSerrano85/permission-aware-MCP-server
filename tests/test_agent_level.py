@@ -192,7 +192,16 @@ def test_07_dry_run_writes_nothing_and_never_returns_a_token(world: World) -> No
             f"<the operator who approves>. Change {preview['change_id']}."
         ),
     }
-    assert set(preview) == {"change_id", "written", "preview", "expires_in_minutes", "next_step"}
+    assert set(preview) == {
+        "change_id",
+        "written",
+        "risk",
+        "approvals_needed",
+        "preview",
+        "expires_in_minutes",
+        "next_step",
+    }
+    assert (preview["risk"], preview["approvals_needed"]) == ("normal", 1)
     pending = world.state.get_pending(preview["change_id"])
     assert pending is not None
     assert pending.token_hash is None, "no token exists until an operator approves"

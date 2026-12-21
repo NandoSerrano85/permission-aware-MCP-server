@@ -54,6 +54,8 @@ disappears.
 | T | The pending change is edited after the operator approves it | The token's stored hash is bound to the change's fingerprint; approval refuses a change altered since it was shown (C04) |
 | T | The ticket changes between approval and commit | The fingerprint covers the ticket's version (C05) |
 | R | An approval or mode change with no record | Both are logged with the operator's login name (C09, C12) |
+| E | One operator, or the person who asked, decides a change too risky for one person | High-risk changes need two to five different operators, none of them the requester; the number is fixed in the change's fingerprint (C21) |
+| E | Automatic approval lets a model write on its own | Off unless an operator switches it on; covers only low-risk changes (a note, no state, on the priorities named); every one is logged and the ticket names it (C21) |
 
 **4. Server → ServiceNow (HTTPS).**
 

@@ -63,7 +63,15 @@ from ticketmcp.domain.audit import first_problem
 from ticketmcp.domain.models import MODES, TOOLS, AuditEntry
 from ticketmcp.domain.sanitize import visible
 from ticketmcp.domain.scopes import ScopeConfigError, ScopePolicy, parse_policy
-from ticketmcp.operator import ApprovalError, approve, describe, set_mode
+from ticketmcp.operator import (
+    ApprovalError,
+    approve,
+    auto_approval_on,
+    describe,
+    record_approval,
+    set_auto_approval,
+    set_mode,
+)
 from ticketmcp.ports import BackendError, StateStore, TicketBackend
 from ticketmcp.remote import (
     JwtVerifier,
@@ -322,18 +330,27 @@ def _cmd_approve(args: argparse.Namespace) -> int:
         pending = state.get_pending(args.change_id)
         if pending is None:
             raise CliError("no pending change with this id")
-        print(describe(pending))
+        print(describe(pending, state.approvals(args.change_id)))
         if not args.yes:
             answer = input("\nApprove exactly this change? Type 'yes' to approve: ")
             if answer.strip().lower() != "yes":
                 print("Not approved. Nothing was written.")
                 return EXIT_OK
         try:
-            token = approve(
+            progress = record_approval(
                 state, args.change_id, getpass.getuser(), policy.limits, time.time, shown=pending
             )
         except ApprovalError as exc:
             raise CliError(str(exc)) from exc
+    token = progress.token
+    if token is None:
+        left = progress.needed - len(progress.approvers)
+        print(
+            f"\nYour approval is recorded ({len(progress.approvers)} of {progress.needed}). "
+            f"{left} more operator(s) must approve it with: ticket-mcp approve {args.change_id}"
+        )
+        print("The last of them is given the token. Nothing has been written.")
+        return EXIT_OK
     minutes = policy.limits.approval_token_minutes
     print(f"\nApproved. One-time token, valid {minutes} minutes:\n\n  {token}\n")
     print("Give this token to the agent. It works once, for this change only.")
@@ -350,6 +367,19 @@ def _cmd_mode(args: argparse.Namespace) -> int:
         except ApprovalError as exc:
             raise CliError(str(exc)) from exc
     print(f"mode: {visible(before)} -> {args.mode}. Takes effect on the next call.")
+    return EXIT_OK
+
+
+def _cmd_auto_approve(args: argparse.Namespace) -> int:
+    with _open_state() as state:
+        if args.switch is None:
+            print("on" if auto_approval_on(state) else "off")
+            return EXIT_OK
+        before = set_auto_approval(state, args.switch == "on", getpass.getuser(), time.time)
+    print(
+        f"automatic approval of low-risk changes: {'on' if before else 'off'} -> {args.switch}. "
+        "Applies to changes previewed from now on."
+    )
     return EXIT_OK
 
 
@@ -508,6 +538,12 @@ def build_parser() -> argparse.ArgumentParser:
     )
     mode.add_argument("mode", nargs="?", choices=MODES)
     mode.set_defaults(handler=_cmd_mode)
+    auto = sub.add_parser(
+        "auto-approve",
+        help="show or switch automatic approval of low-risk changes (see [approvals])",
+    )
+    auto.add_argument("switch", nargs="?", choices=["on", "off"])
+    auto.set_defaults(handler=_cmd_auto_approve)
     state = sub.add_parser("state", help="manage PostgreSQL state")
     state.add_argument("action", choices=["migrate"])
     state.add_argument(

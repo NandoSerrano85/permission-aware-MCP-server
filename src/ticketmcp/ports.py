@@ -107,6 +107,22 @@ class StateStore(Protocol):
         unknown, unclaimed or already has an outcome."""
         ...
 
+    def add_approval(self, change_id: str, approver: str, at: float) -> tuple[bool, list[str]]:
+        """Record that ``approver`` approved the change. Returns whether this was new, and
+        every approver so far, oldest first. Atomic: two operators approving at once are
+        both recorded, and one operator approving twice is recorded once."""
+        ...
+
+    def approvals(self, change_id: str) -> list[str]:
+        """Who has approved the change so far, oldest first."""
+        ...
+
+    def get_setting(self, key: str) -> str | None: ...
+
+    def set_setting(self, key: str, value: str) -> str | None:
+        """Set a setting. Returns the value it replaced."""
+        ...
+
     def count_calls(
         self, keys: Sequence[tuple[str, int]], window_start: float, forget_before: float
     ) -> list[int]:

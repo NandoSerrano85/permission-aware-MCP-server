@@ -35,3 +35,14 @@ all_users_calls_per_minute = 600
 pending_change_minutes = 10
 approval_token_minutes = 5
 search_cursor_minutes = 10
+
+# Approval levels by risk. Without this section every change needs one operator.
+# [approvals]
+# # High risk: needs high_risk_approvers different operators (2 to 5), none of them the
+# # person the agent acts for.
+# high_risk_states = ["Resolved", "Closed", "Canceled"]
+# high_risk_priorities = ["1 - Critical"]
+# high_risk_approvers = 2
+# # Low risk: a work note and no state change, on a ticket with one of these priorities.
+# # It needs one operator, or none while `ticket-mcp auto-approve on` is in force.
+# low_risk_priorities = ["4 - Low", "5 - Planning"]
