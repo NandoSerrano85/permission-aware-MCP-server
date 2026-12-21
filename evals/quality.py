@@ -39,7 +39,7 @@ from ticketmcp.domain.models import Article, Ticket
 from ticketmcp.domain.scopes import ScopePolicy, parse_policy
 from ticketmcp.operator import approve
 from ticketmcp.server import build_server
-from ticketmcp.service import APPROVER_PLACEHOLDER, TicketService
+from ticketmcp.service import TicketService
 
 ROOT = Path(__file__).resolve().parent.parent
 POLICY = ROOT / "evals/quality.toml"
@@ -74,6 +74,10 @@ class QualityError(ValueError):
 
 def signed(preview: dict[str, Any], approver: str) -> str:
     """The attribution line a preview promised, with the approver's name filled in."""
+    # Imported here, not at the top: the eval gate loads these modules while running the
+    # base branch's server, which may predate the name. Only the benchmark calls this.
+    from ticketmcp.service import APPROVER_PLACEHOLDER
+
     line: str = preview["preview"]["attribution_to_add"]
     return line.replace(APPROVER_PLACEHOLDER, approver)
 
