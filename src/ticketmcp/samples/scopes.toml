@@ -28,7 +28,10 @@ may_add_work_notes = false
 may_set_states = []
 
 [limits]
+# Calls per minute, counted across every server process that shares the state store:
+# each user's own, and all users' together.
 calls_per_minute = 60
+all_users_calls_per_minute = 600
 pending_change_minutes = 10
 approval_token_minutes = 5
 search_cursor_minutes = 10

@@ -231,8 +231,24 @@ export TICKET_MCP_STATE_URL=...         # the server connects as ticketmcp_app
 
 The server's role can add audit entries but never change or delete one, and cannot alter
 the schema; triggers refuse edits to the log even from the owner. Create the role and its
-password yourself, and keep both URLs out of files that git tracks. The rate limit is
-still per process.
+password yourself, and keep both URLs out of files that git tracks.
+
+Upgrading an existing schema: run `ticket-mcp state migrate --grant-to <role>` as its
+owner before starting a newer server. The server refuses a schema older than it needs and
+says so; `--grant-to` grants the role any table a migration added.
+
+### Rate limits and the ticketing system's own
+
+Calls are counted in the state store, in one-minute windows, so every process and
+replica that shares it shares the counts: `calls_per_minute` for each user, and
+`all_users_calls_per_minute` for everyone together. A user over their own limit is
+refused without using up everyone else's. Refusals say how many seconds to wait.
+
+When ServiceNow answers 429, the server holds the account it called with until the
+`Retry-After` it sent (at least one second, at most ten minutes; ten seconds if it named
+none), and refuses calls on that account meanwhile without sending them. With the shared
+integration account that is every user; with `SERVICENOW_AUTH=per-user` it is only the
+person whose limit was reached. A write turned away with a 429 wrote nothing, and says so.
 
 ### Checking that a write landed
 
@@ -395,7 +411,9 @@ Checked by hand before publishing: the MCP Python SDK is at major version 2, whi
 - **A shared service account with basic authentication, by default.** Anyone holding those credentials bypasses this server entirely. `SERVICENOW_AUTH=per-user` removes the shared account; the server's private key and OAuth client secret then need the same care.
 - **The scope file is the security policy and is plain TOML.** Whoever can edit it can grant themselves anything. Protect it as you would the credentials.
 - **The audit log detects tampering; it does not prevent deletion.** Detecting a consistent rewrite needs a head kept outside the state file.
-- **Rate limiting is per process.**
+- **Rate limits count fixed one-minute windows.** A burst across the turn of a minute can
+  reach twice a limit. ServiceNow's own rules count per hour; set this server's limits
+  below them so its refusals come first.
 - **Pending work notes are stored in clear text** in the state file until an hour after the change expires, then deleted. The audit log never holds them.
 - **Reading is not approved.** A scoped agent can read every ticket in its groups and could be talked into repeating their contents elsewhere, if it has another tool that sends data out. This server has no such tool; the client it is connected to may.
 

@@ -31,9 +31,9 @@ from typing import Any
 
 from ticketmcp.domain.models import AuditEntry, AuditHead, Change, PendingChange, SearchCursor
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 # Applied in order; each is safe to apply again.
-_MIGRATIONS = ("001_initial.sql", "002_commit_outcome.sql")
+_MIGRATIONS = ("001_initial.sql", "002_commit_outcome.sql", "003_rate_limits.sql")
 _SCHEMA_NAME = re.compile(r"[a-z_][a-z0-9_]{0,62}")
 
 
@@ -284,6 +284,41 @@ class PostgresState:
                 (outcome, change_id),
             )
             return bool(cursor.rowcount == 1)
+
+    # --- rate limits --------------------------------------------------------------------
+
+    def count_calls(
+        self, keys: Sequence[tuple[str, int]], window_start: float, forget_before: float
+    ) -> list[int]:
+        """Count one call. Each upsert is atomic: concurrent calls never lose a count."""
+        counts: list[int] = []
+        with self._transaction() as conn:
+            for key, limit in keys:
+                row = conn.execute(
+                    "INSERT INTO rate_windows VALUES (%s, %s, 1) "
+                    "ON CONFLICT (key, window_start) DO UPDATE "
+                    "SET calls = rate_windows.calls + 1 RETURNING calls",
+                    (key, window_start),
+                ).fetchone()
+                counts.append(int(row[0]))
+                if counts[-1] > limit:
+                    break
+            if 1 in counts:
+                conn.execute("DELETE FROM rate_windows WHERE window_start < %s", (forget_before,))
+        return counts
+
+    def hold(self, key: str, until: float) -> None:
+        with self._pool.connection() as conn:
+            conn.execute(
+                "INSERT INTO holds VALUES (%s, %s) ON CONFLICT (key) DO UPDATE "
+                "SET until = greatest(holds.until, excluded.until)",
+                (key, until),
+            )
+
+    def held_until(self, key: str) -> float | None:
+        with self._pool.connection() as conn:
+            row = conn.execute("SELECT until FROM holds WHERE key = %s", (key,)).fetchone()
+        return float(row[0]) if row else None
 
     # --- search cursors ---------------------------------------------------------------
 

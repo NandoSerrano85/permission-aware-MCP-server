@@ -204,7 +204,11 @@ def test_a_new_state_file_is_readable_by_its_owner_only(tmp_path: Path) -> None:
     path = tmp_path / "private" / "state.sqlite"
     old_umask = os.umask(0o022)
     try:
-        SqliteState(path).close()
+        with SqliteState(path) as state:
+            state.append_audit(1.0, "s", "alice", "get_ticket", "h", "allowed", "d")
+            # The write-ahead log holds notes and audit entries until a checkpoint.
+            for side in ("state.sqlite-wal", "state.sqlite-shm"):
+                assert stat.S_IMODE((path.parent / side).stat().st_mode) == 0o600, side
     finally:
         os.umask(old_umask)
     assert stat.S_IMODE(path.stat().st_mode) == 0o600

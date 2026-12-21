@@ -7,6 +7,20 @@ change what tools return.
 
 ### Changed
 
+- Rate limits are counted in the state store, so every process and replica that shares
+  it shares them. A new limit, `all_users_calls_per_minute` (default 600), caps all users
+  together; `calls_per_minute` stays per user. Refusals say how many seconds to wait.
+- A ServiceNow 429 holds the account the call was made with (the shared account, or the
+  person's own in per-user mode) until its `Retry-After`, between one second and ten
+  minutes. Calls on a held account are refused without being sent. A write turned away
+  with a 429 is reported as not written and is not read back.
+- SQLite state uses write-ahead logging (`journal_mode=WAL`, `synchronous=FULL`): one
+  sync per commit instead of several, and readers in other processes no longer wait for a
+  writer. The `-wal` and `-shm` files beside it are owner-only like the file. Keep it on a
+  local disk; across hosts, use PostgreSQL state.
+- PostgreSQL state is at schema version 3. Run `ticket-mcp state migrate --grant-to
+  <role>` before starting this version, so the server role can use the two new tables.
+
 - After every write the ticket is read again. A commit returns `"confirmed": true` only
   if the re-read shows the change (its id in the work notes, and the state). A success
   the ticket does not show is now an error, logged as `mismatch`; an error after which

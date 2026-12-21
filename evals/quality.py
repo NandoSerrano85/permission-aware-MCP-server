@@ -174,7 +174,7 @@ def bench_policy() -> ScopePolicy:
                     "may_set_states": ["In Progress", "On Hold"],
                 }
             },
-            "limits": {"calls_per_minute": 10_000_000},
+            "limits": {"calls_per_minute": 10_000_000, "all_users_calls_per_minute": 10_000_000},
         }
     )
 

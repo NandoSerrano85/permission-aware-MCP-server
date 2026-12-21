@@ -19,6 +19,7 @@ import pytest
 
 from ticketmcp.adapters.fake_backend import FakeBackend
 from ticketmcp.adapters.state_postgres import (
+    SCHEMA_VERSION,
     AuditIntegrityError,
     PostgresState,
     StateUnavailableError,
@@ -203,6 +204,61 @@ def _append_from_process(kind: str, where: str, n: int, count: int) -> None:
         opened.close()
 
 
+def _count_from_process(kind: str, where: str, count: int) -> None:
+    opened = _open(kind, where)
+    try:
+        for _ in range(count):
+            opened.count_calls([("user:alice", 10_000)], 600.0, 0.0)
+    finally:
+        opened.close()
+
+
+def test_calls_counted_from_many_processes_are_counted_exactly(
+    store: StateStore, target: tuple[str, str]
+) -> None:
+    """Replicas share one count: none is lost and none is counted twice."""
+    kind = "sqlite" if target[0] == "sqlite-threads" else target[0]
+    context = multiprocessing.get_context("spawn")
+    workers = [
+        context.Process(target=_count_from_process, args=(kind, target[1], 25)) for _ in range(4)
+    ]
+    for worker in workers:
+        worker.start()
+    for worker in workers:
+        worker.join(timeout=60)
+        assert worker.exitcode == 0
+    assert store.count_calls([("user:alice", 10_000)], 600.0, 0.0) == [101]
+
+
+def test_call_counts_are_per_key_and_per_window_and_old_windows_go(store: StateStore) -> None:
+    many = 10_000
+    assert store.count_calls([("user:alice", many)], 0.0, 0.0) == [1]
+    assert store.count_calls([("user:alice", many)], 0.0, 0.0) == [2]
+    assert store.count_calls([("user:bob", many)], 0.0, 0.0) == [1]
+    assert store.count_calls([("user:alice", many)], 60.0, 0.0) == [1], "a new window at one"
+    # A new window forgets the windows before 60; counting in the first starts again.
+    assert store.count_calls([("user:bob", many)], 60.0, 60.0) == [1]
+    assert store.count_calls([("user:alice", many)], 0.0, 0.0) == [1]
+
+
+def test_counting_stops_at_the_first_key_over_its_limit(store: StateStore) -> None:
+    keys = [("user:alice", 2), ("all-users", 100)]
+    assert store.count_calls(keys, 0.0, 0.0) == [1, 1]
+    assert store.count_calls(keys, 0.0, 0.0) == [2, 2]
+    assert store.count_calls(keys, 0.0, 0.0) == [3], "over its own limit: everyone's is spared"
+    assert store.count_calls([("all-users", 100)], 0.0, 0.0) == [3]
+
+
+def test_a_hold_keeps_the_later_time(store: StateStore) -> None:
+    assert store.held_until("account:shared") is None
+    store.hold("account:shared", 1_030.0)
+    store.hold("account:shared", 1_010.0)
+    assert store.held_until("account:shared") == 1_030.0
+    store.hold("account:shared", 1_090.0)
+    assert store.held_until("account:shared") == 1_090.0
+    assert store.held_until("account:user:bob") is None
+
+
 def test_concurrent_appends_from_processes_keep_one_chain(
     store: StateStore, target: tuple[str, str]
 ) -> None:
@@ -287,6 +343,9 @@ def test_the_server_role_has_only_its_grants(pg_schema: str) -> None:
             limited.add_pending(_pending())
             assert limited.mark_used("chg_1", 2.0)
             assert limited.record_outcome("chg_1", '{"result":{}}')
+            assert limited.count_calls([("user:alice", 5)], 0.0, 0.0) == [1]
+            limited.hold("account:shared", 5.0)
+            assert limited.held_until("account:shared") == 5.0
             limited.set_mode("paused")
         import psycopg
 
@@ -323,10 +382,10 @@ def test_a_version_1_schema_is_refused_until_migrated_and_keeps_its_rows() -> No
                 "ticket_sys_id, ticket_version, fingerprint, created_at, expires_at) "
                 "VALUES ('chg_old', 'alice', 'INC1', 's', '1', 'f', 1, 2)"
             )
-        with pytest.raises(StateUnavailableError, match="version 1; this server needs 2"):
+        with pytest.raises(StateUnavailableError, match="version 1; this server needs 3"):
             PostgresState(PG_URL, schema, timeout_seconds=5)
-        assert migrate(PG_URL, schema) == 2
-        assert migrate(PG_URL, schema) == 2, "migrating again changes nothing"
+        assert migrate(PG_URL, schema) == SCHEMA_VERSION == 3
+        assert migrate(PG_URL, schema) == SCHEMA_VERSION, "migrating again changes nothing"
         with PostgresState(PG_URL, schema) as upgraded:
             old = upgraded.get_pending("chg_old")
             assert old is not None
@@ -373,7 +432,7 @@ def test_the_commands_use_postgres_when_configured(
     monkeypatch.setenv("TICKET_MCP_STATE_SCHEMA", schema)
     try:
         assert main(["state", "migrate"]) == 0
-        assert "version 2" in capsys.readouterr().out
+        assert "version 3" in capsys.readouterr().out
         assert main(["mode", "read-only"]) == 0
         assert main(["mode"]) == 0
         assert "read-only" in capsys.readouterr().out

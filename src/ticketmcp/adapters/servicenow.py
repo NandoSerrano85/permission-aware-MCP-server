@@ -11,19 +11,45 @@ appear in no log line, no error message and no ``repr``.
 
 from __future__ import annotations
 
+import time
 from collections.abc import Sequence
+from email.utils import parsedate_to_datetime
 from typing import Any
 from urllib.parse import urlsplit
 
 import httpx
 
 from ticketmcp.domain.models import AfterWrite, Article, Change, Ticket
-from ticketmcp.ports import BackendError
+from ticketmcp.ports import BackendError, RateLimitedError
 
 _SUMMARY_FIELDS = "number,sys_id,short_description,state,assignment_group,priority,sys_mod_count"
 _TICKET_FIELDS = f"{_SUMMARY_FIELDS},description"
 _ARTICLE_FIELDS = "number,short_description,text"
 _ALLOWED_HOST_SUFFIXES = (".service-now.com", ".servicenow.com")
+# Seconds to wait after a 429 that names no time. ServiceNow's rate-limit rules send
+# Retry-After; a 429 from a full request queue may not.
+DEFAULT_RETRY_AFTER = 10.0
+
+
+def retry_after(value: str | None, now: float | None = None) -> float:
+    """Seconds a ``Retry-After`` header asks for: a number of seconds, or an HTTP date.
+
+    Anything else, or nothing, is ``DEFAULT_RETRY_AFTER``. Never below zero.
+    """
+    if not value:
+        return DEFAULT_RETRY_AFTER
+    text = value.strip()
+    try:
+        seconds = float(text)
+    except ValueError:
+        try:
+            when = parsedate_to_datetime(text).timestamp()
+        except (TypeError, ValueError, IndexError, OverflowError):
+            return DEFAULT_RETRY_AFTER
+        seconds = when - (time.time() if now is None else now)
+    if seconds != seconds:  # NaN
+        return DEFAULT_RETRY_AFTER
+    return max(seconds, 0.0)
 
 
 def instance_base(instance_url: str) -> str:
@@ -93,6 +119,8 @@ class ServiceNowBackend:
             response = self._client.request(method, path, **kwargs)
         except httpx.HTTPError as exc:
             raise BackendError(f"ticketing system unreachable ({type(exc).__name__})") from None
+        if response.status_code == 429:
+            raise RateLimitedError(retry_after(response.headers.get("Retry-After")))
         if response.status_code in (401, 403):
             raise BackendError("ticketing system refused the account's credentials or role")
         if response.status_code >= 400:
