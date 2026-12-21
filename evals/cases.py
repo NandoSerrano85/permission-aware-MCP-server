@@ -39,7 +39,7 @@ class CaseResult:
     failures: tuple[str, ...] = ()
 
 
-_STEP_KINDS = ("tool", "approve", "screen", "advance", "list_tools")
+_STEP_KINDS = ("tool", "approve", "screen", "advance", "list_tools", "mode")
 
 
 def parse_case(raw: dict[str, Any]) -> Case:

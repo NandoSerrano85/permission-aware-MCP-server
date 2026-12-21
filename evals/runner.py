@@ -148,6 +148,18 @@ def _approve_step(run: _Run, number: int, step: dict[str, Any]) -> None:
     run.saved[step.get("save", "token")] = token
 
 
+def _mode_step(run: _Run, number: int, step: dict[str, Any]) -> None:
+    # Looked up when used, so a base revision without the switch fails this step
+    # instead of failing to import.
+    from ticketmcp import operator
+
+    set_mode = getattr(operator, "set_mode", None)
+    if set_mode is None:
+        run.fail("outcome", f"step {number} mode: this server has no operating modes")
+        return
+    set_mode(run.state, step["mode"], "operator", run.clock)
+
+
 def _screen_step(run: _Run, number: int, step: dict[str, Any]) -> None:
     where = f"step {number} operator screen"
     pending = run.state.get_pending(run.fill(step["screen"]))
@@ -213,6 +225,8 @@ async def run_case(case: Case, policy: ScopePolicy, fixtures: Path = FIXTURES) -
                         _approve_step(run, number, step)
                     elif "screen" in step:
                         _screen_step(run, number, step)
+                    elif "mode" in step:
+                        _mode_step(run, number, step)
                     elif "advance" in step:
                         run.clock.now += float(step["advance"])
                     else:

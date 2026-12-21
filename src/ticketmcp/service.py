@@ -18,7 +18,7 @@ from typing import Any
 from ticketmcp.domain import sanitize
 from ticketmcp.domain.approvals import TOKEN_REFUSED, commit_refusal, fingerprint
 from ticketmcp.domain.audit import hash_arguments
-from ticketmcp.domain.models import Change, PendingChange, Ticket
+from ticketmcp.domain.models import MODES, WRITE_TOOL, Change, PendingChange, Ticket
 from ticketmcp.domain.sanitize import HANDLING, InvalidInput, clean_text
 from ticketmcp.domain.scopes import ScopePolicy
 from ticketmcp.ports import BackendError, StateStore, TicketBackend
@@ -71,6 +71,8 @@ class TicketService:
         user: str,
         clock: Callable[[], float] = time.time,
         session: str | None = None,
+        enabled_tools: frozenset[str] | None = None,
+        read_only: bool = False,
     ) -> None:
         self._backend = backend
         self._policy = policy
@@ -79,6 +81,9 @@ class TicketService:
         self._clock = clock
         self.session = session or secrets.token_hex(6)
         self._calls: deque[float] = deque()
+        # Set when the server starts. They can narrow the scope file, never widen it.
+        self._enabled_tools = enabled_tools
+        self._read_only = read_only
 
     # --- shared plumbing ---------------------------------------------------------
 
@@ -104,8 +109,20 @@ class TicketService:
         self._audit(tool, arguments, outcome, detail)
         return Denied(message)
 
+    def _switched_off(self, tool: str) -> str | None:
+        """Why the operator or the deployment has turned this tool off, if it has."""
+        mode = self._state.get_mode()
+        if mode not in MODES or mode == "paused":
+            return "the server is paused by an operator"
+        if tool == WRITE_TOOL and (mode == "read-only" or self._read_only):
+            return "the server is read-only"
+        if self._enabled_tools is not None and tool not in self._enabled_tools:
+            return f"tool '{tool}' is turned off on this server"
+        return None
+
     def _enter(self, tool: str, arguments: Mapping[str, Any]) -> None:
-        """Rate limit, then tool scope. Raises ``Denied`` and audits on either failure."""
+        """Rate limit, then the operator's switches, then tool scope. Raises ``Denied``
+        and audits on any failure."""
         now = self._clock()
         while self._calls and now - self._calls[0] >= 60:
             self._calls.popleft()
@@ -114,7 +131,7 @@ class TicketService:
                 tool, arguments, "rate limit reached; try again in a minute", "rate limit exceeded"
             )
         self._calls.append(now)
-        reason = self._policy.check_tool(self._user, tool)
+        reason = self._switched_off(tool) or self._policy.check_tool(self._user, tool)
         if reason:
             raise self._deny(tool, arguments, f"not permitted: {reason}", reason)
 
@@ -153,7 +170,9 @@ class TicketService:
 
     def may_use(self, tool: str) -> bool:
         """Whether to offer a tool to this user. Every call is still checked and audited."""
-        return self._policy.check_tool(self._user, tool) is None
+        return (
+            self._switched_off(tool) is None and self._policy.check_tool(self._user, tool) is None
+        )
 
     # --- read tools --------------------------------------------------------------
 

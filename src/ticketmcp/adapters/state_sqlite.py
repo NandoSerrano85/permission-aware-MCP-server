@@ -31,6 +31,7 @@ CREATE TABLE IF NOT EXISTS audit (
 CREATE TABLE IF NOT EXISTS audit_head (
     id INTEGER PRIMARY KEY CHECK (id = 1), seq INTEGER NOT NULL, entry_hash TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 """
 _VERSION = 1  # files written before the head was recorded have version 0
 
@@ -83,6 +84,20 @@ class SqliteState:
 
     def __exit__(self, *exc: object) -> None:
         self.close()
+
+    def get_mode(self) -> str:
+        row = self._db.execute("SELECT value FROM settings WHERE key = 'mode'").fetchone()
+        return str(row[0]) if row else "normal"
+
+    def set_mode(self, mode: str) -> str:
+        with self._transaction():
+            before = self.get_mode()
+            self._db.execute(
+                "INSERT INTO settings VALUES ('mode', ?) "
+                "ON CONFLICT (key) DO UPDATE SET value = excluded.value",
+                (mode,),
+            )
+        return before
 
     def add_pending(self, pending: PendingChange) -> None:
         self._db.execute(

@@ -6,6 +6,8 @@ Configuration comes from environment variables only:
     TICKET_MCP_BACKEND   "fake" (default) or "servicenow"
     TICKET_MCP_SCOPES    scope file (default config/scopes.toml)
     TICKET_MCP_STATE     state file (default state/ticketmcp.sqlite)
+    TICKET_MCP_READ_ONLY "1" refuses every write, whatever the scope file allows
+    TICKET_MCP_TOOLS     comma-separated tools to offer; the rest are turned off
     SERVICENOW_INSTANCE_URL, SERVICENOW_USER, SERVICENOW_PASSWORD
 
 Exit codes: 0 success, 1 the audit chain is broken, 2 a usage or configuration error.
@@ -27,10 +29,10 @@ from ticketmcp.adapters.fake_backend import FakeBackend
 from ticketmcp.adapters.servicenow import ServiceNowBackend
 from ticketmcp.adapters.state_sqlite import SqliteState
 from ticketmcp.domain.audit import first_problem
-from ticketmcp.domain.models import AuditEntry
+from ticketmcp.domain.models import MODES, TOOLS, AuditEntry
 from ticketmcp.domain.sanitize import visible
 from ticketmcp.domain.scopes import ScopeConfigError, ScopePolicy, parse_policy
-from ticketmcp.operator import ApprovalError, approve, describe
+from ticketmcp.operator import ApprovalError, approve, describe, set_mode
 from ticketmcp.ports import BackendError, TicketBackend
 from ticketmcp.server import build_server
 from ticketmcp.service import Denied, TicketService
@@ -77,6 +79,26 @@ def _backend() -> TicketBackend:
         raise CliError(str(exc)) from exc
 
 
+def _enabled_tools() -> frozenset[str] | None:
+    raw = os.environ.get("TICKET_MCP_TOOLS", "").strip()
+    if not raw:
+        return None
+    names = frozenset(name.strip() for name in raw.split(",") if name.strip())
+    unknown = sorted(names - set(TOOLS))
+    if unknown:
+        raise CliError(f"TICKET_MCP_TOOLS names unknown tools: {', '.join(unknown)}")
+    return names
+
+
+def _read_only() -> bool:
+    raw = os.environ.get("TICKET_MCP_READ_ONLY", "").strip().lower()
+    if raw in ("", "0", "false", "no"):
+        return False
+    if raw in ("1", "true", "yes"):
+        return True
+    raise CliError("TICKET_MCP_READ_ONLY must be 1 or 0")
+
+
 def format_entry(entry: AuditEntry) -> str:
     """One audit line for a terminal."""
     when = datetime.fromtimestamp(entry.at, UTC).strftime("%H:%M:%S")
@@ -92,8 +114,12 @@ def _cmd_serve(args: argparse.Namespace) -> int:
     policy = _policy()
     if user not in policy.users:
         raise CliError("TICKET_MCP_USER must name a user in the scope file")
+    enabled, read_only = _enabled_tools(), _read_only()
     with _state() as state:
-        build_server(TicketService(_backend(), policy, state, user)).run("stdio")
+        service = TicketService(
+            _backend(), policy, state, user, enabled_tools=enabled, read_only=read_only
+        )
+        build_server(service).run("stdio")
     return EXIT_OK
 
 
@@ -116,6 +142,19 @@ def _cmd_approve(args: argparse.Namespace) -> int:
     minutes = policy.limits.approval_token_minutes
     print(f"\nApproved. One-time token, valid {minutes} minutes:\n\n  {token}\n")
     print("Give this token to the agent. It works once, for this change only.")
+    return EXIT_OK
+
+
+def _cmd_mode(args: argparse.Namespace) -> int:
+    with _state() as state:
+        if args.mode is None:
+            print(state.get_mode())
+            return EXIT_OK
+        try:
+            before = set_mode(state, args.mode, getpass.getuser(), time.time)
+        except ApprovalError as exc:
+            raise CliError(str(exc)) from exc
+    print(f"mode: {visible(before)} -> {args.mode}. Takes effect on the next call.")
     return EXIT_OK
 
 
@@ -234,6 +273,11 @@ def build_parser() -> argparse.ArgumentParser:
     approve_cmd.add_argument("change_id")
     approve_cmd.add_argument("--yes", action="store_true", help="skip the confirmation question")
     approve_cmd.set_defaults(handler=_cmd_approve)
+    mode = sub.add_parser(
+        "mode", help="show or change what the server may do: normal, read-only or paused"
+    )
+    mode.add_argument("mode", nargs="?", choices=MODES)
+    mode.set_defaults(handler=_cmd_mode)
     audit = sub.add_parser("audit", help="show or verify the audit log")
     audit.add_argument("action", choices=["show", "verify"])
     audit.add_argument("--session", help="show one session only")

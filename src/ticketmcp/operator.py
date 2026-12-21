@@ -12,7 +12,7 @@ from collections.abc import Callable
 
 from ticketmcp.domain.approvals import hash_token
 from ticketmcp.domain.audit import hash_arguments
-from ticketmcp.domain.models import PendingChange
+from ticketmcp.domain.models import MODES, PendingChange
 from ticketmcp.domain.sanitize import visible
 from ticketmcp.domain.scopes import Limits
 from ticketmcp.ports import StateStore
@@ -67,6 +67,29 @@ def describe(pending: PendingChange) -> str:
     if pending.change.work_note is not None:
         lines.extend(_note_lines(pending.change.work_note))
     return "\n".join(lines)
+
+
+def set_mode(state: StateStore, mode: str, operator: str, clock: Callable[[], float]) -> str:
+    """Switch the server to another mode, effective on the next call, and log it.
+
+    Returns the mode it replaced.
+
+    Raises:
+        ApprovalError: if ``mode`` is not one of ``MODES``.
+    """
+    if mode not in MODES:
+        raise ApprovalError(f"mode must be one of: {', '.join(MODES)}")
+    before = state.set_mode(mode)
+    state.append_audit(
+        clock(),
+        "operator",
+        operator,
+        "mode",
+        hash_arguments({"mode": mode}),
+        "changed",
+        f"{visible(before)} -> {mode}",
+    )
+    return before
 
 
 def approve(
