@@ -33,9 +33,14 @@ def fingerprint(user: str, ticket_number: str, ticket_version: str, change: Chan
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 
-def hash_token(token: str) -> str:
-    """Tokens are stored only as a SHA-256 hash."""
-    return hashlib.sha256(token.encode("utf-8")).hexdigest()
+def hash_token(token: str, change_fingerprint: str) -> str:
+    """The stored form of a token: a SHA-256 hash, bound to the change it approves.
+
+    The token itself is never stored. Binding the hash to the change's fingerprint means
+    that a pending change altered after approval, even by someone who can also rewrite
+    its fingerprint, no longer matches the token the operator was given.
+    """
+    return hashlib.sha256(f"{change_fingerprint}:{token}".encode()).hexdigest()
 
 
 def commit_refusal(
@@ -58,6 +63,6 @@ def commit_refusal(
         return (TOKEN_REFUSED, "no operator has approved this change")
     if now >= pending.token_expires_at:
         return (TOKEN_REFUSED, "approval token expired")
-    if not hmac.compare_digest(pending.token_hash, hash_token(token)):
+    if not hmac.compare_digest(pending.token_hash, hash_token(token, pending.fingerprint)):
         return (TOKEN_REFUSED, "approval token does not match")
     return None

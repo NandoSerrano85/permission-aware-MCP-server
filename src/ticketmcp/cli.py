@@ -136,7 +136,9 @@ def _cmd_approve(args: argparse.Namespace) -> int:
                 print("Not approved. Nothing was written.")
                 return EXIT_OK
         try:
-            token = approve(state, args.change_id, getpass.getuser(), policy.limits, time.time)
+            token = approve(
+                state, args.change_id, getpass.getuser(), policy.limits, time.time, shown=pending
+            )
         except ApprovalError as exc:
             raise CliError(str(exc)) from exc
     minutes = policy.limits.approval_token_minutes
