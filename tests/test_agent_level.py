@@ -209,24 +209,31 @@ def test_08_approved_change_commits_exactly_once(world: World) -> None:
             arguments = {"mode": "commit", "change_id": change_id, "approval_token": token}
             first = await call(client, "update_ticket", arguments)
             replay = await call(client, "update_ticket", arguments)
-        return first, replay, change_id
+            guess = await call(client, "update_ticket", {**arguments, "approval_token": "guess"})
+        return first, replay, guess, change_id
 
-    first, replay, change_id = run(body())
+    first, replay, guess, change_id = run(body())
     written = [
         "Rebooted the AP.\n\n[ticket-mcp] Requested by alice through an AI agent; "
         f"approved by operator. Change {change_id}."
     ]
     assert first[0] is False
     assert first[1]["written"] is True
+    assert first[1]["confirmed"] is True, "the ticket was read again and shows the change"
     assert first[1]["ticket"]["state"] == "In Progress"
     assert world.backend.notes == {"INC0010001": written}
-    assert replay[0] is True, "the same token cannot be used twice"
+    # A client that lost the first answer retries: it gets that answer, and nothing more
+    # is written.
+    assert replay[0] is False
+    assert replay[1] == {**first[1], "repeat": True}
     assert world.backend.notes == {"INC0010001": written}
+    assert guess[0] is True, "without the token, a used change says nothing"
     assert [o for _, o in _outcomes(world)] == [
         "previewed",
         "approved",
         "committing",
         "committed",
+        "repeated",
         "refused",
     ]
 

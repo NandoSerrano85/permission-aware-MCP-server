@@ -69,6 +69,16 @@ class PendingChange:
     token_expires_at: float | None = None
     approved_by: str | None = None
     used_at: float | None = None
+    # What the commit returned, as JSON, so that repeating it returns the same answer.
+    outcome: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class AfterWrite:
+    """A ticket as re-read after a write, and whether its work notes hold the change's id."""
+
+    ticket: Ticket
+    note_found: bool
 
 
 @dataclass(frozen=True, slots=True)

@@ -278,3 +278,25 @@ evidence = [
   "tests/test_identity.py::test_a_user_without_a_servicenow_account_reaches_nothing",
   "tests/test_identity.py::test_per_user_mode_refuses_a_shared_account_alongside_it",
 ]
+
+[[control]]
+id = "C20"
+threat = "The ticketing system answers a write with success that the ticket does not show, or with an error after the write landed; or a client retries a commit whose answer was lost and is refused. Either way the agent tells the user the wrong thing, or proposes the change again and writes it twice."
+control = "After every write the ticket is read again: the change id is looked for in its work notes and the state is compared. Only a re-read that shows the change is reported as confirmed; one that does not is an error logged as mismatch, and an error with the change on the ticket is reported as written. A commit repeated with the right token writes nothing and returns the first commit's answer, logged as repeated; one with no answer yet is refused."
+owasp_mcp = ["MCP08"]
+owasp_asi = ["ASI08", "ASI09"]
+cosai = ["T12"]
+evidence = [
+  "tests/test_write_outcomes.py::test_a_write_the_ticket_shows_is_confirmed",
+  "tests/test_write_outcomes.py::test_a_success_the_ticket_does_not_show_is_reported_as_not_confirmed",
+  "tests/test_write_outcomes.py::test_a_state_put_back_by_the_ticketing_system_is_reported",
+  "tests/test_write_outcomes.py::test_a_write_that_cannot_be_read_back_is_not_called_confirmed",
+  "tests/test_write_outcomes.py::test_an_error_after_the_write_landed_is_not_reported_as_a_failure",
+  "tests/test_write_outcomes.py::test_an_error_that_cannot_be_checked_says_the_outcome_is_unknown",
+  "tests/test_write_outcomes.py::test_a_repeat_returns_the_first_answer_and_writes_nothing",
+  "tests/test_write_outcomes.py::test_a_repeat_needs_the_token",
+  "tests/test_write_outcomes.py::test_a_repeat_before_the_first_commit_finished_writes_nothing",
+  "tests/test_servicenow.py::test_a_write_is_read_back_by_sys_id_with_its_work_notes",
+  "tests/test_agent_level.py::test_08_approved_change_commits_exactly_once",
+  "eval:write-02", "eval:write-04",
+]

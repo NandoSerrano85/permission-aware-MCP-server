@@ -227,4 +227,4 @@ class NoIdentityBackend:
     def _refuse(self, *_: Any, **__: Any) -> Any:
         raise BackendError("no ServiceNow account is configured for this user")
 
-    search_tickets = get_ticket = search_knowledge = update_ticket = _refuse
+    search_tickets = get_ticket = search_knowledge = update_ticket = read_back = _refuse

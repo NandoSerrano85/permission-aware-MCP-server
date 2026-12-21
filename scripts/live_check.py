@@ -58,6 +58,15 @@ def main() -> int:
             same = again is not None and again.sys_id == tickets[0].sys_id
             print(f"get_ticket: {'matches the search result' if same else 'MISMATCH'}")
             failures += not same
+            # The check after every write reads the ticket's work notes as one string of
+            # entries, each under a header ending "(Work notes)". Nothing is written here:
+            # if this ticket has notes, the header should be found.
+            after = backend.read_back(tickets[0], "(Work notes)")
+            same = after is not None and after.ticket.sys_id == tickets[0].sys_id
+            print(f"read_back: {'matches the search result' if same else 'MISMATCH'}")
+            failures += not same
+            shown = "yes" if after is not None and after.note_found else "no"
+            print(f"  work notes returned: {shown} (no is expected only if it has none)")
         articles = backend.search_knowledge("e", 5)
         print(f"search_knowledge: {len(articles)} returned")
     except BackendError as exc:

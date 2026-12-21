@@ -64,6 +64,8 @@ disappears.
 | R | The ticket's history names only the shared account, so nobody can tell who asked or who approved | Every write adds a note naming the requester, the approver and the change, shown in the preview; per-user mode makes ServiceNow itself record the requester (C19) |
 | E | The shared account lets one user act with another's or broader rights | Per-user mode calls ServiceNow as each person, under their own roles and ACLs; a user with no ServiceNow account reaches nothing, and the server refuses to start with a shared account alongside (C19) |
 | I | The signing key or client secret leaks | Environment and a key file readable by its owner only; never in errors, logs or `repr`; a token endpoint's reply is not repeated (C10, C19) |
+| T | ServiceNow answers a write with success but the ticket does not show it (a business rule or data policy undid it), or with an error after it landed | The ticket is read again after every write; only a re-read that shows the change is reported as confirmed, and a difference is an error logged as `mismatch` (C20) |
+| R | A client retries a commit whose answer was lost; a refusal reads as a failure and the agent proposes the change again | A repeat with the right token writes nothing and returns the first answer, logged as `repeated` (C20) |
 
 **5. Client → server over HTTP (remote mode, `serve --http`).** Anyone who can reach the port.
 

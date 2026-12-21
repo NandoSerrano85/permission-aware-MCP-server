@@ -13,18 +13,27 @@ import secrets
 import time
 from collections import deque
 from collections.abc import Callable, Mapping
-from typing import Any
+from typing import Any, NoReturn
 
 from ticketmcp.domain import cursors, sanitize
 from ticketmcp.domain.approvals import (
-    TOKEN_REFUSED,
     as_written,
     attribution,
     commit_refusal,
     fingerprint,
+    is_repeat,
 )
 from ticketmcp.domain.audit import hash_arguments
-from ticketmcp.domain.models import MODES, WRITE_TOOL, Change, PendingChange, SearchCursor, Ticket
+from ticketmcp.domain.models import (
+    MODES,
+    WRITE_TOOL,
+    AfterWrite,
+    Change,
+    PendingChange,
+    SearchCursor,
+    Ticket,
+)
+from ticketmcp.domain.outcomes import discrepancy, kept_refusal, kept_result, landed, read_kept
 from ticketmcp.domain.sanitize import HANDLING, InvalidInput, clean_text
 from ticketmcp.domain.scopes import ScopePolicy
 from ticketmcp.ports import BackendError, StateStore, TicketBackend
@@ -43,6 +52,11 @@ CURSOR_RETENTION_SECONDS = 3600
 FILL_ROUNDS = 5
 
 NOT_FOUND = "ticket not found, or outside your scope"
+# A commit of a change whose first commit has no outcome yet: still running, or stopped.
+IN_FLIGHT = (
+    "this change is already being committed, or its commit stopped before it finished. "
+    "Check the ticket before proposing the change again"
+)
 
 
 class Denied(Exception):  # noqa: N818
@@ -415,6 +429,8 @@ class TicketService:
         self._enter("update_ticket", arguments)
         now = self._clock()
         pending = self._state.get_pending(change_id)
+        if pending is not None and is_repeat(pending, self._user, approval_token):
+            return self._repeat(arguments, pending)
         refusal = commit_refusal(pending, self._user, approval_token, now)
         if refusal:
             raise self._deny(
@@ -441,8 +457,8 @@ class TicketService:
             raise self._deny(
                 "update_ticket",
                 arguments,
-                f"refused: {TOKEN_REFUSED}",
-                "change was already committed (lost a race)",
+                f"refused: {IN_FLIGHT}",
+                "change was already claimed by another commit (lost a race)",
                 "refused",
             )
         # Recorded before the write. If this fails, nothing is written. If the process dies
@@ -454,13 +470,121 @@ class TicketService:
             f"{change_id} on {ticket.number}: write starting, approved by {pending.approved_by}",
         )
         written = as_written(pending.change, attribution(pending, pending.approved_by or "?"))
-        updated = self._guarded(
-            "update_ticket", arguments, lambda: self._backend.update_ticket(ticket, written)
-        )
-        self._audit(
-            "update_ticket",
-            arguments,
-            "committed",
-            f"{change_id} on {ticket.number}, approved by {pending.approved_by}",
-        )
-        return {"written": True, "ticket": _ticket_summary(updated)}
+        updated: Ticket | None = None
+        write_error: str | None = None
+        try:
+            updated = self._backend.update_ticket(ticket, written)
+        except BackendError as exc:
+            write_error = str(exc)
+        # Neither the write's success nor its error is trusted: read the ticket again.
+        # The attribution line holds the change id, so the re-read can find this write.
+        after: AfterWrite | None = None
+        read_error: str | None = None
+        try:
+            after = self._backend.read_back(ticket, change_id)
+        except BackendError as exc:
+            read_error = str(exc)
+        where = f"{change_id} on {ticket.number}, approved by {pending.approved_by}"
+
+        if read_error is not None:
+            if write_error is not None:
+                self._settle_refusal(
+                    arguments,
+                    change_id,
+                    f"ticketing system error: {write_error}. The ticket could not be read "
+                    "again, so whether the change was written is unknown. Check the ticket "
+                    "before proposing the change again.",
+                    f"{where}: write failed ({write_error}), re-read failed ({read_error}): "
+                    "outcome unknown",
+                    "error",
+                )
+            assert updated is not None
+            return self._settle_result(
+                arguments,
+                change_id,
+                {
+                    "written": True,
+                    "confirmed": False,
+                    "change_id": change_id,
+                    "ticket": _ticket_summary(updated),
+                    "warning": (
+                        "The ticketing system accepted the change, but reading the ticket "
+                        "again failed, so it is not confirmed. Check the ticket before "
+                        "telling the user it is done."
+                    ),
+                },
+                f"{where}; not confirmed: re-read failed ({read_error})",
+            )
+        if write_error is not None and not landed(after):
+            self._settle_refusal(
+                arguments,
+                change_id,
+                f"ticketing system error: {write_error}. Reading the ticket again shows no "
+                "trace of this change. To try again, ask for a new preview.",
+                f"{where}: write failed ({write_error}); the re-read shows no trace of it",
+                "error",
+            )
+        difference = discrepancy(pending.change, after)
+        if difference is not None:
+            self._settle_refusal(
+                arguments,
+                change_id,
+                "not confirmed: the ticketing system answered the write, but reading the "
+                f"ticket again shows that {difference}. Tell the user, and do not propose "
+                "the change again until someone has looked at the ticket.",
+                f"{where}: the re-read differs: {difference}",
+                "mismatch",
+            )
+        assert after is not None
+        result: dict[str, Any] = {
+            "written": True,
+            "confirmed": True,
+            "change_id": change_id,
+            "ticket": _ticket_summary(after.ticket),
+        }
+        detail = f"{where}; confirmed on re-read"
+        if write_error is not None:
+            result["warning"] = (
+                f"The ticketing system reported an error ({write_error}), but reading the "
+                "ticket again shows the change."
+            )
+            detail = f"{where}; the write reported an error ({write_error}), the re-read shows it"
+        return self._settle_result(arguments, change_id, result, detail)
+
+    def _settle_result(
+        self, arguments: Mapping[str, Any], change_id: str, result: dict[str, Any], detail: str
+    ) -> dict[str, Any]:
+        """Keep a commit's result for a repeat, audit it, and return it."""
+        self._state.record_outcome(change_id, kept_result(result))
+        self._audit("update_ticket", arguments, "committed", detail)
+        return result
+
+    def _settle_refusal(
+        self,
+        arguments: Mapping[str, Any],
+        change_id: str,
+        message: str,
+        detail: str,
+        outcome: str,
+    ) -> NoReturn:
+        """Keep a commit's refusal for a repeat, audit it, and raise it."""
+        self._state.record_outcome(change_id, kept_refusal(message))
+        raise self._deny("update_ticket", arguments, message, detail, outcome)
+
+    def _repeat(self, arguments: Mapping[str, Any], pending: PendingChange) -> dict[str, Any]:
+        """Answer a repeated commit with the first commit's outcome. Nothing is written."""
+        if pending.outcome is None:
+            raise self._deny(
+                "update_ticket",
+                arguments,
+                f"refused: {IN_FLIGHT}",
+                f"{pending.change_id} repeated before its first commit had an outcome",
+                "refused",
+            )
+        result, refusal = read_kept(pending.outcome)
+        detail = f"{pending.change_id} repeated: returned the first commit's outcome, wrote nothing"
+        if refusal is not None:
+            raise self._deny("update_ticket", arguments, refusal, detail, "repeated")
+        assert result is not None
+        self._audit("update_ticket", arguments, "repeated", detail)
+        return {**result, "repeat": True}

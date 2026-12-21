@@ -7,6 +7,20 @@ change what tools return.
 
 ### Changed
 
+- After every write the ticket is read again. A commit returns `"confirmed": true` only
+  if the re-read shows the change (its id in the work notes, and the state). A success
+  the ticket does not show is now an error, logged as `mismatch`; an error after which
+  the ticket shows the change is reported as written, with a warning. The commit result
+  gains `confirmed`, `change_id` and sometimes `warning`. Backends implement `read_back`.
+- Repeating a commit with the same change id and token writes nothing and returns the
+  first commit's answer with `"repeat": true`, logged as `repeated`. It used to be
+  refused as a replay, which told an agent that lost the first answer that the change
+  had failed. A wrong token on a used change is still refused.
+- State gains a column for that answer. SQLite files are upgraded when opened. A
+  PostgreSQL schema must be migrated to version 2 with `ticket-mcp state migrate`
+  before the new server starts; the server refuses an older schema and says so. A
+  migrated store cannot be used by an older server.
+
 - Requires MCP SDK 2.4 or newer. 2.3 sent a generated title for every tool argument,
   which put the tool list over its budget once `search_tickets` gained `cursor`.
 - The quality benchmark's time limits apply to medians, not p95: one pause on a busy

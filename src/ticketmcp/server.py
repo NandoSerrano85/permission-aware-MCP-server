@@ -219,7 +219,9 @@ def build_server(service: TicketService | Callable[[], TicketService], **options
            written. Returns a preview and a `change_id` that expires in a few minutes.
         2. mode "commit" with that `change_id` and the `approval_token` a human operator
            gives you after approving the change in their terminal. You cannot obtain the
-           token yourself; ask the user for it.
+           token yourself; ask the user for it. The ticket is read again after the
+           write; report it as done only if the result says "confirmed": true. Repeating
+           a commit writes nothing and returns the first commit's result.
         """
         if mode == "dry_run":
             if number is None:

@@ -408,7 +408,7 @@ def _cmd_audit(args: argparse.Namespace) -> int:
 
 def run_demo(state: SqliteState, policy: ScopePolicy, out: list[str]) -> None:
     """One full session against the fake backend: reads, denials, a blocked injection
-    attempt, an approved write, a replay. Deterministic apart from ids and hashes."""
+    attempt, an approved write, a repeated commit. Deterministic apart from ids and hashes."""
     backend = FakeBackend.from_file(FIXTURES)
     ticks = iter(range(1_000_000))
 
@@ -462,7 +462,10 @@ def run_demo(state: SqliteState, policy: ScopePolicy, out: list[str]) -> None:
     attempt(
         "the agent commits with the operator's token", lambda: alice.commit_change(change_id, token)
     )
-    attempt("the agent replays the same token", lambda: alice.commit_change(change_id, token))
+    attempt(
+        "the agent repeats the commit (its answer was lost): the first answer, nothing written",
+        lambda: alice.commit_change(change_id, token),
+    )
 
 
 def _cmd_demo(args: argparse.Namespace) -> int:

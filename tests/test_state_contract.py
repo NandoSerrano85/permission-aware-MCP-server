@@ -136,6 +136,18 @@ def test_a_change_is_approved_once(store: StateStore) -> None:
     assert (stored.token_hash, stored.approved_by) == ("h" * 64, "operator")
 
 
+def test_a_commit_outcome_is_kept_once_and_only_after_a_claim(store: StateStore) -> None:
+    store.add_pending(_pending())
+    assert not store.record_outcome("chg_1", '{"result":{}}'), "not claimed yet"
+    assert store.mark_used("chg_1", 1_100.0)
+    assert store.record_outcome("chg_1", '{"result":{"written":true}}')
+    assert not store.record_outcome("chg_1", '{"refusal":"later"}'), "set once"
+    assert not store.record_outcome("chg_nope", '{"result":{}}')
+    stored = store.get_pending("chg_1")
+    assert stored is not None
+    assert stored.outcome == '{"result":{"written":true}}'
+
+
 def test_of_many_concurrent_claims_exactly_one_wins(store: StateStore) -> None:
     store.add_pending(_pending())
     results: list[bool] = []
@@ -217,15 +229,19 @@ def test_a_whole_approved_change_runs_on_the_store(store: StateStore) -> None:
     service = TicketService(backend, policy, store, "alice")
     preview = service.preview_change("INC0010001", "checked the VPN logs", None)
     token = approve(store, preview["change_id"], "operator", policy.limits, time.time)
-    assert service.commit_change(preview["change_id"], token)["written"] is True
+    first = service.commit_change(preview["change_id"], token)
+    assert first["confirmed"] is True
+    assert service.commit_change(preview["change_id"], token) == {**first, "repeat": True}
     with pytest.raises(Denied):
-        service.commit_change(preview["change_id"], token)
+        service.commit_change(preview["change_id"], "guess")
+    assert len(backend.notes["INC0010001"]) == 1
     entries, head = store.audit_snapshot()
     assert [e.outcome for e in entries] == [
         "previewed",
         "approved",
         "committing",
         "committed",
+        "repeated",
         "refused",
     ]
     assert first_problem(entries, head) is None
@@ -270,6 +286,7 @@ def test_the_server_role_has_only_its_grants(pg_schema: str) -> None:
             limited.append_audit(1.0, "s", "alice", "get_ticket", "h", "allowed", "d")
             limited.add_pending(_pending())
             assert limited.mark_used("chg_1", 2.0)
+            assert limited.record_outcome("chg_1", '{"result":{}}')
             limited.set_mode("paused")
         import psycopg
 
@@ -287,6 +304,36 @@ def test_the_server_role_has_only_its_grants(pg_schema: str) -> None:
         with _connect() as conn:
             conn.execute(f"DROP OWNED BY {role}")
             conn.execute(f"DROP ROLE {role}")
+
+
+@needs_postgres
+def test_a_version_1_schema_is_refused_until_migrated_and_keeps_its_rows() -> None:
+    schema = f"t_{secrets.token_hex(6)}"
+    import psycopg
+    from psycopg import sql
+
+    from ticketmcp.adapters.state_postgres import _script
+
+    try:
+        with psycopg.connect(PG_URL, autocommit=True) as conn:
+            conn.execute(sql.SQL("CREATE SCHEMA {}").format(sql.Identifier(schema)))
+            conn.execute(_script("001_initial.sql", schema=schema))
+            conn.execute(
+                f'INSERT INTO {schema}.pending (change_id, "user", ticket_number, '
+                "ticket_sys_id, ticket_version, fingerprint, created_at, expires_at) "
+                "VALUES ('chg_old', 'alice', 'INC1', 's', '1', 'f', 1, 2)"
+            )
+        with pytest.raises(StateUnavailableError, match="version 1; this server needs 2"):
+            PostgresState(PG_URL, schema, timeout_seconds=5)
+        assert migrate(PG_URL, schema) == 2
+        assert migrate(PG_URL, schema) == 2, "migrating again changes nothing"
+        with PostgresState(PG_URL, schema) as upgraded:
+            old = upgraded.get_pending("chg_old")
+            assert old is not None
+            assert old.outcome is None
+    finally:
+        with _connect() as conn:
+            conn.execute(f"DROP SCHEMA IF EXISTS {schema} CASCADE")
 
 
 @needs_postgres
@@ -326,7 +373,7 @@ def test_the_commands_use_postgres_when_configured(
     monkeypatch.setenv("TICKET_MCP_STATE_SCHEMA", schema)
     try:
         assert main(["state", "migrate"]) == 0
-        assert "version 1" in capsys.readouterr().out
+        assert "version 2" in capsys.readouterr().out
         assert main(["mode", "read-only"]) == 0
         assert main(["mode"]) == 0
         assert "read-only" in capsys.readouterr().out

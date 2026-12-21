@@ -31,7 +31,9 @@ from typing import Any
 
 from ticketmcp.domain.models import AuditEntry, AuditHead, Change, PendingChange, SearchCursor
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
+# Applied in order; each is safe to apply again.
+_MIGRATIONS = ("001_initial.sql", "002_commit_outcome.sql")
 _SCHEMA_NAME = re.compile(r"[a-z_][a-z0-9_]{0,62}")
 
 
@@ -89,7 +91,8 @@ def migrate(url: str, schema: str = "public", grant_to: str | None = None) -> in
             conn.execute(sql.SQL("CREATE SCHEMA IF NOT EXISTS {}").format(sql.Identifier(schema)))
             # Two migrations at once would race on CREATE TABLE IF NOT EXISTS.
             conn.execute("SELECT pg_advisory_xact_lock(hashtext('ticketmcp-migrate'))")
-            conn.execute(_script("001_initial.sql", schema=quoted))
+            for name in _MIGRATIONS:
+                conn.execute(_script(name, schema=quoted))
             if grant_to:
                 role = sql.Identifier(grant_to).as_string(conn)
                 conn.execute(_script("roles.sql", schema=quoted, role=role))
@@ -199,8 +202,9 @@ class PostgresState:
     def add_pending(self, pending: PendingChange) -> None:
         with self._pool.connection() as conn:
             conn.execute(
-                "INSERT INTO pending VALUES "
-                "(%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, NULL, NULL, NULL, NULL)",
+                'INSERT INTO pending (change_id, "user", ticket_number, ticket_sys_id, '
+                "ticket_version, work_note, state, fingerprint, created_at, expires_at) "
+                "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)",
                 (
                     pending.change_id,
                     pending.user,
@@ -220,7 +224,7 @@ class PostgresState:
             row = conn.execute(
                 'SELECT change_id, "user", ticket_number, ticket_sys_id, ticket_version, '
                 "work_note, state, fingerprint, created_at, expires_at, token_hash, "
-                "token_expires_at, approved_by, used_at FROM pending WHERE change_id = %s",
+                "token_expires_at, approved_by, used_at, outcome FROM pending WHERE change_id = %s",
                 (change_id,),
             ).fetchone()
         if row is None:
@@ -239,6 +243,7 @@ class PostgresState:
             token_expires_at=row[11],
             approved_by=row[12],
             used_at=row[13],
+            outcome=row[14],
         )
 
     def purge_pending(self, expired_before: float) -> int:
@@ -267,6 +272,16 @@ class PostgresState:
             cursor = conn.execute(
                 "UPDATE pending SET used_at = %s WHERE change_id = %s AND used_at IS NULL",
                 (at, change_id),
+            )
+            return bool(cursor.rowcount == 1)
+
+    def record_outcome(self, change_id: str, outcome: str) -> bool:
+        """Keep a claimed change's outcome. Set once, by the commit that claimed it."""
+        with self._pool.connection() as conn:
+            cursor = conn.execute(
+                "UPDATE pending SET outcome = %s "
+                "WHERE change_id = %s AND used_at IS NOT NULL AND outcome IS NULL",
+                (outcome, change_id),
             )
             return bool(cursor.rowcount == 1)
 

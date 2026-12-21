@@ -23,7 +23,7 @@ CREATE TABLE IF NOT EXISTS pending (
     change_id TEXT PRIMARY KEY, user TEXT NOT NULL, ticket_number TEXT NOT NULL,
     ticket_sys_id TEXT NOT NULL, ticket_version TEXT NOT NULL, work_note TEXT, state TEXT,
     fingerprint TEXT NOT NULL, created_at REAL NOT NULL, expires_at REAL NOT NULL,
-    token_hash TEXT, token_expires_at REAL, approved_by TEXT, used_at REAL
+    token_hash TEXT, token_expires_at REAL, approved_by TEXT, used_at REAL, outcome TEXT
 );
 CREATE TABLE IF NOT EXISTS audit (
     seq INTEGER PRIMARY KEY, at REAL NOT NULL, session TEXT NOT NULL, user TEXT NOT NULL,
@@ -39,7 +39,13 @@ CREATE TABLE IF NOT EXISTS cursors (
     position INTEGER NOT NULL, created_at REAL NOT NULL, expires_at REAL NOT NULL
 );
 """
-_VERSION = 1  # files written before the head was recorded have version 0
+# Version 0: no recorded head. Version 1: the head. Version 2: a commit's outcome.
+_VERSION = 2
+_PENDING_COLUMNS = (
+    "change_id, user, ticket_number, ticket_sys_id, ticket_version, work_note, state, "
+    "fingerprint, created_at, expires_at, token_hash, token_expires_at, approved_by, "
+    "used_at, outcome"
+)
 
 
 class SqliteState:
@@ -55,21 +61,26 @@ class SqliteState:
         self._db = sqlite3.connect(path, timeout=10, isolation_level=None, check_same_thread=False)
         self._db.executescript(_SCHEMA)
         if self._version() < _VERSION:
-            self._record_first_head()
+            self._upgrade()
 
     def _version(self) -> int:
         return int(self._db.execute("PRAGMA user_version").fetchone()[0])
 
-    def _record_first_head(self) -> None:
-        """Give a new or older file its head. Runs once per file: after that, a missing
-        head is a sign of tampering and is never quietly recreated."""
+    def _upgrade(self) -> None:
+        """Bring a new or older file to the current version, once, in one transaction."""
         with self._transaction():
-            if self._version() >= _VERSION:  # another process got here first
-                return
-            last = self._db.execute(
-                "SELECT seq, entry_hash FROM audit ORDER BY seq DESC LIMIT 1"
-            ).fetchone()
-            self._db.execute("INSERT INTO audit_head VALUES (1, ?, ?)", last or (0, GENESIS))
+            version = self._version()  # another process may have got here first
+            if version < 1:
+                # The head is recorded once per file: after that, a missing head is a
+                # sign of tampering and is never quietly recreated.
+                last = self._db.execute(
+                    "SELECT seq, entry_hash FROM audit ORDER BY seq DESC LIMIT 1"
+                ).fetchone()
+                self._db.execute("INSERT INTO audit_head VALUES (1, ?, ?)", last or (0, GENESIS))
+            if version < 2:
+                columns = {row[1] for row in self._db.execute("PRAGMA table_info(pending)")}
+                if "outcome" not in columns:
+                    self._db.execute("ALTER TABLE pending ADD COLUMN outcome TEXT")
             self._db.execute(f"PRAGMA user_version = {_VERSION}")
 
     @contextmanager
@@ -107,7 +118,9 @@ class SqliteState:
 
     def add_pending(self, pending: PendingChange) -> None:
         self._db.execute(
-            "INSERT INTO pending VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL, NULL)",
+            "INSERT INTO pending (change_id, user, ticket_number, ticket_sys_id, "
+            "ticket_version, work_note, state, fingerprint, created_at, expires_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (
                 pending.change_id,
                 pending.user,
@@ -123,7 +136,10 @@ class SqliteState:
         )
 
     def get_pending(self, change_id: str) -> PendingChange | None:
-        row = self._db.execute("SELECT * FROM pending WHERE change_id = ?", (change_id,)).fetchone()
+        row = self._db.execute(
+            f"SELECT {_PENDING_COLUMNS} FROM pending WHERE change_id = ?",  # noqa: S608
+            (change_id,),
+        ).fetchone()
         if row is None:
             return None
         return PendingChange(
@@ -140,6 +156,7 @@ class SqliteState:
             token_expires_at=row[11],
             approved_by=row[12],
             used_at=row[13],
+            outcome=row[14],
         )
 
     def purge_pending(self, expired_before: float) -> int:
@@ -185,6 +202,15 @@ class SqliteState:
         cursor = self._db.execute(
             "UPDATE pending SET used_at = ? WHERE change_id = ? AND used_at IS NULL",
             (at, change_id),
+        )
+        return cursor.rowcount == 1
+
+    def record_outcome(self, change_id: str, outcome: str) -> bool:
+        """Keep a claimed change's outcome. The WHERE clause makes it set-once."""
+        cursor = self._db.execute(
+            "UPDATE pending SET outcome = ? "
+            "WHERE change_id = ? AND used_at IS NOT NULL AND outcome IS NULL",
+            (outcome, change_id),
         )
         return cursor.rowcount == 1
 

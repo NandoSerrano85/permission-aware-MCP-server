@@ -11,7 +11,7 @@ from collections.abc import Sequence
 from dataclasses import replace
 from pathlib import Path
 
-from ticketmcp.domain.models import Article, Change, Ticket
+from ticketmcp.domain.models import AfterWrite, Article, Change, Ticket
 from ticketmcp.ports import BackendError
 
 
@@ -67,6 +67,14 @@ class FakeBackend:
         )
         self._tickets[ticket.number] = updated
         return updated
+
+    def read_back(self, ticket: Ticket, marker: str) -> AfterWrite | None:
+        self._check()
+        current = self._tickets.get(ticket.number)
+        if current is None:
+            return None
+        notes = self.notes.get(ticket.number, [])
+        return AfterWrite(current, any(marker in note for note in notes))
 
     def touch(self, number: str) -> None:
         """Simulate someone else editing the ticket."""
