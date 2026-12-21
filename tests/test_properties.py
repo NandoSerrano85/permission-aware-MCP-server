@@ -141,6 +141,7 @@ def test_the_encoded_query_is_text_and_one_group_filter_whatever_the_input(
         expected_groups[0],
         *(f"OR{condition}" for condition in expected_groups[1:]),
         "ORDERBYDESCsys_updated_on",
+        "ORDERBYsys_id",
     ]
 
 

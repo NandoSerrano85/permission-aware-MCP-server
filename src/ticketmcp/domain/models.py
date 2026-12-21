@@ -72,6 +72,23 @@ class PendingChange:
 
 
 @dataclass(frozen=True, slots=True)
+class SearchCursor:
+    """Where the next page of one user's search starts.
+
+    ``key`` is a hash of the cursor the model holds, and ``binding`` a hash of the
+    cursor with the search term; neither the cursor nor the term is stored.
+    ``position`` counts the backend's in-group matches before the next page.
+    """
+
+    key: str
+    user: str
+    binding: str
+    position: int
+    created_at: float
+    expires_at: float
+
+
+@dataclass(frozen=True, slots=True)
 class AuditHead:
     """The newest entry's number and hash, kept apart from the entries themselves."""
 

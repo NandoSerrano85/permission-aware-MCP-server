@@ -15,10 +15,10 @@ from collections import deque
 from collections.abc import Callable, Mapping
 from typing import Any
 
-from ticketmcp.domain import sanitize
+from ticketmcp.domain import cursors, sanitize
 from ticketmcp.domain.approvals import TOKEN_REFUSED, commit_refusal, fingerprint
 from ticketmcp.domain.audit import hash_arguments
-from ticketmcp.domain.models import MODES, WRITE_TOOL, Change, PendingChange, Ticket
+from ticketmcp.domain.models import MODES, WRITE_TOOL, Change, PendingChange, SearchCursor, Ticket
 from ticketmcp.domain.sanitize import HANDLING, InvalidInput, clean_text
 from ticketmcp.domain.scopes import ScopePolicy
 from ticketmcp.ports import BackendError, StateStore, TicketBackend
@@ -28,6 +28,11 @@ from ticketmcp.ports import BackendError, StateStore, TicketBackend
 # A pending change holds the text of its work note. It is kept this long after it
 # expires, so a late commit is told "expired" and not "unknown", and then deleted.
 PENDING_RETENTION_SECONDS = 3600
+# Expired search cursors are kept as long, for the same reason.
+CURSOR_RETENTION_SECONDS = 3600
+# How many times one page may go back to a backend that returned tickets outside the
+# user's groups, to fill the page. A backend that honours the filter needs one request.
+FILL_ROUNDS = 5
 
 NOT_FOUND = "ticket not found, or outside your scope"
 
@@ -176,29 +181,105 @@ class TicketService:
 
     # --- read tools --------------------------------------------------------------
 
-    def search_tickets(self, text: str, limit: int = 10) -> dict[str, Any]:
+    def search_tickets(
+        self, text: str, limit: int = 10, cursor: str | None = None
+    ) -> dict[str, Any]:
         """Search tickets by short description. Tickets outside scope are left out.
 
         Returns summaries. Descriptions are the longest field and the one strangers
-        write freely, so the model gets one only when it opens that ticket.
+        write freely, so the model gets one only when it opens that ticket. When more
+        in-scope matches exist, the result carries a ``next_cursor``: an opaque handle,
+        bound to this user and this search term, that continues the search.
         """
-        arguments = {"text": text, "limit": limit}
-        self._enter("search_tickets", arguments)
-        term = self._guarded("search_tickets", arguments, lambda: sanitize.search_term(text))
-        size = self._guarded("search_tickets", arguments, lambda: sanitize.limit(limit))
+        tool = "search_tickets"
+        arguments: dict[str, Any] = {"text": text, "limit": limit}
+        if cursor is not None:
+            arguments["cursor"] = cursor
+        self._enter(tool, arguments)
+        term = self._guarded(tool, arguments, lambda: sanitize.search_term(text))
+        size = self._guarded(tool, arguments, lambda: sanitize.limit(limit))
+        start = 0
+        if cursor is not None:
+            handle = self._guarded(tool, arguments, lambda: sanitize.cursor(cursor))
+            start = self._resume(arguments, handle, term)
         # The backend filters by group before it applies the limit. Filtering only here
         # would let the length of the result reveal tickets outside the scope.
         groups = self._policy.groups(self._user)
-        found = self._guarded(
-            "search_tickets", arguments, lambda: self._backend.search_tickets(term, size, groups)
+        page, next_position, dropped = self._guarded(
+            tool, arguments, lambda: self._fill_page(term, size, groups, start)
         )
-        # Checked again here, in case a backend ignores the filter.
-        visible = [t for t in found if self._policy.check_ticket(self._user, t) is None]
-        detail = f"{len(visible)} returned"
-        if len(found) > len(visible):
-            detail += f", {len(found) - len(visible)} dropped: backend ignored the group filter"
-        self._audit("search_tickets", arguments, "allowed", detail)
-        return {"handling": HANDLING, "tickets": [_ticket_summary(t) for t in visible]}
+        result: dict[str, Any] = {
+            "handling": HANDLING,
+            "tickets": [_ticket_summary(t) for t in page],
+        }
+        detail = f"{len(page)} returned"
+        if start:
+            detail += f" from position {start}"
+        if dropped:
+            detail += f", {dropped} dropped: backend ignored the group filter"
+        if next_position is not None:
+            result["next_cursor"] = self._issue_cursor(term, next_position)
+            detail += f", cursor issued for position {next_position}"
+        self._audit(tool, arguments, "allowed", detail)
+        return result
+
+    def _fill_page(
+        self, term: str, size: int, groups: tuple[str, ...], start: int
+    ) -> tuple[list[Ticket], int | None, int]:
+        """One page of in-scope matches from ``start``.
+
+        Returns the page, the position the next page starts at (``None`` when there are
+        no more matches), and how many tickets the backend returned outside the user's
+        groups. One match more than the page is asked for, to learn whether there is a
+        next page. Every ticket is checked again here, in case a backend ignores the
+        filter; such tickets are dropped and the page is filled from further on, so a
+        hidden ticket never takes a place in the page.
+        """
+        want = size + 1
+        kept: list[tuple[Ticket, int]] = []  # each with the position just after it
+        position, dropped, exhausted = start, 0, False
+        for _ in range(FILL_ROUNDS):
+            found = self._backend.search_tickets(term, want, groups, offset=position)[:want]
+            for index, ticket in enumerate(found):
+                if self._policy.check_ticket(self._user, ticket) is None:
+                    kept.append((ticket, position + index + 1))
+                else:
+                    dropped += 1
+            position += len(found)
+            exhausted = len(found) < want
+            if exhausted or len(kept) >= want:
+                break
+        page = [ticket for ticket, _ in kept[:size]]
+        if len(kept) > size:
+            return page, kept[size - 1][1], dropped
+        return page, None if exhausted else position, dropped
+
+    def _resume(self, arguments: Mapping[str, Any], handle: str, term: str) -> int:
+        """Where a cursor's page starts. Raises ``Denied``, audited, if it may not be used."""
+        record = self._state.get_cursor(cursors.handle_key(handle))
+        refusal = cursors.cursor_refusal(record, handle, self._user, term, self._clock())
+        if refusal:
+            raise self._deny(
+                "search_tickets", arguments, f"refused: {refusal[0]}", refusal[1], "refused"
+            )
+        assert record is not None
+        return record.position
+
+    def _issue_cursor(self, term: str, position: int) -> str:
+        now = self._clock()
+        handle = cursors.new_handle()
+        self._state.purge_cursors(now - CURSOR_RETENTION_SECONDS)
+        self._state.add_cursor(
+            SearchCursor(
+                key=cursors.handle_key(handle),
+                user=self._user,
+                binding=cursors.term_binding(handle, term),
+                position=position,
+                created_at=now,
+                expires_at=now + self._policy.limits.search_cursor_minutes * 60,
+            )
+        )
+        return handle
 
     def _scoped_ticket(self, tool: str, arguments: Mapping[str, Any], number: str) -> Ticket:
         valid = self._guarded(tool, arguments, lambda: sanitize.ticket_number(number))

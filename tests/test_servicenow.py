@@ -43,6 +43,16 @@ def _backend(handler: Any) -> tuple[ServiceNowBackend, list[httpx.Request]]:
     ), seen
 
 
+def test_a_later_page_is_asked_for_with_an_offset_in_a_total_order() -> None:
+    backend, seen = _backend(lambda r: httpx.Response(200, json={"result": [ROW]}))
+    backend.search_tickets("wi-fi", 11, ["Service Desk"], offset=40)
+    params = seen[0].url.params
+    assert params["sysparm_offset"] == "40"
+    assert params["sysparm_limit"] == "11"
+    # Ties on the update time are broken by sys_id, so an offset always means one place.
+    assert params["sysparm_query"].endswith("^ORDERBYDESCsys_updated_on^ORDERBYsys_id")
+
+
 def test_search_sends_an_encoded_query_with_basic_auth() -> None:
     backend, seen = _backend(lambda r: httpx.Response(200, json={"result": [ROW]}))
     tickets = backend.search_tickets("wi-fi", 5, ["Network", "Service Desk"])
@@ -52,9 +62,10 @@ def test_search_sends_an_encoded_query_with_basic_auth() -> None:
     assert (
         request.url.params["sysparm_query"]
         == "short_descriptionLIKEwi-fi^assignment_group.name=Network"
-        "^ORassignment_group.name=Service Desk^ORDERBYDESCsys_updated_on"
+        "^ORassignment_group.name=Service Desk^ORDERBYDESCsys_updated_on^ORDERBYsys_id"
     )
     assert request.url.params["sysparm_limit"] == "5"
+    assert "sysparm_offset" not in request.url.params, "the first page needs no offset"
     assert request.url.params["sysparm_display_value"] == "true"
     fields = request.url.params["sysparm_fields"].split(",")
     assert "sys_mod_count" in fields

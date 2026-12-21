@@ -5,6 +5,17 @@ change what tools return.
 
 ## Unreleased
 
+### Changed
+
+- `search_tickets` takes an optional `cursor`. When more in-scope matches exist than fit
+  in `limit`, the result carries a `next_cursor`; pass it back with the same `text` for
+  the next page. A cursor is bound to the user and the search text and expires after
+  `limits.search_cursor_minutes` (default 10). Another user's, an altered, a reused for
+  other text or an expired cursor is refused and logged. The published tool-list hash
+  changes.
+- The ServiceNow search orders by `sys_updated_on`, then `sys_id`, and pages with
+  `sysparm_offset`.
+
 ### Added
 
 - `python -m evals quality` (`make quality`, `make quality-full`): a benchmark of speed,

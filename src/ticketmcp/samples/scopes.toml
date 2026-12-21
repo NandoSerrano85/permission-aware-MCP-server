@@ -21,3 +21,4 @@ may_set_states = []
 calls_per_minute = 60
 pending_change_minutes = 10
 approval_token_minutes = 5
+search_cursor_minutes = 10

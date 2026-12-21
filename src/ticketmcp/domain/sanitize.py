@@ -11,6 +11,8 @@ MAX_STATE_CHARS = 40
 MAX_TEXT_OUT = 2000
 
 _TICKET_NUMBER = re.compile(r"[A-Z]{2,5}\d{5,10}")
+# The shape of every cursor this server issues: a prefix and 24 URL-safe characters.
+_CURSOR = re.compile(r"cur_[A-Za-z0-9_-]{24}")
 # Every C0 and C1 control except tab and newline. Carriage return is included: on a
 # terminal it moves the cursor back, so the text after it overwrites the text before it.
 _CONTROL = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]")
@@ -100,6 +102,17 @@ def limit(value: int, maximum: int = 20) -> int:
     if isinstance(value, bool) or not isinstance(value, int) or not 1 <= value <= maximum:
         raise InvalidInput(f"limit must be a whole number from 1 to {maximum}")
     return value
+
+
+def cursor(text: str) -> str:
+    """Check that a cursor has the shape of one this server issues.
+
+    Only the shape: whether it was issued, to whom and for what is decided by the
+    service against what it stored.
+    """
+    if not _CURSOR.fullmatch(text):
+        raise InvalidInput("cursor is not one this server issued; search again without one")
+    return text
 
 
 # Variation selectors are not format characters, but a run of them can spell out text

@@ -22,7 +22,7 @@ separate statement of the output rule; a property test keeps it equal to the ser
 | Measure | What it checks |
 |---|---|
 | Speed | p50/p95/p99 per tool; the server's own time behind a backend that takes 20 ms |
-| Chunking | largest result per tool; long text cut at 2,000 characters and marked; search honours `limit` and returns summaries only; how much of a large result set an agent can reach |
+| Chunking | largest result per tool; long text cut at 2,000 characters and marked; search honours `limit` and returns summaries only; following `next_cursor` reaches every in-scope match once, in order, with every page but the last full |
 | Scale | latency at 100, 1,000 and 10,000 tickets; 1, 4 and 16 sessions in threads sharing one state file, with no errors and every call logged once in one unbroken chain |
 | Accuracy | search precision and recall at the limit; every field of every ticket against the source; hidden tickets answered exactly like missing ones; knowledge search exact; writes exactly as previewed |
 

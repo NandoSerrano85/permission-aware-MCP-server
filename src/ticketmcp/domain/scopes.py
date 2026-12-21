@@ -34,6 +34,7 @@ class Limits:
     calls_per_minute: int = 60
     pending_change_minutes: int = 10
     approval_token_minutes: int = 5
+    search_cursor_minutes: int = 10
 
 
 @dataclass(frozen=True, slots=True)

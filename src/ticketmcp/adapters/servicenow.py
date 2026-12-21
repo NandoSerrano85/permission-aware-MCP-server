@@ -93,30 +93,36 @@ class ServiceNowBackend:
             version=_text(row.get("sys_mod_count")),
         )
 
-    def _incidents(self, query: str, limit: int, fields: str) -> list[Ticket]:
-        rows = self._request(
-            "GET",
-            "/api/now/table/incident",
-            params={
-                "sysparm_query": query,
-                "sysparm_fields": fields,
-                "sysparm_limit": str(limit),
-                "sysparm_display_value": "true",
-            },
-        )
+    def _incidents(self, query: str, limit: int, fields: str, offset: int = 0) -> list[Ticket]:
+        params = {
+            "sysparm_query": query,
+            "sysparm_fields": fields,
+            "sysparm_limit": str(limit),
+            "sysparm_display_value": "true",
+        }
+        if offset:
+            params["sysparm_offset"] = str(offset)
+        rows = self._request("GET", "/api/now/table/incident", params=params)
         return [self._ticket(row) for row in rows]
 
-    def search_tickets(self, text: str, limit: int, groups: Sequence[str]) -> list[Ticket]:
+    def search_tickets(
+        self, text: str, limit: int, groups: Sequence[str], offset: int = 0
+    ) -> list[Ticket]:
         if not groups:
             return []
         # `text` has passed sanitize.search_term and `groups` come from the scope file,
         # which refuses "^", so neither holds a separator. "^OR" binds to the condition
         # before it: text AND (group OR group).
         allowed = "^OR".join(f"assignment_group.name={group}" for group in groups)
+        # Pages are cut with sysparm_offset. sys_id breaks ties between tickets updated in
+        # the same second, so the order, and so what an offset points at, is total. A
+        # ticket updated between two pages moves to the front, and the next page may
+        # repeat one ticket; the group filter still applies to every page.
         return self._incidents(
-            f"short_descriptionLIKE{text}^{allowed}^ORDERBYDESCsys_updated_on",
+            f"short_descriptionLIKE{text}^{allowed}^ORDERBYDESCsys_updated_on^ORDERBYsys_id",
             limit,
             _SUMMARY_FIELDS,
+            offset,
         )
 
     def get_ticket(self, number: str) -> Ticket | None:
