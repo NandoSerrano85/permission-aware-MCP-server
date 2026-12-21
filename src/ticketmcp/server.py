@@ -10,6 +10,7 @@ one copy of compact JSON and a user is only shown the tools they may call.
 
 from __future__ import annotations
 
+import hashlib
 import json
 from typing import Any, Literal, NoReturn
 
@@ -93,6 +94,27 @@ class _ScopedServer(MCPServer):
             except Denied as denied:
                 raise ToolError(str(denied)) from None
             raise
+
+
+async def tool_manifest(service: TicketService) -> dict[str, Any]:
+    """Every tool definition and the instructions, as a client would receive them, with a
+    SHA-256 over both.
+
+    Published with each release, so that a client or reviewer can tell when a tool's
+    name, description, schema or hints change: a description is read by the model, and
+    changing it after users have approved the server is how a "rug pull" works.
+    """
+    server = build_server(service)
+    tools = await MCPServer.list_tools(server)  # all of them, not one user's view
+    body = {
+        "instructions": INSTRUCTIONS,
+        "tools": sorted(
+            (tool.model_dump(mode="json", by_alias=True, exclude_none=True) for tool in tools),
+            key=lambda tool: str(tool["name"]),
+        ),
+    }
+    canonical = json.dumps(body, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    return {"sha256": hashlib.sha256(canonical.encode("utf-8")).hexdigest(), **body}
 
 
 def build_server(service: TicketService) -> MCPServer:

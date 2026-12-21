@@ -9,12 +9,12 @@ from __future__ import annotations
 import json
 from typing import Any
 
-from conftest import World, call, client_for, run
+from conftest import ROOT, World, call, client_for, run
 
 from ticketmcp.adapters.fake_backend import FakeBackend
 from ticketmcp.domain.models import Ticket
 from ticketmcp.domain.scopes import ScopePolicy
-from ticketmcp.server import INSTRUCTIONS
+from ticketmcp.server import INSTRUCTIONS, tool_manifest
 
 TOOL_LIST_BUDGET = 3100  # raised for titles and explicit hints on every tool
 SEARCH_RESULT_BUDGET = 1800  # ten tickets
@@ -115,3 +115,13 @@ def test_the_tool_list_may_be_cached_but_never_shared_between_users(world: World
     assert listed.ttl_ms == 5 * 60 * 1000
     assert listed.cache_scope == "private"
     assert [t.name for t in listed.tools] == [t.name for t in _tools(world, "alice").tools]
+
+
+def test_the_published_tool_list_matches_the_server(world: World) -> None:
+    """docs/tool-list.json is published with each release so clients can pin it. Any
+    change to a tool's name, description, schema or hints must update it on purpose:
+    run `make tools-snapshot` and review the diff."""
+    published = json.loads((ROOT / "docs/tool-list.json").read_text(encoding="utf-8"))
+    live = run(tool_manifest(world.service("alice")))
+    assert live == published, "tool definitions changed: run `make tools-snapshot` and review"
+    assert live["sha256"] == published["sha256"]

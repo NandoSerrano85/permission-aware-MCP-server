@@ -16,9 +16,12 @@ Exit codes: 0 success, 1 the audit chain is broken, 2 a usage or configuration e
 from __future__ import annotations
 
 import argparse
+import asyncio
 import getpass
+import json
 import os
 import sys
+import tempfile
 import time
 import tomllib
 from collections.abc import Sequence
@@ -34,7 +37,7 @@ from ticketmcp.domain.sanitize import visible
 from ticketmcp.domain.scopes import ScopeConfigError, ScopePolicy, parse_policy
 from ticketmcp.operator import ApprovalError, approve, describe, set_mode
 from ticketmcp.ports import BackendError, TicketBackend
-from ticketmcp.server import build_server
+from ticketmcp.server import build_server, tool_manifest
 from ticketmcp.service import Denied, TicketService
 
 EXIT_OK, EXIT_BROKEN, EXIT_ERROR = 0, 1, 2
@@ -160,6 +163,17 @@ def _cmd_mode(args: argparse.Namespace) -> int:
     return EXIT_OK
 
 
+def _cmd_tools(args: argparse.Namespace) -> int:
+    with tempfile.TemporaryDirectory() as folder, SqliteState(Path(folder) / "s.sqlite") as state:
+        service = TicketService(FakeBackend([], []), ScopePolicy(users={}), state, "nobody")
+        manifest = asyncio.run(tool_manifest(service))
+    if args.json:
+        print(json.dumps(manifest, indent=2, ensure_ascii=False))
+    else:
+        print(manifest["sha256"])
+    return EXIT_OK
+
+
 def _expected_head(text: str) -> tuple[int, str]:
     seq, _, entry_hash = text.partition(":")
     if not seq.isdecimal() or int(seq) < 1 or not entry_hash:
@@ -280,6 +294,9 @@ def build_parser() -> argparse.ArgumentParser:
     )
     mode.add_argument("mode", nargs="?", choices=MODES)
     mode.set_defaults(handler=_cmd_mode)
+    tools = sub.add_parser("tools", help="print the SHA-256 of the tool definitions")
+    tools.add_argument("--json", action="store_true", help="print every definition too")
+    tools.set_defaults(handler=_cmd_tools)
     audit = sub.add_parser("audit", help="show or verify the audit log")
     audit.add_argument("action", choices=["show", "verify"])
     audit.add_argument("--session", help="show one session only")
