@@ -37,7 +37,7 @@ from ticketmcp.domain.audit import hash_arguments
 from ticketmcp.domain.models import PendingChange
 from ticketmcp.domain.sanitize import visible
 from ticketmcp.domain.scopes import ScopePolicy
-from ticketmcp.operator import ApprovalError, describe, record_approval
+from ticketmcp.operator import ApprovalError, UnknownChangeError, approve_as_shown, describe
 from ticketmcp.ports import StateStore
 
 log = logging.getLogger(__name__)
@@ -254,18 +254,19 @@ class ApprovalPage:
         return await anyio.to_thread.run_sync(self._record, operator, change_id, shown)
 
     def _record(self, operator: str, change_id: str, shown: str) -> Response:
-        pending = self._state.get_pending(change_id)
-        if pending is None:
-            raise _RefusedError(404, "no pending change with this id")
-        if shown != pending.fingerprint:
-            self._refusal(operator, f"{change_id} differs from the change shown; not approved")
-            raise _RefusedError(
-                409, "this change differs from the one you were shown; nothing was approved"
-            )
         try:
-            progress = record_approval(
-                self._state, change_id, operator, self._policy.limits, self._clock, shown=pending
+            progress = approve_as_shown(
+                self._state,
+                change_id,
+                operator,
+                shown,
+                self._policy.limits,
+                self._clock,
+                channel="approval page",
+                session=SESSION,
             )
+        except UnknownChangeError as exc:
+            raise _RefusedError(404, str(exc)) from None
         except ApprovalError as exc:
             raise _RefusedError(409, str(exc)) from None
         return JSONResponse(

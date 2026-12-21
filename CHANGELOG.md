@@ -7,6 +7,12 @@ change what tools return.
 
 ### Added
 
+- Slack approvals in remote mode. With `SLACK_BOT_TOKEN`, `SLACK_SIGNING_SECRET`,
+  `TICKET_MCP_SLACK_CHANNEL` and `TICKET_MCP_SLACK_TEAM_ID` set, each change awaiting
+  approval is posted to the channel with an Approve button. Presses must carry a valid
+  Slack signature and come from a member whose `slack_user` in the scope file has
+  `may_approve`. The token is sent only to the operator who completes the approval, in a
+  message only they can see; it passes through Slack's servers.
 - An approval page at `/approve` in remote mode, turned on by
   `TICKET_MCP_APPROVAL_CLIENT_ID`. Operators (scope-file users with `may_approve = true`)
   sign in with the same authorization server using PKCE, need the `tickets:approve`

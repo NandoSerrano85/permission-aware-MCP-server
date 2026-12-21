@@ -67,6 +67,14 @@ class TicketBackend(Protocol):
         ...
 
 
+class ApprovalNotifier(Protocol):
+    """Tells operators that a change awaits their approval, outside the MCP connection."""
+
+    def awaiting_approval(self, pending: PendingChange) -> None:
+        """Called once a change is stored. Must not raise and must not block for long."""
+        ...
+
+
 class StateStore(Protocol):
     """Pending changes and the audit log, shared by the server and the approval command."""
 

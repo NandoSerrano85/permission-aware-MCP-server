@@ -34,6 +34,10 @@ class ApprovalError(Exception):
     """The change cannot be approved. The message says why."""
 
 
+class UnknownChangeError(ApprovalError):
+    """No pending change has this id."""
+
+
 _NOTE_WIDTH = 64  # with the 12-column label, fits an 80-column terminal
 
 
@@ -217,6 +221,46 @@ def record_approval(
     detail = where if pending.approvals_needed == 1 else f"{where}, by {', '.join(approvers)}"
     state.append_audit(now, "operator", approver, "approve", arguments, "approved", detail)
     return ApprovalProgress(tuple(approvers), pending.approvals_needed, token)
+
+
+def approve_as_shown(
+    state: StateStore,
+    change_id: str,
+    approver: str,
+    fingerprint: str,
+    limits: Limits,
+    clock: Callable[[], float],
+    *,
+    channel: str,
+    session: str,
+) -> ApprovalProgress:
+    """Record an approval given away from the terminal, of the change shown as
+    ``fingerprint``: on the approval page, or by a button in Slack.
+
+    The operator saw the change some time before approving it. If the stored change is
+    no longer the one they saw, nothing is approved and the refusal is logged under
+    ``session``, with ``channel`` naming where it came from.
+
+    Raises:
+        UnknownChangeError: if no pending change has this id.
+        ApprovalError: if the change differs from the one shown, or as
+            ``record_approval`` does.
+    """
+    pending = state.get_pending(change_id)
+    if pending is None:
+        raise UnknownChangeError("no pending change with this id")
+    if fingerprint != pending.fingerprint:
+        state.append_audit(
+            clock(),
+            session,
+            approver,
+            "approve",
+            hash_arguments({"change_id": change_id}),
+            "refused",
+            f"{channel}: {change_id} differs from the change shown; not approved",
+        )
+        raise ApprovalError("this change differs from the one you were shown; nothing was approved")
+    return record_approval(state, change_id, approver, limits, clock, shown=pending)
 
 
 def approve(

@@ -9,6 +9,7 @@ The service knows nothing about MCP. ``server.py`` is a thin layer over it.
 
 from __future__ import annotations
 
+import logging
 import math
 import secrets
 import time
@@ -38,7 +39,13 @@ from ticketmcp.domain.risk import HIGH, LOW, approvals_needed, classify
 from ticketmcp.domain.sanitize import HANDLING, InvalidInput, clean_text
 from ticketmcp.domain.scopes import ScopePolicy
 from ticketmcp.operator import AUTO_APPROVER, auto_approval_on, auto_approve
-from ticketmcp.ports import BackendError, RateLimitedError, StateStore, TicketBackend
+from ticketmcp.ports import (
+    ApprovalNotifier,
+    BackendError,
+    RateLimitedError,
+    StateStore,
+    TicketBackend,
+)
 
 # The same words for "does not exist" and "outside your scope", so a caller cannot
 # probe for the existence of tickets it may not see. The audit log records which it was.
@@ -53,6 +60,7 @@ CURSOR_RETENTION_SECONDS = 3600
 # user's groups, to fill the page. A backend that honours the filter needs one request.
 FILL_ROUNDS = 5
 # Calls are counted in fixed windows of this many seconds, shared by every process.
+log = logging.getLogger(__name__)
 RATE_WINDOW_SECONDS = 60
 # A Retry-After is honoured up to this long. A longer one, or a malformed date far ahead,
 # would otherwise stop every call until someone noticed.
@@ -109,6 +117,7 @@ class TicketService:
         read_only: bool = False,
         token_check: Callable[[str], str | None] | None = None,
         account: str = "shared",
+        notifier: ApprovalNotifier | None = None,
     ) -> None:
         """``account`` names the ticketing-system account this user's calls are made with:
         "shared" for the integration account, or the user's own in per-user mode. When the
@@ -120,6 +129,8 @@ class TicketService:
         self._clock = clock
         self.session = session or secrets.token_hex(6)
         self._account = account
+        # Tells operators a change awaits them (Slack); None to leave it to the user.
+        self._notifier = notifier
         # Set when the server starts. They can narrow the scope file, never widen it.
         self._enabled_tools = enabled_tools
         self._read_only = read_only
@@ -507,9 +518,15 @@ class TicketService:
         )
         result["next_step"] = (
             f"Nothing has been written. {who} this change: in a terminal with ticket-mcp "
-            f"approve {pending.change_id}, or on the approval page. The approval token is "
-            "shown to the operator only. Ask the user for it; do not guess it."
+            f"approve {pending.change_id}, on the approval page, or in Slack where it is set "
+            "up. The approval token is shown to the operator only. Ask the user for it; do "
+            "not guess it."
         )
+        if self._notifier is not None:
+            try:
+                self._notifier.awaiting_approval(pending)
+            except Exception:  # a notifier must never cost the preview
+                log.exception("could not tell operators about %s", pending.change_id)
         return result
 
     def commit_change(self, change_id: str, approval_token: str) -> dict[str, Any]:

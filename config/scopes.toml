@@ -36,10 +36,11 @@ pending_change_minutes = 10
 approval_token_minutes = 5
 search_cursor_minutes = 10
 
-# An operator who approves on the approval page (remote mode): a subject and may_approve,
-# no tools needed.
+# An operator who approves on the approval page or in Slack (remote mode): a subject, a
+# Slack member id, or both, and may_approve; no tools needed.
 # [users.carol]
 # subject = "00u-carol-5b1e"
+# slack_user = "U0123ABCD"
 # may_approve = true
 
 # Approval levels by risk. Without this section every change needs one operator.

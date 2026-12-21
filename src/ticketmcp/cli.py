@@ -36,6 +36,13 @@ instead of TICKET_MCP_USER, and needs:
     TICKET_MCP_APPROVAL_CONNECT_ORIGINS  comma-separated origins the page may call besides
                          the issuer's, if the token endpoint is on another host
 
+Slack approvals (remote mode only; set all four or none):
+
+    SLACK_BOT_TOKEN            the Slack app's bot token (chat:write)
+    SLACK_SIGNING_SECRET       the Slack app's signing secret, to check each button press
+    TICKET_MCP_SLACK_CHANNEL   the channel id changes are posted to, such as C0123ABCD
+    TICKET_MCP_SLACK_TEAM_ID   the Slack workspace id presses must come from, such as T0123ABCD
+
 Exit codes: 0 success, 1 the audit chain is broken, 2 a usage or configuration error.
 """
 
@@ -61,6 +68,7 @@ import uvicorn
 from ticketmcp.adapters.fake_backend import FakeBackend
 from ticketmcp.adapters.servicenow import ServiceNowBackend
 from ticketmcp.adapters.servicenow_auth import PerUserServiceNow, load_signing_key
+from ticketmcp.adapters.slack import SlackClient, SlackNotifier, SlackSettings
 from ticketmcp.adapters.state_postgres import PostgresState, StateUnavailableError, migrate
 from ticketmcp.adapters.state_sqlite import PerThreadState, SqliteState
 from ticketmcp.domain.audit import first_problem
@@ -87,6 +95,7 @@ from ticketmcp.remote import (
 )
 from ticketmcp.server import build_server, tool_manifest
 from ticketmcp.service import Denied, TicketService
+from ticketmcp.slack_actions import SlackActions
 
 EXIT_OK, EXIT_BROKEN, EXIT_ERROR = 0, 1, 2
 SAMPLES = Path(__file__).resolve().parent / "samples"
@@ -274,9 +283,37 @@ def format_entry(entry: AuditEntry) -> str:
     )
 
 
+_SLACK_VARIABLES = (
+    "SLACK_BOT_TOKEN",
+    "SLACK_SIGNING_SECRET",
+    "TICKET_MCP_SLACK_CHANNEL",
+    "TICKET_MCP_SLACK_TEAM_ID",
+)
+
+
+def slack_settings() -> SlackSettings | None:
+    """Slack approvals' settings, from the environment; None when none are set."""
+    values = {name: os.environ.get(name, "").strip() for name in _SLACK_VARIABLES}
+    if not any(values.values()):
+        return None
+    missing = [name for name, value in values.items() if not value]
+    if missing:
+        raise CliError("Slack approvals need " + ", ".join(missing))
+    return SlackSettings(
+        bot_token=values["SLACK_BOT_TOKEN"],
+        signing_secret=values["SLACK_SIGNING_SECRET"],
+        channel=values["TICKET_MCP_SLACK_CHANNEL"],
+        team_id=values["TICKET_MCP_SLACK_TEAM_ID"],
+    )
+
+
 def _cmd_serve(args: argparse.Namespace) -> int:
     if args.http:
         return _serve_http(args)
+    if slack_settings() is not None:
+        raise CliError(
+            "Slack approvals need remote mode (serve --http), where Slack can reach the server"
+        )
     user = os.environ.get("TICKET_MCP_USER", "")
     policy = _policy()
     if user not in policy.users:
@@ -317,16 +354,37 @@ def _serve_http(args: argparse.Namespace) -> int:
         algorithms=config.algorithms,
         leeway_seconds=config.leeway_seconds,
     )
+    slack = slack_settings()
+    if slack is not None and not any(s.slack_user and s.may_approve for s in policy.users.values()):
+        raise CliError(
+            "Slack approvals are set up but no user in the scope file has both slack_user "
+            "and may_approve, so no press could be accepted"
+        )
     with _open_state(shared=True) as state:
+        client = SlackClient(slack.bot_token) if slack is not None else None
         directory = ServiceDirectory(
             _backend(policy, [name for name, scope in policy.users.items() if scope.subject]),
             policy,
             state,
             enabled_tools=_enabled_tools(),
             read_only=_read_only(),
+            notifier=(
+                SlackNotifier(client, slack.channel, state)
+                if slack is not None and client is not None
+                else None
+            ),
         )
-        app = build_http_app(config, directory, verifier)
-        uvicorn.run(app, host=config.bind_host, port=config.port, log_level="info")
+        actions = (
+            SlackActions(slack, policy, state, client)
+            if slack is not None and client is not None
+            else None
+        )
+        app = build_http_app(config, directory, verifier, actions)
+        try:
+            uvicorn.run(app, host=config.bind_host, port=config.port, log_level="info")
+        finally:
+            if client is not None:
+                client.close()
     return EXIT_OK
 
 
