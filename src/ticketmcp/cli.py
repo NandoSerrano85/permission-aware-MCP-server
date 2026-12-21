@@ -31,6 +31,10 @@ instead of TICKET_MCP_USER, and needs:
     TICKET_MCP_JWKS_URL        where that server publishes its signing keys
     TICKET_MCP_ALGORITHMS      comma-separated signing algorithms (default RS256,ES256)
     TICKET_MCP_ALLOWED_ORIGINS comma-separated browser origins allowed besides the public URL
+    TICKET_MCP_APPROVAL_CLIENT_ID  the OAuth client the approval page at /approve signs
+                         operators in with (a public client using PKCE); unset, no page
+    TICKET_MCP_APPROVAL_CONNECT_ORIGINS  comma-separated origins the page may call besides
+                         the issuer's, if the token endpoint is on another host
 
 Exit codes: 0 success, 1 the audit chain is broken, 2 a usage or configuration error.
 """
@@ -172,6 +176,8 @@ def remote_config(host: str, port: int) -> RemoteConfig:
             jwks_url=os.environ["TICKET_MCP_JWKS_URL"],
             algorithms=_list_env("TICKET_MCP_ALGORITHMS") or ("RS256", "ES256"),
             allowed_origins=_list_env("TICKET_MCP_ALLOWED_ORIGINS"),
+            approval_client_id=os.environ.get("TICKET_MCP_APPROVAL_CLIENT_ID") or None,
+            approval_connect_origins=_list_env("TICKET_MCP_APPROVAL_CONNECT_ORIGINS"),
             bind_host=host,
             port=port,
         )

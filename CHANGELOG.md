@@ -7,6 +7,11 @@ change what tools return.
 
 ### Added
 
+- An approval page at `/approve` in remote mode, turned on by
+  `TICKET_MCP_APPROVAL_CLIENT_ID`. Operators (scope-file users with `may_approve = true`)
+  sign in with the same authorization server using PKCE, need the `tickets:approve`
+  scope, see the terminal's screen, and approve exactly the change they were shown. No
+  session or cookie; a strict Content Security Policy.
 - Approval levels by risk, from a new `[approvals]` section in the scope file. A
   high-risk change (named states or priorities) needs two to five different operators,
   none of them the person the agent acts for; the last one is given the token. A

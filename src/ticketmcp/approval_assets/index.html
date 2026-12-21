@@ -1,0 +1,53 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Approve a ticket change</title>
+<link rel="stylesheet" href="/approve/app.css">
+<script src="/approve/app.js" defer></script>
+</head>
+<body>
+<main>
+  <h1>Approve a ticket change</h1>
+  <p class="lede">An AI agent proposed a change to a ticket. Nothing is written until enough operators approve exactly this change.</p>
+
+  <section id="signin" hidden>
+    <p>Sign in with your organization's account to review changes.</p>
+    <button id="signin-button" type="button">Sign in</button>
+  </section>
+
+  <section id="lookup" hidden>
+    <p class="who" id="who"></p>
+    <label for="change-id">Change id</label>
+    <div class="row">
+      <input id="change-id" autocomplete="off" spellcheck="false" placeholder="chg_…">
+      <button id="lookup-button" type="button">Show the change</button>
+    </div>
+  </section>
+
+  <section id="change" hidden>
+    <dl class="facts">
+      <dt>Status</dt><dd id="status"></dd>
+      <dt>Risk</dt><dd id="risk"></dd>
+      <dt>Approved by</dt><dd id="approved-by"></dd>
+      <dt>Expires in</dt><dd id="expires"></dd>
+    </dl>
+    <p class="hint">Exactly what will be written. Characters that do not print are shown escaped.</p>
+    <pre id="screen"></pre>
+    <button id="approve-button" type="button">Approve exactly this change</button>
+  </section>
+
+  <section id="result" hidden>
+    <p id="result-text"></p>
+    <div id="token-box" hidden>
+      <code id="token"></code>
+      <button id="copy-button" type="button">Copy</button>
+      <p class="hint" id="token-hint"></p>
+    </div>
+  </section>
+
+  <p id="message" role="alert"></p>
+</main>
+</body>
+</html>

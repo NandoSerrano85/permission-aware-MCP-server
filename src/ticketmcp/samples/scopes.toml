@@ -36,6 +36,12 @@ pending_change_minutes = 10
 approval_token_minutes = 5
 search_cursor_minutes = 10
 
+# An operator who approves on the approval page (remote mode): a subject and may_approve,
+# no tools needed.
+# [users.carol]
+# subject = "00u-carol-5b1e"
+# may_approve = true
+
 # Approval levels by risk. Without this section every change needs one operator.
 # [approvals]
 # # High risk: needs high_risk_approvers different operators (2 to 5), none of them the

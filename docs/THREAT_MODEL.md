@@ -81,6 +81,16 @@ disappears.
 | E | A web page in the user's browser reaches the server (DNS rebinding) | Host and Origin are checked on every request; headers that disagree with the body are refused (C17) |
 | R | A request refused at the HTTP layer leaves no trace | The step-up refusal is audited; a token that fails its checks is logged by the server without the token (C09, C15) |
 
+**5a. Operator's browser → approval page (`/approve`, remote mode).** Anyone who can reach the port, and any site the operator visits.
+
+| | Threat | Answer |
+|---|---|---|
+| S | Someone who is not an operator approves | A valid token for this server with `tickets:approve`, whose subject is a scope-file user with `may_approve`; refusals are audited (C22) |
+| T | The change is altered between the operator reading it and approving it | The page sends back the fingerprint it showed; a different stored change is refused and logged (C22, C04) |
+| E | Another site makes the operator's browser approve (CSRF) | No cookies or session: every call carries a bearer token the other site cannot read (C22) |
+| I | Script injected through a ticket note reads the token | Text is set with `textContent` only; CSP allows scripts from the server alone and no inline script; the access token stays in memory (C22, C06) |
+| I | The approval token or the sign-in code leaks through caches, history or referrers | API answers are `no-store`; the code and state leave the address bar at once; `Referrer-Policy: no-referrer` (C22) |
+
 **6. Server ↔ shared PostgreSQL state (`TICKET_MCP_STATE_URL`).** Every replica, and the operator's `approve`.
 
 | | Threat | Answer |

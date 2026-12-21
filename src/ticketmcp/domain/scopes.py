@@ -32,6 +32,8 @@ class UserScope:
     # This user's ServiceNow account (its user name or email, whichever field the
     # instance matches), when the server calls ServiceNow as each person.
     servicenow_user: str | None = None
+    # May approve changes on the approval page, signed in with this user's subject.
+    may_approve: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -147,8 +149,17 @@ def parse_policy(raw: Mapping[str, Any]) -> ScopePolicy:
             raise ScopeConfigError(
                 f"users.{name}.servicenow_user is already another user's ServiceNow account"
             )
+        may_approve = section.get("may_approve", False)
+        if not isinstance(may_approve, bool):
+            raise ScopeConfigError(f"users.{name}.may_approve must be true or false")
         users[name] = UserScope(
-            frozenset(tools), frozenset(groups), notes, frozenset(states), subject, servicenow_user
+            frozenset(tools),
+            frozenset(groups),
+            notes,
+            frozenset(states),
+            subject,
+            servicenow_user,
+            may_approve,
         )
     limits_raw = dict(raw.get("limits", {}))
     for key, value in limits_raw.items():
