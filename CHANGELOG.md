@@ -7,6 +7,13 @@ change what tools return.
 
 ### Changed
 
+- Requires MCP SDK 2.4 or newer. 2.3 sent a generated title for every tool argument,
+  which put the tool list over its budget once `search_tickets` gained `cursor`.
+- The quality benchmark's time limits apply to medians, not p95: one pause on a busy
+  machine could fail a p95 over a few dozen samples.
+
+### Changed
+
 - `search_tickets` takes an optional `cursor`. When more in-scope matches exist than fit
   in `limit`, the result carries a `next_cursor`; pass it back with the same `text` for
   the next page. A cursor is bound to the user and the search text and expires after
