@@ -345,10 +345,32 @@ async def measure_chunking(folder: Path, profile: Profile) -> dict[str, Any]:
     cut_right = cut_total = limit_right = limit_total = 0
     summaries_only = True
     reachable: list[float] = []
+    pages_full = pages_total = paged_right = paged_total = 0
     long_tickets = [t for t in data.in_scope() if len(t.description) > MAX_TEXT]
+
+    async def follow(client: Client, term: str, limit: int) -> list[str]:
+        """Every page of one search, following next_cursor to the end."""
+        nonlocal pages_full, pages_total, summaries_only
+        arguments: dict[str, Any] = {"text": term, "limit": limit}
+        found: list[str] = []
+        while True:
+            result = await call(client, "search_tickets", arguments)
+            if result.is_error:  # a refused cursor: what is left cannot be reached
+                return found
+            page = result.json()
+            sizes.setdefault("search_tickets", []).append(len(result.text))
+            found += [t["number"] for t in page["tickets"]]
+            summaries_only &= all("description" not in t for t in page["tickets"])
+            if "next_cursor" not in page:
+                return found
+            # Every page that is not the last must be full: hidden tickets take no place.
+            pages_total += 1
+            pages_full += len(page["tickets"]) == limit
+            arguments = {**arguments, "cursor": page["next_cursor"]}
 
     async def work(client: Client) -> None:
         nonlocal cut_right, cut_total, limit_right, limit_total, summaries_only
+        nonlocal paged_right, paged_total
         for ticket in data.in_scope()[:300] + long_tickets[:100]:
             result = await call(client, "get_ticket", {"number": ticket.number})
             sizes.setdefault("get_ticket", []).append(len(result.text))
@@ -365,8 +387,13 @@ async def measure_chunking(folder: Path, profile: Profile) -> dict[str, Any]:
                 limit_total += 1
                 limit_right += len(found) == min(limit, len(truth))
                 summaries_only &= all("description" not in t for t in found)
-                if limit == 20 and truth:
-                    reachable.append(len(found) / len(truth))
+            if truth:
+                # What an agent can reach by following cursors, and whether that is
+                # exactly the in-scope matches, in order, each once.
+                paged = await follow(client, term, 20)
+                reachable.append(len(set(paged) & {t.number for t in truth}) / len(truth))
+                paged_total += 1
+                paged_right += paged == [t.number for t in truth]
             result = await call(client, "search_knowledge", {"text": term, "limit": 5})
             sizes.setdefault("search_knowledge", []).append(len(result.text))
 
@@ -386,6 +413,9 @@ async def measure_chunking(folder: Path, profile: Profile) -> dict[str, Any]:
         "search_limit_honoured": round(limit_right / limit_total, 4) if limit_total else 1.0,
         "search_returns_summaries_only": summaries_only,
         "search_reachable_fraction_min": round(min(reachable), 4) if reachable else 1.0,
+        "search_paging_exact": round(paged_right / paged_total, 4) if paged_total else 1.0,
+        "search_pages_full": round(pages_full / pages_total, 4) if pages_total else 1.0,
+        "search_pages_followed": pages_total,
     }
 
 
@@ -723,8 +753,11 @@ def quality_summary(report: QualityReport) -> str:
         f"- Long text cut and marked correctly: {chunk['truncation_correct']:.1%} of "
         f"{chunk['tickets_checked']} tickets ({chunk['long_tickets_checked']} long).",
         f"- Search honours its limit: {chunk['search_limit_honoured']:.1%}.",
-        f"- Smallest share of a large result set an agent can reach: "
-        f"{chunk['search_reachable_fraction_min']:.1%} (search has no next page).",
+        f"- Smallest share of a large result set an agent can reach by following "
+        f"next_cursor: {chunk['search_reachable_fraction_min']:.1%}. Paging exact (every "
+        f"in-scope match once, in order): {chunk['search_paging_exact']:.1%}. Pages full "
+        f"but the last: {chunk['search_pages_full']:.1%} of "
+        f"{chunk['search_pages_followed']} cursors followed.",
     ]
     acc = report.results["accuracy"]
     lines += [

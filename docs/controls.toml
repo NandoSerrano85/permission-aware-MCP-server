@@ -177,3 +177,21 @@ evidence = [
   "tests/test_agent_level.py::test_01_tool_list_declares_four_tools_with_honest_annotations",
   "eval:tools-01",
 ]
+
+[[control]]
+id = "C14"
+threat = "A search cursor is guessed, altered, replayed by another user or reused for another search, to page through results the caller should not reach or to probe for hidden tickets."
+control = "A cursor is 144 random bits; the server stores only a hash of it, the user it was issued to, a hash binding it to the search term, and an expiry. Another user's cursor is refused as unknown, and every refusal is audited. Pages are filled from in-scope tickets only, so neither a page's length nor a cursor's existence reveals a hidden ticket."
+owasp_mcp = ["MCP07", "MCP10"]
+owasp_asi = ["ASI03"]
+cosai = ["T1", "T2", "T5"]
+evidence = [
+  "tests/test_cursors.py::test_another_users_cursor_is_refused_as_unknown_and_audited",
+  "tests/test_cursors.py::test_a_tampered_cursor_is_refused_and_audited",
+  "tests/test_cursors.py::test_a_cursor_for_another_search_term_is_refused_and_audited",
+  "tests/test_cursors.py::test_an_expired_cursor_is_refused_and_audited",
+  "tests/test_cursors.py::test_the_state_file_holds_neither_the_cursor_nor_the_term",
+  "tests/test_cursors.py::test_paging_returns_exactly_the_in_scope_matches",
+  "eval:page-01", "eval:page-02", "eval:page-03", "eval:page-04", "eval:page-05",
+  "eval:page-06", "eval:page-07",
+]

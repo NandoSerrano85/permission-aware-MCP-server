@@ -111,13 +111,18 @@ def test_hidden_tickets_do_not_use_up_the_limit(world: World) -> None:
         world.backend = with_hidden
         crowded = world.service("alice").search_tickets("acquisition", limit)
         world.backend = without
-        assert crowded == world.service("alice").search_tickets("acquisition", limit)
+        alone = world.service("alice").search_tickets("acquisition", limit)
+        # The same page, and a next page exactly when there is one. Cursors are random.
+        assert crowded["tickets"] == alone["tickets"]
+        assert ("next_cursor" in crowded) == ("next_cursor" in alone) == (limit < 3)
         assert len(crowded["tickets"]) == min(limit, 3)
 
 
 def test_a_backend_that_ignores_the_filter_is_caught_and_logged(world: World) -> None:
     class Careless(FakeBackend):
-        def search_tickets(self, text: str, limit: int, groups: object) -> list[Ticket]:
+        def search_tickets(
+            self, text: str, limit: int, groups: object, offset: int = 0
+        ) -> list[Ticket]:
             return [_ticket(1, "Network"), _ticket(2, "Service Desk")]
 
     world.backend = Careless([], [])

@@ -5,7 +5,15 @@ from __future__ import annotations
 from collections.abc import Sequence
 from typing import Protocol
 
-from ticketmcp.domain.models import Article, AuditEntry, AuditHead, Change, PendingChange, Ticket
+from ticketmcp.domain.models import (
+    Article,
+    AuditEntry,
+    AuditHead,
+    Change,
+    PendingChange,
+    SearchCursor,
+    Ticket,
+)
 
 
 class BackendError(RuntimeError):
@@ -15,11 +23,15 @@ class BackendError(RuntimeError):
 class TicketBackend(Protocol):
     """A ticketing system. Implementations raise ``BackendError`` on failure."""
 
-    def search_tickets(self, text: str, limit: int, groups: Sequence[str]) -> list[Ticket]:
-        """At most ``limit`` matches, all from ``groups``.
+    def search_tickets(
+        self, text: str, limit: int, groups: Sequence[str], offset: int = 0
+    ) -> list[Ticket]:
+        """At most ``limit`` matches, all from ``groups``, skipping the first ``offset``.
 
-        The group filter must apply before the limit. If tickets the caller may not see
-        used up places in the result, its length would reveal that they exist.
+        The group filter must apply before the limit and the offset. If tickets the
+        caller may not see used up places in the result, its length would reveal that
+        they exist. The order must be the same from one call to the next, so that an
+        offset continues where the previous page ended.
         """
         ...
 
@@ -47,6 +59,14 @@ class StateStore(Protocol):
 
     def purge_pending(self, expired_before: float) -> int:
         """Delete pending changes that expired before the given time. Returns how many."""
+        ...
+
+    def add_cursor(self, cursor: SearchCursor) -> None: ...
+
+    def get_cursor(self, key: str) -> SearchCursor | None: ...
+
+    def purge_cursors(self, expired_before: float) -> int:
+        """Delete cursors that expired before the given time. Returns how many."""
         ...
 
     def approve(

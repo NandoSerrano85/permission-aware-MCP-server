@@ -57,4 +57,4 @@ def test_every_piece_of_evidence_exists() -> None:
 def test_every_eval_category_backs_some_control() -> None:
     used = {item for row in MATRIX for item in row["evidence"] if item.startswith("eval:")}
     prefixes = {item.removeprefix("eval:").split("-")[0] for item in used}
-    assert prefixes >= {"read", "tools", "write", "inject", "audit", "limits", "switch"}
+    assert prefixes >= {"read", "tools", "write", "inject", "audit", "limits", "switch", "page"}

@@ -14,7 +14,7 @@ from contextlib import contextmanager
 from pathlib import Path
 
 from ticketmcp.domain.audit import GENESIS, chain_hash
-from ticketmcp.domain.models import AuditEntry, AuditHead, Change, PendingChange
+from ticketmcp.domain.models import AuditEntry, AuditHead, Change, PendingChange, SearchCursor
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS pending (
@@ -32,6 +32,10 @@ CREATE TABLE IF NOT EXISTS audit_head (
     id INTEGER PRIMARY KEY CHECK (id = 1), seq INTEGER NOT NULL, entry_hash TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS cursors (
+    key TEXT PRIMARY KEY, user TEXT NOT NULL, binding TEXT NOT NULL,
+    position INTEGER NOT NULL, created_at REAL NOT NULL, expires_at REAL NOT NULL
+);
 """
 _VERSION = 1  # files written before the head was recorded have version 0
 
@@ -139,6 +143,28 @@ class SqliteState:
     def purge_pending(self, expired_before: float) -> int:
         """Delete pending changes that expired before the given time."""
         cursor = self._db.execute("DELETE FROM pending WHERE expires_at < ?", (expired_before,))
+        return cursor.rowcount
+
+    def add_cursor(self, cursor: SearchCursor) -> None:
+        self._db.execute(
+            "INSERT INTO cursors VALUES (?, ?, ?, ?, ?, ?)",
+            (
+                cursor.key,
+                cursor.user,
+                cursor.binding,
+                cursor.position,
+                cursor.created_at,
+                cursor.expires_at,
+            ),
+        )
+
+    def get_cursor(self, key: str) -> SearchCursor | None:
+        row = self._db.execute("SELECT * FROM cursors WHERE key = ?", (key,)).fetchone()
+        return SearchCursor(*row) if row else None
+
+    def purge_cursors(self, expired_before: float) -> int:
+        """Delete cursors that expired before the given time."""
+        cursor = self._db.execute("DELETE FROM cursors WHERE expires_at < ?", (expired_before,))
         return cursor.rowcount
 
     def approve(

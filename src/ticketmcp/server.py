@@ -179,11 +179,12 @@ def build_server(service: TicketService) -> MCPServer:
         return register
 
     @tool(title="Search tickets", annotations=_READ, structured_output=False)
-    def search_tickets(text: str, limit: int = 10) -> str:
+    def search_tickets(text: str, limit: int = 10, cursor: str | None = None) -> str:
         """Search tickets by words in the short description. Returns at most `limit`
         (1 to 20) summaries of tickets you are allowed to see. Use get_ticket for a
-        ticket's description."""
-        return run(lambda: service.search_tickets(text, limit))
+        ticket's description. If the result has `next_cursor`, pass it as `cursor`
+        with the same `text` for the next page."""
+        return run(lambda: service.search_tickets(text, limit, cursor))
 
     @tool(title="Read a ticket", annotations=_READ, structured_output=False)
     def get_ticket(number: str) -> str:

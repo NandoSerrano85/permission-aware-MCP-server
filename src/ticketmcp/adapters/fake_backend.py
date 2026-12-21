@@ -33,7 +33,9 @@ class FakeBackend:
         if self.fail_with:
             raise BackendError(self.fail_with)
 
-    def search_tickets(self, text: str, limit: int, groups: Sequence[str]) -> list[Ticket]:
+    def search_tickets(
+        self, text: str, limit: int, groups: Sequence[str], offset: int = 0
+    ) -> list[Ticket]:
         self._check()
         needle = text.lower()
         hits = [
@@ -41,7 +43,8 @@ class FakeBackend:
             for t in self._tickets.values()
             if needle in t.short_description.lower() and t.assignment_group in groups
         ]
-        return hits[:limit]
+        # Insertion order, which never changes: an offset always means the same place.
+        return hits[offset : offset + limit]
 
     def get_ticket(self, number: str) -> Ticket | None:
         self._check()

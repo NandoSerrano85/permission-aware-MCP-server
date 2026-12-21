@@ -208,6 +208,7 @@ def test_the_golden_set_covers_every_category_and_tool() -> None:
         "audit",
         "limits",
         "operator_switches",
+        "search_paging",
     }
     tools = {step["tool"] for case in cases for step in case.steps if "tool" in step}
     assert tools >= {"search_tickets", "get_ticket", "search_knowledge", "update_ticket"}

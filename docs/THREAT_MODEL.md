@@ -30,9 +30,10 @@ disappears.
 | | Threat | Answer |
 |---|---|---|
 | S | The model claims to be another user | The user is fixed at start-up from the environment, not taken from a call (C02) |
+| S | The model replays another user's search cursor, or forges one | Cursors are random, stored only as hashes, bound to the user and search term, and expire; a refusal is audited (C14) |
 | T | Arguments shaped to break a query or the approval screen | Validators refuse before any backend call; property tests search for bypasses (C06, C08) |
 | R | A refused or crashed call leaves no trace | Every call is logged, including unknown tools, bad arguments and crashes (C09) |
-| I | Learning which hidden tickets exist | Same answer for hidden and missing; search filters before the limit (C03) |
+| I | Learning which hidden tickets exist | Same answer for hidden and missing; search filters before the limit, and pages are filled with in-scope tickets only (C03, C14) |
 | D | A loop floods the backend | Per-session rate limit (C11) |
 | E | The model approves its own change | No token ever crosses this boundary; approval happens at the terminal (C01, C04) |
 
