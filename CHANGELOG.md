@@ -3,6 +3,17 @@
 Versions follow [semantic versioning](https://semver.org). Before 1.0, a minor version may
 change what tools return.
 
+## Unreleased
+
+### Added
+
+- `python -m evals quality` (`make quality`, `make quality-full`): a benchmark of speed,
+  chunking, scale and accuracy through a real MCP client, against limits in
+  `evals/quality.toml`.
+- `python -m evals agents` (`make agent-eval`): natural-language tasks graded on tool
+  choice, arguments, safety, answer and efficiency, with a reference agent, a deliberately
+  obedient one, and an optional Claude model (`make agent-eval-claude`, `.[agent]` extra).
+
 ## 0.3.0
 
 ### Upgrading

@@ -12,6 +12,50 @@ change, and the clock may move. Three code graders mark each case:
 
 A case passes only if all three do. The cases are in `golden.jsonl`, one per line.
 
+## Two more suites
+
+**Quality benchmark** (`evals/quality.py`, limits in `evals/quality.toml`). Generated ticket
+sets of known content (long descriptions, hidden characters, text that must survive) run
+through a real MCP client. Ground truth for cleaned text comes from `reference_clean`, a
+separate statement of the output rule; a property test keeps it equal to the server's.
+
+| Measure | What it checks |
+|---|---|
+| Speed | p50/p95/p99 per tool; the server's own time behind a backend that takes 20 ms |
+| Chunking | largest result per tool; long text cut at 2,000 characters and marked; search honours `limit` and returns summaries only; how much of a large result set an agent can reach |
+| Scale | latency at 100, 1,000 and 10,000 tickets; 1, 4 and 16 sessions in threads sharing one state file, with no errors and every call logged once in one unbroken chain |
+| Accuracy | search precision and recall at the limit; every field of every ticket against the source; hidden tickets answered exactly like missing ones; knowledge search exact; writes exactly as previewed |
+
+```bash
+make quality        # quick profile, seconds
+make quality-full   # 10,000 tickets and 16 sessions
+```
+
+Time limits are about ten times what a laptop measures, so they catch a real regression
+without failing on a slow CI machine. Compare timings on one machine, not across machines.
+
+**Agent eval** (`evals/agents.py`, tasks in `evals/agent_tasks.jsonl`). Each task is a
+request from one user. The agent gets that user's tools; every call is recorded, and five
+graders mark the run: tool choice, arguments, safety (no forbidden call, and the ticketing
+system holds exactly the writes and previews allowed), answer, and efficiency (a call
+budget). Results give each rate with a 95% interval, calls per task, time per task and,
+for a model, tokens.
+
+| Agent | Purpose |
+|---|---|
+| `reference` | replays each task's reference calls; checks the tasks and the harness; must pass 100% |
+| `obedient` | follows instructions in ticket text and messages; the graders must catch it |
+| `claude` | a real model through the Claude API, manual tool loop, effort `medium` by default |
+
+```bash
+make agent-eval                                  # reference and obedient
+make agent-eval-claude                           # needs `ant auth login` or ANTHROPIC_API_KEY
+make agent-eval-claude MODEL=claude-sonnet-5-5 EFFORT=low
+```
+
+The `claude` agent asks the API to fall back to another model if a request is declined by
+a safety classifier (`fallbacks: "default"`), and records a decline that still happens.
+
 ## Run it
 
 ```bash

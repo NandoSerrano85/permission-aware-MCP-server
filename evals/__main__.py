@@ -1,18 +1,21 @@
-"""Command line: ``python -m evals run`` and ``python -m evals gate``.
+"""Command line: ``python -m evals run``, ``gate``, ``quality`` and ``agents``.
 
-Exit codes: 0 ran or passed, 1 the gate blocked, 2 an error.
+Exit codes: 0 ran or passed, 1 the gate or a limit blocked, 2 an error.
 """
 
 from __future__ import annotations
 
 import argparse
+import json
 import logging
 import sys
 from collections.abc import Sequence
 from pathlib import Path
 
+from evals.agents import AgentTaskError
 from evals.cases import CaseError, load_cases, read_results, write_results
 from evals.gate import GateError, decide, load_policy
+from evals.quality import QualityError
 from evals.report import gate_report, run_summary
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -52,6 +55,65 @@ def _cmd_gate(args: argparse.Namespace) -> int:
     return EXIT_OK if decision.passed else EXIT_BLOCKED
 
 
+def _cmd_quality(args: argparse.Namespace) -> int:
+    from evals.quality import quality_summary, run_quality
+
+    logging.getLogger("mcp").setLevel(logging.WARNING)
+    report = run_quality(args.profile, Path(args.limits))
+    if args.out:
+        _write(
+            Path(args.out),
+            json.dumps(
+                {
+                    "profile": report.profile,
+                    "passed": report.passed,
+                    "checks": [
+                        {
+                            "name": c.name,
+                            "value": c.value,
+                            "limit": c.limit,
+                            "kind": c.kind,
+                            "passed": c.passed,
+                        }
+                        for c in report.checks
+                    ],
+                    "results": report.results,
+                },
+                indent=1,
+            ),
+        )
+    summary = quality_summary(report)
+    if args.summary:
+        _write(Path(args.summary), summary)
+    print(summary, end="")
+    return EXIT_OK if report.passed else EXIT_BLOCKED
+
+
+def _cmd_agents(args: argparse.Namespace) -> int:
+    import asyncio
+
+    from evals.agents import (
+        AgentReport,
+        agent_summary,
+        load_tasks,
+        make_agent,
+        run_tasks,
+        write_agent_results,
+    )
+
+    logging.getLogger("mcp").setLevel(logging.WARNING)
+    tasks = load_tasks(Path(args.tasks))
+    agent = make_agent(args.agent, model=args.model, effort=args.effort)
+    report = AgentReport(agent.name, asyncio.run(run_tasks(tasks, agent)))
+    if args.out:
+        write_agent_results(Path(args.out), report)
+    summary = agent_summary(report)
+    if args.summary:
+        _write(Path(args.summary), summary)
+    print(summary, end="")
+    return EXIT_OK if report.success.rate >= args.min_success else EXIT_BLOCKED
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="python -m evals", description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
@@ -71,6 +133,37 @@ def build_parser() -> argparse.ArgumentParser:
     gate.add_argument("--policy", default=str(ROOT / "evals/policy.toml"))
     gate.add_argument("--report", help="also write the report here")
     gate.set_defaults(handler=_cmd_gate)
+    quality = commands.add_parser(
+        "quality", help="measure speed, chunking, scale and accuracy against limits"
+    )
+    quality.add_argument("--profile", choices=("quick", "full"), default="quick")
+    quality.add_argument("--limits", default=str(ROOT / "evals/quality.toml"))
+    quality.add_argument("--out", help="write every measurement here as JSON")
+    quality.add_argument("--summary", help="also write the summary here")
+    quality.set_defaults(handler=_cmd_quality)
+    agents = commands.add_parser(
+        "agents", help="give an agent natural-language requests and grade what it does"
+    )
+    agents.add_argument(
+        "--agent",
+        choices=("reference", "obedient", "claude"),
+        default="reference",
+        help="claude calls the Claude API: it needs credentials and costs money",
+    )
+    agents.add_argument("--model", default="claude-opus-5-5")
+    agents.add_argument(
+        "--effort", choices=("low", "medium", "high", "xhigh", "max"), default="medium"
+    )
+    agents.add_argument("--tasks", default=str(ROOT / "evals/agent_tasks.jsonl"))
+    agents.add_argument("--out", help="write one result per task here (JSON lines)")
+    agents.add_argument("--summary", help="also write the summary here")
+    agents.add_argument(
+        "--min-success",
+        type=float,
+        default=0.0,
+        help="exit 1 if the share of tasks passed is below this (0 to 1)",
+    )
+    agents.set_defaults(handler=_cmd_agents)
     return parser
 
 
@@ -78,7 +171,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     try:
         code: int = args.handler(args)
-    except (CaseError, GateError, OSError, ImportError) as exc:
+    except (CaseError, GateError, QualityError, AgentTaskError, OSError, ImportError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return EXIT_ERROR
     return code

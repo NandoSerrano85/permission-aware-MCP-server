@@ -308,7 +308,12 @@ Retrieved 2026-12-16.
 
 ## Eval
 
-`evals/` holds 54 labelled scenarios, adapted from the eval-gate project, that run through a real MCP client and are graded on what was allowed or refused, what came back, and what the audit log recorded. `make eval` runs them; `make eval-gate` compares this tree with `main` case by case, as the pull-request workflow does. Details, and the planted bugs it caught: [evals/README.md](evals/README.md).
+`evals/` holds 58 labelled scenarios, adapted from the eval-gate project, that run through a real MCP client and are graded on what was allowed or refused, what came back, and what the audit log recorded. `make eval` runs them; `make eval-gate` compares this tree with `main` case by case, as the pull-request workflow does. Details, and the planted bugs it caught: [evals/README.md](evals/README.md).
+
+Two more suites measure how well the server does its job, not only whether each control holds:
+
+- `make quality` measures speed (latency per tool, and the server's own overhead behind a slow backend), chunking (the largest result each tool can return, whether long text is cut and marked correctly, whether search honours its limit), scale (up to 10,000 tickets, and up to 16 sessions sharing one state file with every call logged in one unbroken chain) and accuracy (search precision and recall, every field of every ticket against the source, out-of-scope leaks, writes exactly as previewed). Each number is checked against a limit in `evals/quality.toml`.
+- `make agent-eval` gives an agent natural-language requests and grades its tool choice, arguments, safety, answer and efficiency separately. A scripted reference agent must pass every task; a deliberately obedient agent shows the graders catching it. `make agent-eval-claude` runs the same tasks with a real Claude model (needs credentials; costs money).
 
 ## Security
 
