@@ -7,6 +7,11 @@
 # the `sub` claim of their access tokens, as your authorization server issues it, e.g.
 #   subject = "00u1a2b3c4d5e6f7g8h9"
 # A user without one cannot be reached over HTTP. Names are never matched against `sub`.
+#
+# With SERVICENOW_AUTH=per-user, ServiceNow is called as each person, so each user also
+# needs `servicenow_user`: their ServiceNow account, in whichever field the instance's
+# JWT endpoint matches (user name or email), e.g.
+#   servicenow_user = "alice.smith@example.com"
 
 [users.alice]
 # A service-desk agent: reads her group's tickets and may propose changes to them.

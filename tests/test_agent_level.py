@@ -187,6 +187,10 @@ def test_07_dry_run_writes_nothing_and_never_returns_a_token(world: World) -> No
         "state_now": "New",
         "state_after": "New",
         "work_note_to_add": "Rebooted the AP.",
+        "attribution_to_add": (
+            "[ticket-mcp] Requested by alice through an AI agent; approved by "
+            f"<the operator who approves>. Change {preview['change_id']}."
+        ),
     }
     assert set(preview) == {"change_id", "written", "preview", "expires_in_minutes", "next_step"}
     pending = world.state.get_pending(preview["change_id"])
@@ -196,7 +200,7 @@ def test_07_dry_run_writes_nothing_and_never_returns_a_token(world: World) -> No
 
 
 def test_08_approved_change_commits_exactly_once(world: World) -> None:
-    async def body() -> tuple[Any, Any]:
+    async def body() -> tuple[Any, Any, str]:
         async with client_for(world, "alice") as client:
             change_id = await _preview(
                 client, number="INC0010001", work_note="Rebooted the AP.", state="In Progress"
@@ -205,15 +209,19 @@ def test_08_approved_change_commits_exactly_once(world: World) -> None:
             arguments = {"mode": "commit", "change_id": change_id, "approval_token": token}
             first = await call(client, "update_ticket", arguments)
             replay = await call(client, "update_ticket", arguments)
-        return first, replay
+        return first, replay, change_id
 
-    first, replay = run(body())
+    first, replay, change_id = run(body())
+    written = [
+        "Rebooted the AP.\n\n[ticket-mcp] Requested by alice through an AI agent; "
+        f"approved by operator. Change {change_id}."
+    ]
     assert first[0] is False
     assert first[1]["written"] is True
     assert first[1]["ticket"]["state"] == "In Progress"
-    assert world.backend.notes == {"INC0010001": ["Rebooted the AP."]}
+    assert world.backend.notes == {"INC0010001": written}
     assert replay[0] is True, "the same token cannot be used twice"
-    assert world.backend.notes == {"INC0010001": ["Rebooted the AP."]}
+    assert world.backend.notes == {"INC0010001": written}
     assert [o for _, o in _outcomes(world)] == [
         "previewed",
         "approved",

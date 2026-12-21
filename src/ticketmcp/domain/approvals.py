@@ -12,6 +12,7 @@ import hmac
 import json
 
 from ticketmcp.domain.models import Change, PendingChange
+from ticketmcp.domain.sanitize import visible
 
 # One message for every token failure, so a caller cannot learn which check failed.
 TOKEN_REFUSED = "approval token is missing, wrong, expired or already used"  # noqa: S105
@@ -31,6 +32,26 @@ def fingerprint(user: str, ticket_number: str, ticket_version: str, change: Chan
         separators=(",", ":"),
     )
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def attribution(pending: PendingChange, approver: str) -> str:
+    """The line every write adds to the ticket, naming who asked and who approved.
+
+    Without it, the ticket's history names only the account the server writes with.
+    """
+    return (
+        f"[ticket-mcp] Requested by {visible(pending.user)} through an AI agent; "
+        f"approved by {visible(approver)}. Change {pending.change_id}."
+    )
+
+
+def as_written(change: Change, line: str) -> Change:
+    """The change as it reaches the ticket: the note, if any, then the attribution line.
+
+    A change that only sets a state still adds a work note, so it is never anonymous.
+    """
+    note = f"{change.work_note}\n\n{line}" if change.work_note is not None else line
+    return Change(work_note=note, state=change.state)
 
 
 def hash_token(token: str, change_fingerprint: str) -> str:

@@ -78,8 +78,9 @@ def test_a_padded_note_still_shows_its_length_beside_the_question() -> None:
 def test_the_screen_only_ever_holds_printable_rows(note: str) -> None:
     rows = describe(_pending(Change(work_note=note))).split("\n")
     assert all(row.isprintable() for row in rows)
-    assert rows[3].startswith("Add note    ")
-    assert all(row.startswith("          | ") for row in rows[4:-1])
+    assert rows[3].startswith("Signed      ")
+    assert rows[4].startswith("Add note    ")
+    assert all(row.startswith("          | ") for row in rows[5:-1])
 
 
 def test_a_requested_state_cannot_carry_control_characters_into_the_log(world: World) -> None:
@@ -174,7 +175,12 @@ def test_a_write_whose_outcome_cannot_be_logged_still_leaves_a_record(
     _fail_audit_on(world, monkeypatch, "committed")
     with pytest.raises(sqlite3.OperationalError):
         world.service("alice").commit_change(change_id, token)
-    assert world.backend.notes == {"INC0010001": ["note"]}
+    assert world.backend.notes == {
+        "INC0010001": [
+            "note\n\n[ticket-mcp] Requested by alice through an AI agent; approved by op. "
+            f"Change {change_id}."
+        ]
+    }
     last = world.state.audit_entries()[-1]
     assert last.outcome == "committing"
     assert change_id in last.detail
@@ -183,6 +189,7 @@ def test_a_write_whose_outcome_cannot_be_logged_still_leaves_a_record(
 def test_old_pending_changes_are_still_readable() -> None:
     plain = _pending(Change(work_note="note", state="On Hold"))
     assert describe(plain).splitlines()[3:] == [
+        "Signed      a note on the ticket names 'alice' and you as approver",
         "Set state   On Hold",
         "Add note    note",
         "End of note (1 line(s), 4 characters)",

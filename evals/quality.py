@@ -72,6 +72,16 @@ class QualityError(ValueError):
 # --- the reference: what correct output looks like ----------------------------------------
 
 
+def signed(preview: dict[str, Any], approver: str) -> str:
+    """The attribution line a preview promised, with the approver's name filled in."""
+    # Imported here, not at the top: the eval gate loads these modules while running the
+    # base branch's server, which may predate the name. Only the benchmark calls this.
+    from ticketmcp.service import APPROVER_PLACEHOLDER
+
+    line: str = preview["preview"]["attribution_to_add"]
+    return line.replace(APPROVER_PLACEHOLDER, approver)
+
+
 def reference_clean(text: str) -> str:
     """The output rule, restated: no control characters but tab and newline, no format
     characters, surrogates or variation selectors; Windows and old Mac line endings
@@ -596,7 +606,10 @@ async def measure_accuracy(folder: Path, profile: Profile) -> dict[str, Any]:
             writes_right += (
                 after is not None
                 and after.state == state
-                and bench.backend.notes.get(ticket.number) == [note]
+                # Exactly the previewed note, then the previewed attribution line with
+                # the approver's name in place of the placeholder.
+                and bench.backend.notes.get(ticket.number)
+                == [f"{note}\n\n{signed(preview, 'operator')}"]
                 and preview["preview"]["state_after"] == state
             )
 

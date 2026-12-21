@@ -16,7 +16,13 @@ from collections.abc import Callable, Mapping
 from typing import Any
 
 from ticketmcp.domain import cursors, sanitize
-from ticketmcp.domain.approvals import TOKEN_REFUSED, commit_refusal, fingerprint
+from ticketmcp.domain.approvals import (
+    TOKEN_REFUSED,
+    as_written,
+    attribution,
+    commit_refusal,
+    fingerprint,
+)
 from ticketmcp.domain.audit import hash_arguments
 from ticketmcp.domain.models import MODES, WRITE_TOOL, Change, PendingChange, SearchCursor, Ticket
 from ticketmcp.domain.sanitize import HANDLING, InvalidInput, clean_text
@@ -28,6 +34,8 @@ from ticketmcp.ports import BackendError, StateStore, TicketBackend
 # A pending change holds the text of its work note. It is kept this long after it
 # expires, so a late commit is told "expired" and not "unknown", and then deleted.
 PENDING_RETENTION_SECONDS = 3600
+# Shown in a preview where the approver's name will go; nobody has approved yet.
+APPROVER_PLACEHOLDER = "<the operator who approves>"
 # Expired search cursors are kept as long, for the same reason.
 CURSOR_RETENTION_SECONDS = 3600
 # How many times one page may go back to a backend that returned tickets outside the
@@ -390,6 +398,7 @@ class TicketService:
                 "state_now": ticket.state,
                 "state_after": state if state is not None else ticket.state,
                 "work_note_to_add": note,
+                "attribution_to_add": attribution(pending, APPROVER_PLACEHOLDER),
             },
             "expires_in_minutes": self._policy.limits.pending_change_minutes,
             "next_step": (
@@ -444,8 +453,9 @@ class TicketService:
             "committing",
             f"{change_id} on {ticket.number}: write starting, approved by {pending.approved_by}",
         )
+        written = as_written(pending.change, attribution(pending, pending.approved_by or "?"))
         updated = self._guarded(
-            "update_ticket", arguments, lambda: self._backend.update_ticket(ticket, pending.change)
+            "update_ticket", arguments, lambda: self._backend.update_ticket(ticket, written)
         )
         self._audit(
             "update_ticket",

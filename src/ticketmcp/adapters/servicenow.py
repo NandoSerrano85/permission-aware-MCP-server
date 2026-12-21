@@ -26,6 +26,20 @@ _ARTICLE_FIELDS = "number,short_description,text"
 _ALLOWED_HOST_SUFFIXES = (".service-now.com", ".servicenow.com")
 
 
+def instance_base(instance_url: str) -> str:
+    """``https://<host>`` for a ServiceNow instance address.
+
+    Raises:
+        BackendError: if it is not an https ServiceNow address. Credentials and tokens go
+            to no other host.
+    """
+    parts = urlsplit(instance_url)
+    host = parts.hostname or ""
+    if parts.scheme != "https" or not host.endswith(_ALLOWED_HOST_SUFFIXES):
+        raise BackendError("SERVICENOW_INSTANCE_URL must be an https ServiceNow address")
+    return f"https://{host}"
+
+
 def _text(value: Any) -> str:
     # With sysparm_display_value=true a reference field arrives as {"display_value": ...}.
     if isinstance(value, dict):
@@ -39,21 +53,26 @@ class ServiceNowBackend:
     def __init__(
         self,
         instance_url: str,
-        user: str,
-        password: str,
+        user: str = "",
+        password: str = "",
         transport: httpx.BaseTransport | None = None,
         timeout: float = 15.0,
+        *,
+        auth: httpx.Auth | None = None,
     ) -> None:
-        parts = urlsplit(instance_url)
-        host = parts.hostname or ""
-        # Refuse to send a password anywhere but a ServiceNow host over TLS.
-        if parts.scheme != "https" or not host.endswith(_ALLOWED_HOST_SUFFIXES):
-            raise BackendError("SERVICENOW_INSTANCE_URL must be an https ServiceNow address")
-        if not user or not password:
-            raise BackendError("SERVICENOW_USER and SERVICENOW_PASSWORD must both be set")
+        """Connect with the shared integration account, or with ``auth`` if given.
+
+        ``auth`` is how the server acts as each person (see ``servicenow_auth``).
+        """
+        base = instance_base(instance_url)
+        if auth is None:
+            if not user or not password:
+                raise BackendError("SERVICENOW_USER and SERVICENOW_PASSWORD must both be set")
+            auth = httpx.BasicAuth(user, password)
+        self._auth = auth
         self._client = httpx.Client(
-            base_url=f"https://{host}",
-            auth=(user, password),
+            base_url=base,
+            auth=auth,
             headers={"Accept": "application/json"},
             timeout=timeout,
             transport=transport,
@@ -65,6 +84,9 @@ class ServiceNowBackend:
 
     def close(self) -> None:
         self._client.close()
+        closer = getattr(self._auth, "close", None)
+        if closer is not None:
+            closer()
 
     def _request(self, method: str, path: str, **kwargs: Any) -> Any:
         try:
@@ -72,7 +94,7 @@ class ServiceNowBackend:
         except httpx.HTTPError as exc:
             raise BackendError(f"ticketing system unreachable ({type(exc).__name__})") from None
         if response.status_code in (401, 403):
-            raise BackendError("ticketing system refused the service account's credentials or role")
+            raise BackendError("ticketing system refused the account's credentials or role")
         if response.status_code >= 400:
             raise BackendError(f"ticketing system returned HTTP {response.status_code}")
         try:

@@ -9,8 +9,9 @@ disappears.
 
 - **Tickets and articles** in the ticketing system: confidential to the groups that own them.
 - **The ability to change a ticket**: a work note or a state change written under the
-  server's service account.
-- **The ServiceNow credentials** the server holds.
+  server's service account, or, with `SERVICENOW_AUTH=per-user`, as the user themself.
+- **The ServiceNow credentials** the server holds: the shared account's password, or the
+  JWT signing key and OAuth client secret in per-user mode.
 - **The audit log**: the record of who asked for what, and who approved it.
 
 ## Actors
@@ -60,6 +61,9 @@ disappears.
 |---|---|---|
 | I | Credentials sent to the wrong host, logged or committed | HTTPS to a ServiceNow host only, no redirects, never in errors or the repository (C10) |
 | T | The backend ignores the group filter | Results are filtered again and the mismatch is logged (C03) |
+| R | The ticket's history names only the shared account, so nobody can tell who asked or who approved | Every write adds a note naming the requester, the approver and the change, shown in the preview; per-user mode makes ServiceNow itself record the requester (C19) |
+| E | The shared account lets one user act with another's or broader rights | Per-user mode calls ServiceNow as each person, under their own roles and ACLs; a user with no ServiceNow account reaches nothing, and the server refuses to start with a shared account alongside (C19) |
+| I | The signing key or client secret leaks | Environment and a key file readable by its owner only; never in errors, logs or `repr`; a token endpoint's reply is not repeated (C10, C19) |
 
 **5. Client → server over HTTP (remote mode, `serve --http`).** Anyone who can reach the port.
 
@@ -97,9 +101,11 @@ disappears.
 - **The scope file itself.** Whoever edits it decides access. Review it like code.
 - **The authorization server.** It signs users in and issues tokens; this server only
   checks them. A compromised authorization server can mint a token for anyone.
-- **Per-user identity at ServiceNow.** In remote mode ServiceNow still sees one
-  integration account (option A in the roadmap), so this server's checks are the only
-  line between users. Per-user tokens for writes are planned.
+- **Per-user identity at ServiceNow, by default.** With the default shared account,
+  ServiceNow sees one integration account, so this server's checks are the only line
+  between users and the attribution note is the only record of who acted.
+  `SERVICENOW_AUTH=per-user` closes this; whoever holds its signing key and client
+  secret can act as any mapped user, so they need the care a password would.
 - **Several server processes.** With PostgreSQL state, any number of processes share
   one store and one audit chain. The rate limit is still per process and per user.
 - **The database's owner.** Whoever owns the schema can drop the triggers and rewrite

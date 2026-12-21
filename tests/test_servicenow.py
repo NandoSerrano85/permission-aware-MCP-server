@@ -142,8 +142,8 @@ def test_update_patches_only_the_approved_fields() -> None:
 @pytest.mark.parametrize(
     ("response", "message"),
     [
-        (httpx.Response(401), "refused the service account"),
-        (httpx.Response(403), "refused the service account"),
+        (httpx.Response(401), "refused the account"),
+        (httpx.Response(403), "refused the account"),
         (httpx.Response(500), "HTTP 500"),
         (httpx.Response(200, text="<html>login</html>"), "unexpected response"),
         (httpx.Response(200, json={"error": "x"}), "unexpected response"),

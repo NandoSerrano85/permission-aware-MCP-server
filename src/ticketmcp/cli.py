@@ -15,6 +15,13 @@ Configuration comes from environment variables only:
     TICKET_MCP_READ_ONLY "1" refuses every write, whatever the scope file allows
     TICKET_MCP_TOOLS     comma-separated tools to offer; the rest are turned off
     SERVICENOW_INSTANCE_URL, SERVICENOW_USER, SERVICENOW_PASSWORD
+    SERVICENOW_AUTH      "shared" (default): one integration account for everyone.
+                         "per-user": each person's own ServiceNow account, via the OAuth
+                         JWT bearer grant; each user needs servicenow_user in the scope
+                         file, and SERVICENOW_USER and SERVICENOW_PASSWORD stay unset.
+    SERVICENOW_CLIENT_ID, SERVICENOW_CLIENT_SECRET  the OAuth client, for per-user
+    SERVICENOW_JWT_KEY_FILE  the server's RSA private key (chmod 600), for per-user
+    SERVICENOW_JWT_KEY_ID    the key id ServiceNow's verifier map has for it
 
 Remote mode (`ticket-mcp serve --http`) takes the user from each request's access token
 instead of TICKET_MCP_USER, and needs:
@@ -39,7 +46,7 @@ import sys
 import tempfile
 import time
 import tomllib
-from collections.abc import Iterator, Sequence
+from collections.abc import Iterable, Iterator, Sequence
 from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
@@ -49,6 +56,7 @@ import uvicorn
 
 from ticketmcp.adapters.fake_backend import FakeBackend
 from ticketmcp.adapters.servicenow import ServiceNowBackend
+from ticketmcp.adapters.servicenow_auth import PerUserServiceNow, load_signing_key
 from ticketmcp.adapters.state_postgres import PostgresState, StateUnavailableError, migrate
 from ticketmcp.adapters.state_sqlite import PerThreadState, SqliteState
 from ticketmcp.domain.audit import first_problem
@@ -168,12 +176,50 @@ def _backend_kind() -> str:
     return os.environ.get("TICKET_MCP_BACKEND") or "fake"
 
 
-def _backend() -> TicketBackend:
+def _per_user_servicenow(policy: ScopePolicy, users: Iterable[str]) -> PerUserServiceNow:
+    """ServiceNow called as each person, refusing to start if any of ``users`` has no
+    ServiceNow account in the scope file."""
+    if os.environ.get("SERVICENOW_USER") or os.environ.get("SERVICENOW_PASSWORD"):
+        raise CliError(
+            "SERVICENOW_AUTH=per-user calls ServiceNow as each person; unset SERVICENOW_USER "
+            "and SERVICENOW_PASSWORD so no shared account is configured"
+        )
+    missing = sorted(user for user in users if not policy.users[user].servicenow_user)
+    if missing:
+        raise CliError(
+            f"SERVICENOW_AUTH=per-user, but these users have no servicenow_user in the scope "
+            f"file: {', '.join(missing)}"
+        )
+    try:
+        return PerUserServiceNow(
+            os.environ.get("SERVICENOW_INSTANCE_URL", ""),
+            os.environ.get("SERVICENOW_CLIENT_ID", ""),
+            os.environ.get("SERVICENOW_CLIENT_SECRET", ""),
+            load_signing_key(os.environ.get("SERVICENOW_JWT_KEY_FILE", "")),
+            os.environ.get("SERVICENOW_JWT_KEY_ID", ""),
+            {
+                name: scope.servicenow_user
+                for name, scope in policy.users.items()
+                if scope.servicenow_user
+            },
+        )
+    except BackendError as exc:
+        raise CliError(str(exc)) from exc
+
+
+def _backend(policy: ScopePolicy, users: Iterable[str]) -> TicketBackend | PerUserServiceNow:
+    """The ticketing system. With SERVICENOW_AUTH=per-user, a connection per person,
+    and ``users`` are the ones who must each have a ServiceNow account."""
     kind = _backend_kind()
     if kind == "fake":
         return FakeBackend.from_file(FIXTURES)
     if kind != "servicenow":
         raise CliError("TICKET_MCP_BACKEND must be 'fake' or 'servicenow'")
+    auth = os.environ.get("SERVICENOW_AUTH") or "shared"
+    if auth == "per-user":
+        return _per_user_servicenow(policy, users)
+    if auth != "shared":
+        raise CliError("SERVICENOW_AUTH must be 'shared' or 'per-user'")
     try:
         return ServiceNowBackend(
             os.environ.get("SERVICENOW_INSTANCE_URL", ""),
@@ -223,8 +269,11 @@ def _cmd_serve(args: argparse.Namespace) -> int:
         raise CliError("TICKET_MCP_USER must name a user in the scope file")
     enabled, read_only = _enabled_tools(), _read_only()
     with _open_state(shared=True) as state:
+        backend = _backend(policy, [user])
+        if isinstance(backend, PerUserServiceNow):
+            backend = backend.for_user(user)
         service = TicketService(
-            _backend(),
+            backend,
             policy,
             state,
             user,
@@ -254,7 +303,7 @@ def _serve_http(args: argparse.Namespace) -> int:
     )
     with _open_state(shared=True) as state:
         directory = ServiceDirectory(
-            _backend(),
+            _backend(policy, [name for name, scope in policy.users.items() if scope.subject]),
             policy,
             state,
             enabled_tools=_enabled_tools(),
