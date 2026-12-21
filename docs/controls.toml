@@ -354,3 +354,18 @@ evidence = [
   "tests/test_slack.py::test_an_operators_press_sends_the_token_to_them_alone_and_updates_the_channel",
   "tests/test_slack.py::test_answers_go_only_to_slacks_response_urls",
 ]
+
+[[control]]
+id = "C24"
+threat = "Traces sent to a collector, often readable by more people than the audit log, carry ticket text, work notes, search text, arguments, approval tokens, credentials, the ServiceNow address, an exception's message or the names of users and operators."
+control = "Spans hold only method and tool names, routes, outcomes, the change id, risk, counts, status codes, the random session id and the sequence numbers of the audit entries a call wrote. A tool name the server does not have is recorded as unknown. Exceptions are recorded by type, never message. ServiceNow spans name the table only. The MCP SDK's tracing middleware, which records exception messages and caller-chosen tool names, is replaced. Tracing is off unless TICKET_MCP_TRACING is set."
+owasp_mcp = ["MCP01", "MCP08", "MCP10"]
+owasp_asi = ["ASI03"]
+cosai = ["T5", "T12"]
+evidence = [
+  "tests/test_tracing.py::test_nothing_the_caller_the_ticket_or_the_operator_wrote_reaches_a_span",
+  "tests/test_tracing.py::test_an_http_request_is_a_span_with_route_and_status_only",
+  "tests/test_tracing.py::test_a_servicenow_request_is_a_client_span_naming_the_table_only",
+  "tests/test_tracing.py::test_an_exception_is_recorded_by_its_type_never_its_message",
+  "tests/test_tracing.py::test_a_tool_call_is_one_server_span_that_names_its_audit_entry",
+]

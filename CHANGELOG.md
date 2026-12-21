@@ -7,6 +7,12 @@ change what tools return.
 
 ### Added
 
+- OpenTelemetry tracing, off by default: `TICKET_MCP_TRACING=otlp` or `console`, with the
+  `otel` extra. Spans for each HTTP request, MCP request, ServiceNow request, approval
+  and Slack call. They name the audit entries a call wrote, and never hold arguments,
+  ticket text, notes, tokens, user names or the ServiceNow address. The MCP SDK's own
+  tracing middleware is replaced by one that records neither exception messages nor
+  tool names the server does not have.
 - Slack approvals in remote mode. With `SLACK_BOT_TOKEN`, `SLACK_SIGNING_SECRET`,
   `TICKET_MCP_SLACK_CHANNEL` and `TICKET_MCP_SLACK_TEAM_ID` set, each change awaiting
   approval is posted to the channel with an Approve button. Presses must carry a valid

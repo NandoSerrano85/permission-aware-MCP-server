@@ -18,7 +18,9 @@ from typing import Any
 from urllib.parse import urlsplit
 
 import httpx
+from opentelemetry.trace import SpanKind
 
+from ticketmcp import telemetry
 from ticketmcp.domain.models import AfterWrite, Article, Change, Ticket
 from ticketmcp.ports import BackendError, RateLimitedError
 
@@ -115,10 +117,22 @@ class ServiceNowBackend:
             closer()
 
     def _request(self, method: str, path: str, **kwargs: Any) -> Any:
-        try:
-            response = self._client.request(method, path, **kwargs)
-        except httpx.HTTPError as exc:
-            raise BackendError(f"ticketing system unreachable ({type(exc).__name__})") from None
+        # The table only: no address, no query, no sys_id.
+        table = path.removeprefix("/api/now/table/").split("/", 1)[0]
+        with telemetry.span(
+            f"ServiceNow {method} {table}",
+            {"http.request.method": method, "ticketmcp.servicenow.table": table},
+            kind=SpanKind.CLIENT,
+        ) as span:
+            try:
+                response = self._client.request(method, path, **kwargs)
+            except httpx.HTTPError as exc:
+                raise BackendError(f"ticketing system unreachable ({type(exc).__name__})") from None
+            span.set_attribute("http.response.status_code", response.status_code)
+            return self._result(response)
+
+    @staticmethod
+    def _result(response: httpx.Response) -> Any:
         if response.status_code == 429:
             raise RateLimitedError(retry_after(response.headers.get("Retry-After")))
         if response.status_code in (401, 403):

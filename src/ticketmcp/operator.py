@@ -16,6 +16,7 @@ import unicodedata
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, replace
 
+from ticketmcp import telemetry
 from ticketmcp.domain.approvals import fingerprint, hash_token
 from ticketmcp.domain.audit import hash_arguments
 from ticketmcp.domain.models import MODES, PendingChange
@@ -150,6 +151,29 @@ def record_approval(
     limits: Limits,
     clock: Callable[[], float],
     shown: PendingChange | None = None,
+) -> ApprovalProgress:
+    """Record one operator's approval, in a span that holds the progress and never the
+    operator's name. See ``_record_approval``."""
+    with telemetry.span("ticketmcp approve"):
+        progress = _record_approval(state, change_id, approver, limits, clock, shown)
+        telemetry.annotate(
+            {
+                "ticketmcp.change_id": change_id,
+                "ticketmcp.approvals": len(progress.approvers),
+                "ticketmcp.approvals_needed": progress.needed,
+                "ticketmcp.approved": progress.token is not None,
+            }
+        )
+        return progress
+
+
+def _record_approval(
+    state: StateStore,
+    change_id: str,
+    approver: str,
+    limits: Limits,
+    clock: Callable[[], float],
+    shown: PendingChange | None,
 ) -> ApprovalProgress:
     """Record one operator's approval. The token is minted when the last one needed is in.
 

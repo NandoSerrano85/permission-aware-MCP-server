@@ -16,6 +16,7 @@ import time
 from collections.abc import Callable, Mapping
 from typing import Any, NoReturn
 
+from ticketmcp import telemetry
 from ticketmcp.domain import cursors, sanitize
 from ticketmcp.domain.approvals import (
     as_written,
@@ -141,7 +142,7 @@ class TicketService:
     # --- shared plumbing ---------------------------------------------------------
 
     def _audit(self, tool: str, arguments: Mapping[str, Any], outcome: str, detail: str) -> None:
-        self._state.append_audit(
+        entry = self._state.append_audit(
             self._clock(),
             self.session,
             self._user,
@@ -149,6 +150,11 @@ class TicketService:
             hash_arguments(arguments),
             outcome,
             detail,
+        )
+        # The trace names the audit entries to read, never what they say.
+        telemetry.annotate({"ticketmcp.session": self.session, "ticketmcp.outcome": outcome})
+        telemetry.event(
+            "ticketmcp.audit", {"ticketmcp.audit.seq": entry.seq, "ticketmcp.outcome": outcome}
         )
 
     def _deny(
@@ -238,6 +244,7 @@ class TicketService:
         """Hold this account for as long as the ticketing system asked. Returns seconds."""
         wait = min(max(exc.retry_after, 1.0), MAX_HOLD_SECONDS)
         self._state.hold(self._hold_key(), self._clock() + wait)
+        telemetry.event("ticketmcp.rate_limited", {"ticketmcp.hold_seconds": math.ceil(wait)})
         return math.ceil(wait)
 
     def _guarded(self, tool: str, arguments: Mapping[str, Any], call: Callable[[], Any]) -> Any:
@@ -481,6 +488,13 @@ class TicketService:
         )
         self._state.purge_pending(now - PENDING_RETENTION_SECONDS)
         self._state.add_pending(pending)
+        telemetry.annotate(
+            {
+                "ticketmcp.change_id": pending.change_id,
+                "ticketmcp.risk": risk,
+                "ticketmcp.approvals_needed": needed,
+            }
+        )
         self._audit(
             "update_ticket",
             arguments,
@@ -503,6 +517,7 @@ class TicketService:
         }
         if risk == LOW and auto_approval_on(self._state):
             token = auto_approve(self._state, pending.change_id, self._policy.limits, self._clock)
+            telemetry.annotate({"ticketmcp.auto_approved": True})
             result["preview"]["attribution_to_add"] = attribution(pending, AUTO_APPROVER)
             result["approval_token"] = token
             result["next_step"] = (
@@ -536,6 +551,9 @@ class TicketService:
         self._enter("update_ticket", arguments)
         now = self._clock()
         pending = self._state.get_pending(change_id)
+        if pending is not None:
+            # Only an id the server issued: the caller's text never reaches a span.
+            telemetry.annotate({"ticketmcp.change_id": pending.change_id})
         if pending is not None and is_repeat(pending, self._user, approval_token):
             return self._repeat(arguments, pending)
         refusal = commit_refusal(pending, self._user, approval_token, now)

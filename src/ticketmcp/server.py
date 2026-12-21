@@ -17,13 +17,16 @@ from collections.abc import Callable
 from typing import Any, Literal, NoReturn
 
 from mcp.server.caching import CacheHint
+from mcp.server.context import CallNext, HandlerResult, ServerRequestContext
 from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.context import Context
 from mcp.server.mcpserver.exceptions import ToolError, UnexpectedToolError
-from mcp.types import CallToolResult, InputRequiredResult, Tool, ToolAnnotations
+from mcp.shared.exceptions import MCPError
+from mcp.types import INVALID_PARAMS, CallToolResult, InputRequiredResult, Tool, ToolAnnotations
+from opentelemetry.trace import SpanKind
 from pydantic import ValidationError
 
-from ticketmcp import __version__
+from ticketmcp import __version__, telemetry
 from ticketmcp.service import Denied, TicketService
 
 INSTRUCTIONS = (
@@ -68,6 +71,16 @@ class _ScopedServer(MCPServer):
         # The service of whoever sent the current request: always the same one over
         # stdio, chosen by the access token in remote mode.
         self._service = service
+        # The tools registered on this server: a span names only one of these.
+        self.tool_names: set[str] = set()
+        # The SDK's own tracing records an exception's message and the tool name as the
+        # caller wrote it. Ours records the same span without either.
+        self.middleware[:] = [
+            TracingMiddleware(self.tool_names)
+            if type(m).__name__ == "OpenTelemetryMiddleware"
+            else m
+            for m in self.middleware
+        ]
 
     async def list_tools(self) -> list[Tool]:
         service = self._service()
@@ -100,6 +113,58 @@ class _ScopedServer(MCPServer):
             except Denied as denied:
                 raise ToolError(str(denied)) from None
             raise
+
+
+class TracingMiddleware:
+    """A server span for each MCP message, named and shaped as the SDK's own: method,
+    protocol version, request id and tool name, and the caller's trace context from
+    ``_meta``. It never holds arguments, results or an exception's message, and a tool
+    name the server does not have is recorded as ``unknown``: the caller chose it."""
+
+    def __init__(self, tool_names: set[str]) -> None:
+        self._tool_names = tool_names
+
+    async def __call__(
+        self, ctx: ServerRequestContext[Any, Any], call_next: CallNext
+    ) -> HandlerResult:
+        target = None
+        if ctx.method == "tools/call":
+            name = ctx.params.get("name") if ctx.params else None
+            target = name if name in self._tool_names else "unknown"
+        attributes: dict[str, str] = {
+            "mcp.method.name": ctx.method,
+            "mcp.protocol.version": ctx.protocol_version,
+        }
+        if ctx.request_id is not None:
+            attributes["jsonrpc.request.id"] = str(ctx.request_id)
+        if ctx.method == "tools/call":
+            attributes["gen_ai.operation.name"] = "execute_tool"
+            if target is not None:
+                attributes["gen_ai.tool.name"] = target
+        with telemetry.span(
+            f"{ctx.method} {target}" if target else ctx.method,
+            attributes,
+            kind=SpanKind.SERVER,
+            parent=telemetry.parent_from(ctx.meta),
+        ) as span:
+            try:
+                result = await call_next(ctx)
+            except MCPError as exc:
+                code = str(exc.error.code)
+                span.set_attribute("rpc.response.status_code", code)
+                telemetry.failed(code)
+                raise
+            except ValidationError:
+                code = str(INVALID_PARAMS)
+                span.set_attribute("rpc.response.status_code", code)
+                telemetry.failed(code)
+                raise
+            if ctx.method == "tools/call" and (
+                (isinstance(result, CallToolResult) and result.is_error)
+                or (isinstance(result, dict) and result.get("isError") is True)
+            ):
+                telemetry.failed("tool_error")
+            return result
 
 
 def _without_generated_titles(schema: Any) -> Any:
@@ -182,6 +247,7 @@ def build_server(service: TicketService | Callable[[], TicketService], **options
         def register(fn: Callable[..., str]) -> Callable[..., str]:
             fn.__doc__ = inspect.cleandoc(fn.__doc__ or "")
             server.tool(**options)(fn)
+            server.tool_names.add(fn.__name__)
             return fn
 
         return register
