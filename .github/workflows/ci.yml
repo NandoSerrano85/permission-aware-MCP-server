@@ -14,6 +14,20 @@ jobs:
     strategy:
       matrix:
         python-version: ["3.11", "3.12", "3.13", "3.14"]
+    # A throwaway database for the PostgreSQL state store's tests. It lives only for this
+    # job and is reachable only from it, so it takes connections without a password.
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_DB: ticketmcp_test
+          POSTGRES_HOST_AUTH_METHOD: trust
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U postgres" --health-interval 2s
+          --health-timeout 5s --health-retries 20
+    env:
+      TICKET_MCP_TEST_POSTGRES_URL: postgresql://postgres@localhost:5432/ticketmcp_test
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-python@v7

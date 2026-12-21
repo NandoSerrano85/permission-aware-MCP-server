@@ -244,3 +244,20 @@ evidence = [
   "tests/test_remote.py::test_headers_that_disagree_with_the_body_are_refused",
   "tests/test_remote.py::test_a_public_deployment_checks_its_own_host_and_origin",
 ]
+
+[[control]]
+id = "C18"
+threat = "With several server processes or replicas, a change is committed twice, the audit chain forks or is rewritten, or a compromised server deletes or rewinds its own log."
+control = "PostgreSQL state: a commit claims its change with one conditional UPDATE, and every audit append locks the single head row, so appends from every replica form one chain. Triggers refuse any change, deletion or truncation of an audit entry and any move of the head other than one entry forward, whoever asks; the server's role is granted no UPDATE or DELETE on the log and cannot alter the schema. The server refuses a schema it does not know."
+owasp_mcp = ["MCP08"]
+owasp_asi = ["ASI08", "ASI10"]
+cosai = ["T9", "T12"]
+evidence = [
+  "tests/test_state_contract.py::test_of_many_concurrent_claims_exactly_one_wins",
+  "tests/test_state_contract.py::test_concurrent_appends_from_processes_keep_one_chain",
+  "tests/test_state_contract.py::test_concurrent_appends_from_threads_keep_one_chain",
+  "tests/test_state_contract.py::test_no_one_can_change_delete_or_truncate_an_audit_entry",
+  "tests/test_state_contract.py::test_the_server_role_has_only_its_grants",
+  "tests/test_state_contract.py::test_an_unmigrated_schema_is_refused_with_the_fix",
+  "tests/test_state_contract.py::test_remote_mode_runs_on_postgres",
+]

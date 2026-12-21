@@ -1,0 +1,381 @@
+"""Every state store keeps the same promises: SQLite, and PostgreSQL when a test database
+is given in TICKET_MCP_TEST_POSTGRES_URL (CI starts one; locally, any throwaway server).
+
+Each PostgreSQL test runs in a schema of its own, created and dropped around it.
+"""
+
+from __future__ import annotations
+
+import multiprocessing
+import os
+import secrets
+import threading
+import time
+from collections.abc import Iterator
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from ticketmcp.adapters.fake_backend import FakeBackend
+from ticketmcp.adapters.state_postgres import (
+    AuditIntegrityError,
+    PostgresState,
+    StateUnavailableError,
+    migrate,
+)
+from ticketmcp.adapters.state_sqlite import PerThreadState, SqliteState
+from ticketmcp.cli import load_policy, main
+from ticketmcp.domain.audit import first_problem
+from ticketmcp.domain.models import Change, PendingChange, SearchCursor
+from ticketmcp.operator import approve
+from ticketmcp.ports import StateStore
+from ticketmcp.service import Denied, TicketService
+
+ROOT = Path(__file__).resolve().parent.parent
+PG_URL = os.environ.get("TICKET_MCP_TEST_POSTGRES_URL", "")
+needs_postgres = pytest.mark.skipif(not PG_URL, reason="TICKET_MCP_TEST_POSTGRES_URL not set")
+
+
+def _connect() -> Any:
+    import psycopg
+
+    return psycopg.connect(PG_URL, autocommit=True)
+
+
+@pytest.fixture
+def pg_schema() -> Iterator[str]:
+    schema = f"t_{secrets.token_hex(6)}"
+    migrate(PG_URL, schema)
+    yield schema
+    with _connect() as conn:
+        conn.execute(f"DROP SCHEMA {schema} CASCADE")
+
+
+def _open(kind: str, where: str) -> Any:
+    """A store, from a description a child process can be given."""
+    if kind == "sqlite":
+        return SqliteState(Path(where))
+    if kind == "sqlite-threads":
+        return PerThreadState(Path(where))
+    return PostgresState(PG_URL, where)
+
+
+@pytest.fixture(params=["sqlite", pytest.param("postgres", marks=needs_postgres)])
+def target(request: pytest.FixtureRequest, tmp_path: Path) -> Iterator[tuple[str, str]]:
+    if request.param == "sqlite":
+        yield "sqlite-threads", str(tmp_path / "state.sqlite")
+    else:
+        yield "postgres", request.getfixturevalue("pg_schema")
+
+
+@pytest.fixture
+def pg_store(pg_schema: str) -> Iterator[PostgresState]:
+    opened = PostgresState(PG_URL, pg_schema)
+    yield opened
+    opened.close()
+
+
+@pytest.fixture
+def store(target: tuple[str, str]) -> Iterator[StateStore]:
+    opened = _open(*target)
+    yield opened
+    opened.close()
+
+
+def _pending(change_id: str = "chg_1", expires_at: float = 2_000.0) -> PendingChange:
+    return PendingChange(
+        change_id=change_id,
+        user="alice",
+        ticket_number="INC0010001",
+        ticket_sys_id="sys1",
+        ticket_version="3",
+        change=Change(work_note="checked the logs", state=None),
+        fingerprint="f" * 64,
+        created_at=1_000.0,
+        expires_at=expires_at,
+    )
+
+
+# --- the contract ---------------------------------------------------------------------
+
+
+def test_mode_defaults_to_normal_and_reports_what_it_replaced(store: StateStore) -> None:
+    assert store.get_mode() == "normal"
+    assert store.set_mode("paused") == "normal"
+    assert store.set_mode("read-only") == "paused"
+    assert store.get_mode() == "read-only"
+
+
+def test_a_pending_change_comes_back_as_it_went_in(store: StateStore) -> None:
+    store.add_pending(_pending())
+    assert store.get_pending("chg_1") == _pending()
+    assert store.get_pending("chg_nope") is None
+
+
+def test_expired_pending_changes_and_cursors_are_purged(store: StateStore) -> None:
+    store.add_pending(_pending("old", expires_at=100.0))
+    store.add_pending(_pending("new", expires_at=900.0))
+    assert store.purge_pending(500.0) == 1
+    assert store.get_pending("old") is None
+    assert store.get_pending("new") is not None
+    store.add_cursor(SearchCursor("k-old", "alice", "b", 20, 1.0, 100.0))
+    store.add_cursor(SearchCursor("k-new", "alice", "b", 40, 1.0, 900.0))
+    assert store.purge_cursors(500.0) == 1
+    assert store.get_cursor("k-old") is None
+    assert store.get_cursor("k-new") == SearchCursor("k-new", "alice", "b", 40, 1.0, 900.0)
+
+
+def test_a_change_is_approved_once(store: StateStore) -> None:
+    store.add_pending(_pending())
+    assert store.approve("chg_1", "h" * 64, 1_300.0, "operator")
+    assert not store.approve("chg_1", "x" * 64, 1_300.0, "someone else")
+    assert not store.approve("chg_nope", "h" * 64, 1_300.0, "operator")
+    stored = store.get_pending("chg_1")
+    assert stored is not None
+    assert (stored.token_hash, stored.approved_by) == ("h" * 64, "operator")
+
+
+def test_of_many_concurrent_claims_exactly_one_wins(store: StateStore) -> None:
+    store.add_pending(_pending())
+    results: list[bool] = []
+    barrier = threading.Barrier(8)
+
+    def claim() -> None:
+        barrier.wait()
+        results.append(store.mark_used("chg_1", time.time()))
+
+    threads = [threading.Thread(target=claim) for _ in range(8)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    assert sorted(results) == [False] * 7 + [True]
+    assert not store.approve("chg_1", "h" * 64, 1.0, "late"), "a used change cannot be approved"
+
+
+def test_audit_entries_chain_and_filter_by_session(store: StateStore) -> None:
+    for i in range(5):
+        store.append_audit(float(i), f"s{i % 2}", "alice", "get_ticket", "h", "allowed", f"d{i}")
+    entries, head = store.audit_snapshot()
+    assert [e.seq for e in entries] == [1, 2, 3, 4, 5]
+    assert head is not None
+    assert (head.seq, head.entry_hash) == (5, entries[-1].entry_hash)
+    assert first_problem(entries, head) is None
+    assert [e.detail for e in store.audit_entries("s1")] == ["d1", "d3"]
+
+
+def test_concurrent_appends_from_threads_keep_one_chain(store: StateStore) -> None:
+    def work(n: int) -> None:
+        for i in range(25):
+            store.append_audit(time.time(), f"t{n}", "alice", "get_ticket", "h", "allowed", str(i))
+
+    threads = [threading.Thread(target=work, args=(n,)) for n in range(8)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    entries, head = store.audit_snapshot()
+    assert [e.seq for e in entries] == list(range(1, 201))
+    assert first_problem(entries, head) is None
+
+
+def _append_from_process(kind: str, where: str, n: int, count: int) -> None:
+    opened = _open(kind, where)
+    try:
+        for i in range(count):
+            opened.append_audit(
+                time.time(), f"p{n}", "bob", "search_tickets", "h", "allowed", str(i)
+            )
+    finally:
+        opened.close()
+
+
+def test_concurrent_appends_from_processes_keep_one_chain(
+    store: StateStore, target: tuple[str, str]
+) -> None:
+    """Several processes, as several server replicas would be, on one store."""
+    kind = "sqlite" if target[0] == "sqlite-threads" else target[0]
+    context = multiprocessing.get_context("spawn")
+    workers = [
+        context.Process(target=_append_from_process, args=(kind, target[1], n, 25))
+        for n in range(4)
+    ]
+    for worker in workers:
+        worker.start()
+    for worker in workers:
+        worker.join(timeout=120)
+        assert worker.exitcode == 0
+    entries, head = store.audit_snapshot()
+    assert len(entries) == 100
+    assert first_problem(entries, head) is None
+
+
+def test_a_whole_approved_change_runs_on_the_store(store: StateStore) -> None:
+    policy = load_policy(ROOT / "config/scopes.toml")
+    backend = FakeBackend.from_file(ROOT / "src/ticketmcp/samples/tickets.json")
+    service = TicketService(backend, policy, store, "alice")
+    preview = service.preview_change("INC0010001", "checked the VPN logs", None)
+    token = approve(store, preview["change_id"], "operator", policy.limits, time.time)
+    assert service.commit_change(preview["change_id"], token)["written"] is True
+    with pytest.raises(Denied):
+        service.commit_change(preview["change_id"], token)
+    entries, head = store.audit_snapshot()
+    assert [e.outcome for e in entries] == [
+        "previewed",
+        "approved",
+        "committing",
+        "committed",
+        "refused",
+    ]
+    assert first_problem(entries, head) is None
+
+
+# --- PostgreSQL only ------------------------------------------------------------------
+
+
+@needs_postgres
+def test_no_one_can_change_delete_or_truncate_an_audit_entry(
+    pg_store: PostgresState, pg_schema: str
+) -> None:
+    store = pg_store
+    store.append_audit(1.0, "s", "alice", "get_ticket", "h", "allowed", "d")
+    import psycopg
+
+    with _connect() as conn:  # the owner, a superuser here
+        for statement in (
+            f"UPDATE {pg_schema}.audit SET detail = 'edited'",
+            f"DELETE FROM {pg_schema}.audit",
+            f"TRUNCATE {pg_schema}.audit",
+            f"UPDATE {pg_schema}.audit_head SET seq = 0",
+            f"DELETE FROM {pg_schema}.audit_head",
+        ):
+            with pytest.raises(psycopg.errors.RaiseException):
+                conn.execute(statement)
+    entries, head = store.audit_snapshot()
+    assert first_problem(entries, head) is None
+    assert entries[0].detail == "d"
+
+
+@needs_postgres
+def test_the_server_role_has_only_its_grants(pg_schema: str) -> None:
+    role = f"r_{secrets.token_hex(5)}"
+    with _connect() as conn:
+        conn.execute(f"CREATE ROLE {role} NOLOGIN")
+    try:
+        migrate(PG_URL, pg_schema, grant_to=role)
+        separator = "&" if "?" in PG_URL else "?"
+        as_role = f"{PG_URL}{separator}options=-c%20role%3D{role}"
+        with PostgresState(as_role, pg_schema) as limited:
+            limited.append_audit(1.0, "s", "alice", "get_ticket", "h", "allowed", "d")
+            limited.add_pending(_pending())
+            assert limited.mark_used("chg_1", 2.0)
+            limited.set_mode("paused")
+        import psycopg
+
+        with psycopg.connect(as_role, autocommit=True) as conn:
+            conn.execute(f"SET search_path TO {pg_schema}")
+            for statement in (
+                "UPDATE audit SET detail = 'x'",
+                "DELETE FROM audit",
+                "CREATE TABLE sneaky (x int)",
+                "DROP TRIGGER audit_append_only ON audit",
+            ):
+                with pytest.raises(psycopg.errors.InsufficientPrivilege):
+                    conn.execute(statement)
+    finally:
+        with _connect() as conn:
+            conn.execute(f"DROP OWNED BY {role}")
+            conn.execute(f"DROP ROLE {role}")
+
+
+@needs_postgres
+def test_an_unmigrated_schema_is_refused_with_the_fix() -> None:
+    with pytest.raises(StateUnavailableError, match="state migrate"):
+        PostgresState(PG_URL, f"t_{secrets.token_hex(6)}", timeout_seconds=5)
+
+
+@needs_postgres
+def test_a_missing_head_stops_appends(pg_store: PostgresState, pg_schema: str) -> None:
+    store = pg_store
+    with _connect() as conn:
+        conn.execute(f"ALTER TABLE {pg_schema}.audit_head DISABLE TRIGGER USER")
+        conn.execute(f"DELETE FROM {pg_schema}.audit_head")
+    with pytest.raises(AuditIntegrityError):
+        store.append_audit(1.0, "s", "alice", "get_ticket", "h", "allowed", "d")
+
+
+def test_an_unreachable_database_is_reported_without_its_password() -> None:
+    url = "postgresql://ticketmcp:s3cret-pw@127.0.0.1:1/nothing?connect_timeout=1"
+    with pytest.raises(StateUnavailableError) as caught:
+        PostgresState(url, timeout_seconds=1)
+    assert "s3cret-pw" not in str(caught.value)
+
+
+def test_a_bad_schema_name_is_refused() -> None:
+    with pytest.raises(StateUnavailableError, match="schema name"):
+        PostgresState("postgresql://x@127.0.0.1:1/y", 'public"; DROP TABLE audit; --')
+
+
+@needs_postgres
+def test_the_commands_use_postgres_when_configured(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    schema = f"t_{secrets.token_hex(6)}"
+    monkeypatch.setenv("TICKET_MCP_STATE_URL", PG_URL)
+    monkeypatch.setenv("TICKET_MCP_STATE_SCHEMA", schema)
+    try:
+        assert main(["state", "migrate"]) == 0
+        assert "version 1" in capsys.readouterr().out
+        assert main(["mode", "read-only"]) == 0
+        assert main(["mode"]) == 0
+        assert "read-only" in capsys.readouterr().out
+        assert main(["audit", "verify"]) == 0
+        assert "intact" in capsys.readouterr().out
+    finally:
+        with _connect() as conn:
+            conn.execute(f"DROP SCHEMA IF EXISTS {schema} CASCADE")
+
+
+def test_migrate_needs_a_url(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.delenv("TICKET_MCP_STATE_URL", raising=False)
+    monkeypatch.delenv("TICKET_MCP_STATE_OWNER_URL", raising=False)
+    assert main(["state", "migrate"]) == 2
+    assert "TICKET_MCP_STATE_OWNER_URL" in capsys.readouterr().err
+
+
+@needs_postgres
+def test_remote_mode_runs_on_postgres(pg_store: PostgresState, tmp_path: Path) -> None:
+    """Two users at once over HTTP, a change bound to its proposer, one audit chain."""
+    from test_remote import ALICE, BOB, DRY_RUN, Remote, token
+
+    remote = Remote(tmp_path, state=pg_store)
+    with remote.client:
+        writer = token(ALICE, "tickets:read tickets:write")
+        is_error, preview = remote.call(writer, "update_ticket", DRY_RUN)
+        assert not is_error, preview
+        approval = approve(
+            pg_store, preview["change_id"], "operator", remote.policy.limits, time.time
+        )
+        commit = {"mode": "commit", "change_id": preview["change_id"], "approval_token": approval}
+        assert remote.call(token(BOB, "tickets:read tickets:write"), "update_ticket", commit)[0]
+
+        def read(bearer: str) -> None:
+            for _ in range(10):
+                remote.call(bearer, "search_tickets", {"text": "vpn"})
+
+        threads = [
+            threading.Thread(target=read, args=(token(ALICE if n % 2 else BOB),)) for n in range(6)
+        ]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+        assert not remote.call(writer, "update_ticket", commit)[0]
+    entries, head = pg_store.audit_snapshot()
+    assert first_problem(entries, head) is None
+    assert sum(e.tool == "search_tickets" for e in entries) == 60
+    assert entries[-1].outcome == "committed"
+    assert entries[-1].user == "alice"

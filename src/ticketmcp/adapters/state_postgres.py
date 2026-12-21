@@ -1,0 +1,386 @@
+"""Pending changes, search cursors, the mode switch and the audit log in PostgreSQL.
+
+For remote mode with more than one process or replica: they all share one store, so an
+approval made through any of them is seen by all, a change is committed at most once,
+and the audit log is one hash chain.
+
+- A commit claims its change with one conditional ``UPDATE``; of any number of
+  concurrent claims, exactly one changes a row.
+- Every audit append locks the single head row (``SELECT ... FOR UPDATE``) for the
+  length of its transaction, so appends from every replica are applied one at a time
+  and each is chained to the one before. A row lock does what an advisory lock would,
+  and is released with the transaction even if the process dies.
+- Triggers in the schema refuse any change to an audit entry and any move of the head
+  other than one entry forward, whoever asks. The server's role has no UPDATE or DELETE
+  grant on the log either (see ``postgres/roles.sql``).
+
+The schema is created by ``ticket-mcp state migrate`` as its owner; the server connects
+as a role that cannot change it, and refuses to start on a schema it does not know.
+
+The connection URL holds a credential. It comes from the environment only, and is never
+logged or put in an error message.
+"""
+
+from __future__ import annotations
+
+import re
+from collections.abc import Iterator, Sequence
+from contextlib import contextmanager
+from importlib import resources
+from typing import Any
+
+from ticketmcp.domain.models import AuditEntry, AuditHead, Change, PendingChange, SearchCursor
+
+SCHEMA_VERSION = 1
+_SCHEMA_NAME = re.compile(r"[a-z_][a-z0-9_]{0,62}")
+
+
+class StateUnavailableError(RuntimeError):
+    """The database cannot be used: unreachable, not migrated, or a newer version."""
+
+
+class AuditIntegrityError(RuntimeError):
+    """The audit log's head is missing or was refused by the database."""
+
+
+def _psycopg() -> Any:
+    try:
+        import psycopg
+    except ImportError as exc:  # pragma: no cover - depends on the install
+        raise StateUnavailableError(
+            "PostgreSQL state needs the postgres extra: pip install 'ticketmcp[postgres]'"
+        ) from exc
+    return psycopg
+
+
+def check_schema_name(schema: str) -> str:
+    if not _SCHEMA_NAME.fullmatch(schema):
+        raise StateUnavailableError(
+            "the schema name must be lower-case letters, digits and underscores"
+        )
+    return schema
+
+
+def _script(name: str, **names: str) -> str:
+    text = resources.files("ticketmcp.adapters.postgres").joinpath(name).read_text("utf-8")
+    for key, value in names.items():
+        # Names are checked by check_schema_name or quoted by the caller; SQL text
+        # never takes a value from a request.
+        text = text.replace("{" + key + "}", value)
+    return text
+
+
+def _describe(exc: BaseException) -> str:
+    """A database error, without the connection string or its password."""
+    state = getattr(exc, "sqlstate", None)
+    return type(exc).__name__ + (f" ({state})" if state else "")
+
+
+def migrate(url: str, schema: str = "public", grant_to: str | None = None) -> int:
+    """Create or update the schema, as its owner, and optionally grant the server role
+    what it needs. Returns the schema version. Safe to run more than once."""
+    psycopg = _psycopg()
+    from psycopg import sql
+
+    check_schema_name(schema)
+    try:
+        with psycopg.connect(url, autocommit=False) as conn:
+            quoted = sql.Identifier(schema).as_string(conn)
+            conn.execute(sql.SQL("CREATE SCHEMA IF NOT EXISTS {}").format(sql.Identifier(schema)))
+            # Two migrations at once would race on CREATE TABLE IF NOT EXISTS.
+            conn.execute("SELECT pg_advisory_xact_lock(hashtext('ticketmcp-migrate'))")
+            conn.execute(_script("001_initial.sql", schema=quoted))
+            if grant_to:
+                role = sql.Identifier(grant_to).as_string(conn)
+                conn.execute(_script("roles.sql", schema=quoted, role=role))
+            conn.commit()
+    except psycopg.Error as exc:
+        raise StateUnavailableError(f"migration failed: {_describe(exc)}") from None
+    return SCHEMA_VERSION
+
+
+class PostgresState:
+    """The state store on PostgreSQL. Thread-safe: each call takes a pooled connection."""
+
+    def __init__(
+        self,
+        url: str,
+        schema: str = "public",
+        *,
+        min_connections: int = 1,
+        max_connections: int = 10,
+        timeout_seconds: float = 10.0,
+    ) -> None:
+        psycopg = _psycopg()
+        from psycopg import sql
+        from psycopg_pool import ConnectionPool
+
+        self._errors = psycopg.Error
+        self._schema = check_schema_name(schema)
+        search_path = sql.SQL("SET search_path TO {}").format(sql.Identifier(schema))
+
+        def configure(conn: Any) -> None:
+            conn.execute(search_path)
+            conn.execute("SET statement_timeout = '15s'")
+
+        try:
+            self._pool = ConnectionPool(
+                url,
+                min_size=min_connections,
+                max_size=max_connections,
+                kwargs={"autocommit": True},
+                configure=configure,
+                timeout=timeout_seconds,
+                open=True,
+            )
+            self._pool.wait(timeout=timeout_seconds)
+        except Exception as exc:
+            raise StateUnavailableError(f"cannot connect to PostgreSQL: {_describe(exc)}") from None
+        try:
+            version = self._version()
+        except Exception:
+            self._pool.close()
+            raise
+        if version != SCHEMA_VERSION:
+            self._pool.close()
+            raise StateUnavailableError(
+                f"schema '{schema}' is at version {version}; this server needs "
+                f"{SCHEMA_VERSION}. Run `ticket-mcp state migrate` as the schema's owner"
+            )
+
+    def _version(self) -> int:
+        try:
+            with self._pool.connection() as conn:
+                exists = conn.execute(
+                    "SELECT to_regclass(current_schema() || '.schema_version')"
+                ).fetchone()[0]
+                if exists is None:
+                    return 0
+                row = conn.execute("SELECT max(version) FROM schema_version").fetchone()
+                return int(row[0] or 0)
+        except self._errors as exc:
+            raise StateUnavailableError(f"cannot read the schema: {_describe(exc)}") from None
+
+    @contextmanager
+    def _transaction(self) -> Iterator[Any]:
+        with self._pool.connection() as conn, conn.transaction():
+            yield conn
+
+    def close(self) -> None:
+        self._pool.close()
+
+    def __enter__(self) -> PostgresState:
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        self.close()
+
+    # --- mode ---------------------------------------------------------------------
+
+    def get_mode(self) -> str:
+        with self._pool.connection() as conn:
+            row = conn.execute("SELECT value FROM settings WHERE key = 'mode'").fetchone()
+        return str(row[0]) if row else "normal"
+
+    def set_mode(self, mode: str) -> str:
+        with self._transaction() as conn:
+            row = conn.execute(
+                "SELECT value FROM settings WHERE key = 'mode' FOR UPDATE"
+            ).fetchone()
+            conn.execute(
+                "INSERT INTO settings VALUES ('mode', %s) "
+                "ON CONFLICT (key) DO UPDATE SET value = excluded.value",
+                (mode,),
+            )
+        return str(row[0]) if row else "normal"
+
+    # --- pending changes ------------------------------------------------------------
+
+    def add_pending(self, pending: PendingChange) -> None:
+        with self._pool.connection() as conn:
+            conn.execute(
+                "INSERT INTO pending VALUES "
+                "(%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, NULL, NULL, NULL, NULL)",
+                (
+                    pending.change_id,
+                    pending.user,
+                    pending.ticket_number,
+                    pending.ticket_sys_id,
+                    pending.ticket_version,
+                    pending.change.work_note,
+                    pending.change.state,
+                    pending.fingerprint,
+                    pending.created_at,
+                    pending.expires_at,
+                ),
+            )
+
+    def get_pending(self, change_id: str) -> PendingChange | None:
+        with self._pool.connection() as conn:
+            row = conn.execute(
+                'SELECT change_id, "user", ticket_number, ticket_sys_id, ticket_version, '
+                "work_note, state, fingerprint, created_at, expires_at, token_hash, "
+                "token_expires_at, approved_by, used_at FROM pending WHERE change_id = %s",
+                (change_id,),
+            ).fetchone()
+        if row is None:
+            return None
+        return PendingChange(
+            change_id=row[0],
+            user=row[1],
+            ticket_number=row[2],
+            ticket_sys_id=row[3],
+            ticket_version=row[4],
+            change=Change(work_note=row[5], state=row[6]),
+            fingerprint=row[7],
+            created_at=row[8],
+            expires_at=row[9],
+            token_hash=row[10],
+            token_expires_at=row[11],
+            approved_by=row[12],
+            used_at=row[13],
+        )
+
+    def purge_pending(self, expired_before: float) -> int:
+        with self._pool.connection() as conn:
+            return int(
+                conn.execute(
+                    "DELETE FROM pending WHERE expires_at < %s", (expired_before,)
+                ).rowcount
+            )
+
+    def approve(
+        self, change_id: str, token_hash: str, token_expires_at: float, approved_by: str
+    ) -> bool:
+        """Attach an approval. False if the change is unknown, used or already approved."""
+        with self._pool.connection() as conn:
+            cursor = conn.execute(
+                "UPDATE pending SET token_hash = %s, token_expires_at = %s, approved_by = %s "
+                "WHERE change_id = %s AND used_at IS NULL AND token_hash IS NULL",
+                (token_hash, token_expires_at, approved_by, change_id),
+            )
+            return bool(cursor.rowcount == 1)
+
+    def mark_used(self, change_id: str, at: float) -> bool:
+        """Claim the change for one commit. Of concurrent claims, exactly one succeeds."""
+        with self._pool.connection() as conn:
+            cursor = conn.execute(
+                "UPDATE pending SET used_at = %s WHERE change_id = %s AND used_at IS NULL",
+                (at, change_id),
+            )
+            return bool(cursor.rowcount == 1)
+
+    # --- search cursors ---------------------------------------------------------------
+
+    def add_cursor(self, cursor: SearchCursor) -> None:
+        with self._pool.connection() as conn:
+            conn.execute(
+                "INSERT INTO cursors VALUES (%s, %s, %s, %s, %s, %s)",
+                (
+                    cursor.key,
+                    cursor.user,
+                    cursor.binding,
+                    cursor.position,
+                    cursor.created_at,
+                    cursor.expires_at,
+                ),
+            )
+
+    def get_cursor(self, key: str) -> SearchCursor | None:
+        with self._pool.connection() as conn:
+            row = conn.execute(
+                'SELECT key, "user", binding, position, created_at, expires_at '
+                "FROM cursors WHERE key = %s",
+                (key,),
+            ).fetchone()
+        return SearchCursor(*row) if row else None
+
+    def purge_cursors(self, expired_before: float) -> int:
+        with self._pool.connection() as conn:
+            return int(
+                conn.execute(
+                    "DELETE FROM cursors WHERE expires_at < %s", (expired_before,)
+                ).rowcount
+            )
+
+    # --- audit log --------------------------------------------------------------------
+
+    def append_audit(
+        self,
+        at: float,
+        session: str,
+        user: str,
+        tool: str,
+        args_hash: str,
+        outcome: str,
+        detail: str,
+    ) -> AuditEntry:
+        """Append one entry, chained to the head, with the head row locked meanwhile."""
+        from ticketmcp.domain.audit import chain_hash
+
+        try:
+            with self._transaction() as conn:
+                head = conn.execute(
+                    "SELECT seq, entry_hash FROM audit_head WHERE id = 1 FOR UPDATE"
+                ).fetchone()
+                if head is None:
+                    raise AuditIntegrityError("the audit log's head is missing")
+                seq, prev_hash = int(head[0]) + 1, str(head[1])
+                entry_hash = chain_hash(
+                    prev_hash, seq, at, session, user, tool, args_hash, outcome, detail
+                )
+                conn.execute(
+                    "INSERT INTO audit VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)",
+                    (
+                        seq,
+                        at,
+                        session,
+                        user,
+                        tool,
+                        args_hash,
+                        outcome,
+                        detail,
+                        prev_hash,
+                        entry_hash,
+                    ),
+                )
+                conn.execute(
+                    "UPDATE audit_head SET seq = %s, entry_hash = %s WHERE id = 1",
+                    (seq, entry_hash),
+                )
+        except self._errors as exc:
+            raise AuditIntegrityError(f"the audit entry was refused: {_describe(exc)}") from None
+        return AuditEntry(
+            seq, at, session, user, tool, args_hash, outcome, detail, prev_hash, entry_hash
+        )
+
+    _AUDIT_COLUMNS = (
+        'seq, at, session, "user", tool, args_hash, outcome, detail, prev_hash, entry_hash'
+    )
+
+    def audit_entries(self, session: str | None = None) -> list[AuditEntry]:
+        with self._pool.connection() as conn:
+            return self._entries(conn, session)
+
+    def _entries(self, conn: Any, session: str | None = None) -> list[AuditEntry]:
+        if session is None:
+            rows = conn.execute(f"SELECT {self._AUDIT_COLUMNS} FROM audit ORDER BY seq")  # noqa: S608
+        else:
+            rows = conn.execute(
+                f"SELECT {self._AUDIT_COLUMNS} FROM audit WHERE session = %s ORDER BY seq",  # noqa: S608
+                (session,),
+            )
+        return [AuditEntry(*row) for row in rows.fetchall()]
+
+    def audit_snapshot(self) -> tuple[Sequence[AuditEntry], AuditHead | None]:
+        """Every entry and the head, from one consistent snapshot."""
+        with self._pool.connection() as conn:
+            conn.autocommit = False
+            try:
+                conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+                entries = self._entries(conn)
+                row = conn.execute("SELECT seq, entry_hash FROM audit_head WHERE id = 1").fetchone()
+                conn.rollback()
+            finally:
+                conn.autocommit = True
+        return entries, (AuditHead(int(row[0]), str(row[1])) if row else None)

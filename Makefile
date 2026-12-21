@@ -21,8 +21,10 @@ demo: setup
 serve: setup
 	TICKET_MCP_USER=alice $(BIN)/ticket-mcp serve
 
+# The PostgreSQL tests run only with TICKET_MCP_TEST_POSTGRES_URL set (CI always sets it
+# and enforces the 90% floor). Without it the adapter goes untested, so the floor is 85.
 test: setup
-	$(BIN)/pytest --cov --cov-report=term-missing
+	$(BIN)/pytest --cov --cov-report=term-missing $(if $(TICKET_MCP_TEST_POSTGRES_URL),,--cov-fail-under=85)
 
 lint: setup
 	$(BIN)/ruff check .

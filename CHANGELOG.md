@@ -27,6 +27,11 @@ change what tools return.
 
 ### Added
 
+- PostgreSQL state (`pip install 'ticketmcp[postgres]'`, `TICKET_MCP_STATE_URL`), for
+  remote mode with more than one process or replica. `ticket-mcp state migrate
+  [--grant-to ROLE]` creates the schema as its owner and grants the server's role only
+  what it needs. Triggers make the audit log append-only for every role, and the head can
+  only move one entry forward. The server refuses an unmigrated schema.
 - Remote mode: `ticket-mcp serve --http` serves Streamable HTTP (2026-07-28) as an OAuth
   resource server. Each request's JWT is checked against the issuer's keys (asymmetric
   algorithms only; issuer, expiry and an audience equal to the server's URL required),
