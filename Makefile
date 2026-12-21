@@ -2,7 +2,7 @@
 PY := .venv/bin/python
 BIN := .venv/bin
 
-.PHONY: setup demo serve test lint check eval eval-gate readme live-check clean
+.PHONY: setup demo serve test lint check eval eval-gate readme tools-snapshot live-check clean
 
 .venv/.installed: pyproject.toml
 	python3 -m venv .venv
@@ -43,6 +43,10 @@ check: lint test eval
 
 readme: setup
 	$(PY) scripts/sync_readme.py
+
+## Rewrite docs/tool-list.json after a deliberate change to a tool's definition.
+tools-snapshot: setup
+	$(BIN)/ticket-mcp tools --json > docs/tool-list.json
 
 ## Read-only checks against YOUR ServiceNow instance. Needs the three SERVICENOW_ variables.
 live-check: setup

@@ -91,7 +91,7 @@ def _pending(**overrides: object) -> PendingChange:
         fingerprint=fingerprint("alice", "INC0010001", "1", change),
         created_at=0.0,
         expires_at=600.0,
-        token_hash=hash_token("good"),
+        token_hash=hash_token("good", fingerprint("alice", "INC0010001", "1", change)),
         token_expires_at=300.0,
         approved_by="operator",
     )
@@ -157,7 +157,7 @@ def test_sanitize_accepts_ordinary_input() -> None:
 
 
 @pytest.mark.parametrize(
-    "text", ["", "   ", "a^ORactive=true", "line\nbreak", "nul\x00", "x" * 101]
+    "text", ["", "   ", "a^ORactive=true", "line\nbreak", "nul\x00", "x" * 101, "lone \ud800"]
 )
 def test_search_term_rejects_query_separators_and_junk(text: str) -> None:
     with pytest.raises(InvalidInput):
@@ -356,7 +356,7 @@ def test_operator_approval_mints_a_token_and_audits_it(tmp_path: Path) -> None:
         token = approve(state, "chg_1", "operator", POLICY.limits, lambda: 100.0)
         stored = state.get_pending("chg_1")
         assert stored is not None
-        assert stored.token_hash == hash_token(token)
+        assert stored.token_hash == hash_token(token, stored.fingerprint)
         assert token not in str(stored), "only the hash is stored"
         assert stored.token_expires_at == 100.0 + 5 * 60
         assert [(e.tool, e.outcome) for e in state.audit_entries()] == [("approve", "approved")]

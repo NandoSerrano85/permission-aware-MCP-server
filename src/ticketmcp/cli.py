@@ -4,8 +4,12 @@ Configuration comes from environment variables only:
 
     TICKET_MCP_USER      who the agent acts for (must be in the scope file)
     TICKET_MCP_BACKEND   "fake" (default) or "servicenow"
-    TICKET_MCP_SCOPES    scope file (default config/scopes.toml)
-    TICKET_MCP_STATE     state file (default state/ticketmcp.sqlite)
+    TICKET_MCP_SCOPES    scope file (default config/scopes.toml; with the fake backend and
+                         no such file, the sample scopes shipped with the package)
+    TICKET_MCP_STATE     state file (default state/ticketmcp.sqlite in a checkout, else
+                         ~/.ticketmcp/ticketmcp.sqlite)
+    TICKET_MCP_READ_ONLY "1" refuses every write, whatever the scope file allows
+    TICKET_MCP_TOOLS     comma-separated tools to offer; the rest are turned off
     SERVICENOW_INSTANCE_URL, SERVICENOW_USER, SERVICENOW_PASSWORD
 
 Exit codes: 0 success, 1 the audit chain is broken, 2 a usage or configuration error.
@@ -14,9 +18,12 @@ Exit codes: 0 success, 1 the audit chain is broken, 2 a usage or configuration e
 from __future__ import annotations
 
 import argparse
+import asyncio
 import getpass
+import json
 import os
 import sys
+import tempfile
 import time
 import tomllib
 from collections.abc import Sequence
@@ -27,16 +34,17 @@ from ticketmcp.adapters.fake_backend import FakeBackend
 from ticketmcp.adapters.servicenow import ServiceNowBackend
 from ticketmcp.adapters.state_sqlite import SqliteState
 from ticketmcp.domain.audit import first_problem
-from ticketmcp.domain.models import AuditEntry
+from ticketmcp.domain.models import MODES, TOOLS, AuditEntry
 from ticketmcp.domain.sanitize import visible
 from ticketmcp.domain.scopes import ScopeConfigError, ScopePolicy, parse_policy
-from ticketmcp.operator import ApprovalError, approve, describe
+from ticketmcp.operator import ApprovalError, approve, describe, set_mode
 from ticketmcp.ports import BackendError, TicketBackend
-from ticketmcp.server import build_server
+from ticketmcp.server import build_server, tool_manifest
 from ticketmcp.service import Denied, TicketService
 
 EXIT_OK, EXIT_BROKEN, EXIT_ERROR = 0, 1, 2
-FIXTURES = Path("data/fixtures/tickets.json")
+SAMPLES = Path(__file__).resolve().parent / "samples"
+FIXTURES = SAMPLES / "tickets.json"
 
 
 class CliError(Exception):
@@ -54,15 +62,38 @@ def load_policy(path: Path) -> ScopePolicy:
 
 
 def _policy() -> ScopePolicy:
-    return load_policy(Path(os.environ.get("TICKET_MCP_SCOPES", "config/scopes.toml")))
+    configured = os.environ.get("TICKET_MCP_SCOPES")
+    if configured:
+        return load_policy(Path(configured))
+    local = Path("config/scopes.toml")
+    if _in_checkout() or _backend_kind() != "fake":
+        return load_policy(local)
+    # Installed without a checkout, on sample data: the sample users are enough to try it.
+    return load_policy(SAMPLES / "scopes.toml")
+
+
+def _in_checkout() -> bool:
+    return Path("config/scopes.toml").exists()
 
 
 def _state() -> SqliteState:
-    return SqliteState(Path(os.environ.get("TICKET_MCP_STATE", "state/ticketmcp.sqlite")))
+    configured = os.environ.get("TICKET_MCP_STATE")
+    if configured:
+        return SqliteState(Path(configured))
+    if _in_checkout():
+        return SqliteState(Path("state/ticketmcp.sqlite"))
+    # Started by a desktop app, the working directory may be anywhere. The server and
+    # `ticket-mcp approve` must agree on the file, so it is a fixed place.
+    return SqliteState(Path.home() / ".ticketmcp" / "ticketmcp.sqlite")
+
+
+def _backend_kind() -> str:
+    # An empty value, as an installer may pass for an unset option, means the default.
+    return os.environ.get("TICKET_MCP_BACKEND") or "fake"
 
 
 def _backend() -> TicketBackend:
-    kind = os.environ.get("TICKET_MCP_BACKEND", "fake")
+    kind = _backend_kind()
     if kind == "fake":
         return FakeBackend.from_file(FIXTURES)
     if kind != "servicenow":
@@ -75,6 +106,26 @@ def _backend() -> TicketBackend:
         )
     except BackendError as exc:
         raise CliError(str(exc)) from exc
+
+
+def _enabled_tools() -> frozenset[str] | None:
+    raw = os.environ.get("TICKET_MCP_TOOLS", "").strip()
+    if not raw:
+        return None
+    names = frozenset(name.strip() for name in raw.split(",") if name.strip())
+    unknown = sorted(names - set(TOOLS))
+    if unknown:
+        raise CliError(f"TICKET_MCP_TOOLS names unknown tools: {', '.join(unknown)}")
+    return names
+
+
+def _read_only() -> bool:
+    raw = os.environ.get("TICKET_MCP_READ_ONLY", "").strip().lower()
+    if raw in ("", "0", "false", "no"):
+        return False
+    if raw in ("1", "true", "yes"):
+        return True
+    raise CliError("TICKET_MCP_READ_ONLY must be 1 or 0")
 
 
 def format_entry(entry: AuditEntry) -> str:
@@ -92,8 +143,12 @@ def _cmd_serve(args: argparse.Namespace) -> int:
     policy = _policy()
     if user not in policy.users:
         raise CliError("TICKET_MCP_USER must name a user in the scope file")
+    enabled, read_only = _enabled_tools(), _read_only()
     with _state() as state:
-        build_server(TicketService(_backend(), policy, state, user)).run("stdio")
+        service = TicketService(
+            _backend(), policy, state, user, enabled_tools=enabled, read_only=read_only
+        )
+        build_server(service).run("stdio")
     return EXIT_OK
 
 
@@ -110,12 +165,38 @@ def _cmd_approve(args: argparse.Namespace) -> int:
                 print("Not approved. Nothing was written.")
                 return EXIT_OK
         try:
-            token = approve(state, args.change_id, getpass.getuser(), policy.limits, time.time)
+            token = approve(
+                state, args.change_id, getpass.getuser(), policy.limits, time.time, shown=pending
+            )
         except ApprovalError as exc:
             raise CliError(str(exc)) from exc
     minutes = policy.limits.approval_token_minutes
     print(f"\nApproved. One-time token, valid {minutes} minutes:\n\n  {token}\n")
     print("Give this token to the agent. It works once, for this change only.")
+    return EXIT_OK
+
+
+def _cmd_mode(args: argparse.Namespace) -> int:
+    with _state() as state:
+        if args.mode is None:
+            print(state.get_mode())
+            return EXIT_OK
+        try:
+            before = set_mode(state, args.mode, getpass.getuser(), time.time)
+        except ApprovalError as exc:
+            raise CliError(str(exc)) from exc
+    print(f"mode: {visible(before)} -> {args.mode}. Takes effect on the next call.")
+    return EXIT_OK
+
+
+def _cmd_tools(args: argparse.Namespace) -> int:
+    with tempfile.TemporaryDirectory() as folder, SqliteState(Path(folder) / "s.sqlite") as state:
+        service = TicketService(FakeBackend([], []), ScopePolicy(users={}), state, "nobody")
+        manifest = asyncio.run(tool_manifest(service))
+    if args.json:
+        print(json.dumps(manifest, indent=2, ensure_ascii=False))
+    else:
+        print(manifest["sha256"])
     return EXIT_OK
 
 
@@ -234,6 +315,14 @@ def build_parser() -> argparse.ArgumentParser:
     approve_cmd.add_argument("change_id")
     approve_cmd.add_argument("--yes", action="store_true", help="skip the confirmation question")
     approve_cmd.set_defaults(handler=_cmd_approve)
+    mode = sub.add_parser(
+        "mode", help="show or change what the server may do: normal, read-only or paused"
+    )
+    mode.add_argument("mode", nargs="?", choices=MODES)
+    mode.set_defaults(handler=_cmd_mode)
+    tools = sub.add_parser("tools", help="print the SHA-256 of the tool definitions")
+    tools.add_argument("--json", action="store_true", help="print every definition too")
+    tools.set_defaults(handler=_cmd_tools)
     audit = sub.add_parser("audit", help="show or verify the audit log")
     audit.add_argument("action", choices=["show", "verify"])
     audit.add_argument("--session", help="show one session only")

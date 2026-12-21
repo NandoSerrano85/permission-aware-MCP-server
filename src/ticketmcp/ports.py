@@ -33,6 +33,14 @@ class TicketBackend(Protocol):
 class StateStore(Protocol):
     """Pending changes and the audit log, shared by the server and the approval command."""
 
+    def get_mode(self) -> str:
+        """The operating mode an operator set, or "normal" if none was set."""
+        ...
+
+    def set_mode(self, mode: str) -> str:
+        """Set the operating mode. Returns the mode it replaced."""
+        ...
+
     def add_pending(self, pending: PendingChange) -> None: ...
 
     def get_pending(self, change_id: str) -> PendingChange | None: ...

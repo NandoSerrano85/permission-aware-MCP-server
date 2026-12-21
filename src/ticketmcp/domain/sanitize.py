@@ -42,7 +42,14 @@ def search_term(text: str) -> str:
         raise InvalidInput("search text is empty")
     if len(term) > MAX_SEARCH_CHARS:
         raise InvalidInput(f"search text is longer than {MAX_SEARCH_CHARS} characters")
-    if "^" in term or _CONTROL.search(term) or "\n" in term or "\r" in term:
+    if (
+        "^" in term
+        or _CONTROL.search(term)
+        or "\n" in term
+        or "\r" in term
+        # A lone surrogate, which JSON can carry as an escape, cannot be encoded to send.
+        or any(unicodedata.category(ch) == "Cs" for ch in term)
+    ):
         raise InvalidInput("search text contains a character that is not allowed")
     return term
 
@@ -95,9 +102,22 @@ def limit(value: int, maximum: int = 20) -> int:
     return value
 
 
+# Variation selectors are not format characters, but a run of them can spell out text
+# no one sees ("emoji smuggling"), so they go too.
+_VARIATION_SELECTORS = re.compile("[\ufe00-\ufe0f\U000e0100-\U000e01ef]")
+
+
 def clean_text(text: str) -> str:
-    """Strip control characters and cap the length of text returned to the model."""
+    """Make text from tickets and articles safe to return to the model.
+
+    Control characters go, and so do invisible format characters: bidirectional
+    overrides, zero-width characters and the Unicode tag block, which can carry
+    instructions a human reviewing the ticket cannot see. Emoji joined with a zero-width
+    joiner come out as separate emoji. Long text is cut.
+    """
     cleaned = _CONTROL.sub("", text.replace("\r\n", "\n").replace("\r", "\n"))
+    cleaned = _VARIATION_SELECTORS.sub("", cleaned)
+    cleaned = "".join(ch for ch in cleaned if unicodedata.category(ch) not in ("Cf", "Cs"))
     if len(cleaned) > MAX_TEXT_OUT:
         return cleaned[:MAX_TEXT_OUT] + " [truncated]"
     return cleaned

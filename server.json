@@ -1,0 +1,33 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "io.github.NandoSerrano85/ticketmcp",
+  "title": "Permission-aware ticket server",
+  "description": "Scoped ticket reads, human-approved writes and a tamper-evident audit log for ServiceNow.",
+  "version": "0.3.0",
+  "repository": {
+    "url": "https://github.com/NandoSerrano85/permission-aware-MCP-server",
+    "source": "github"
+  },
+  "packages": [
+    {
+      "registryType": "pypi",
+      "registryBaseUrl": "https://pypi.org",
+      "identifier": "ticketmcp",
+      "version": "0.3.0",
+      "runtimeHint": "uvx",
+      "transport": { "type": "stdio" },
+      "packageArguments": [{ "type": "positional", "value": "serve" }],
+      "environmentVariables": [
+        { "name": "TICKET_MCP_USER", "description": "The user the agent acts for; must be in the scope file", "isRequired": true },
+        { "name": "TICKET_MCP_SCOPES", "description": "Path to the scope file", "isRequired": false },
+        { "name": "TICKET_MCP_STATE", "description": "Path to the state file (pending changes and audit log)", "isRequired": false },
+        { "name": "TICKET_MCP_BACKEND", "description": "fake (sample data) or servicenow", "isRequired": false, "default": "fake" },
+        { "name": "TICKET_MCP_READ_ONLY", "description": "1 refuses every write", "isRequired": false },
+        { "name": "TICKET_MCP_TOOLS", "description": "Comma-separated tools to offer; the rest are turned off", "isRequired": false },
+        { "name": "SERVICENOW_INSTANCE_URL", "description": "https address of the ServiceNow instance", "isRequired": false },
+        { "name": "SERVICENOW_USER", "description": "ServiceNow service account", "isRequired": false },
+        { "name": "SERVICENOW_PASSWORD", "description": "ServiceNow service account password", "isRequired": false, "isSecret": true }
+      ]
+    }
+  ]
+}

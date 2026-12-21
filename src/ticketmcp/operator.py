@@ -10,9 +10,9 @@ import secrets
 import unicodedata
 from collections.abc import Callable
 
-from ticketmcp.domain.approvals import hash_token
+from ticketmcp.domain.approvals import fingerprint, hash_token
 from ticketmcp.domain.audit import hash_arguments
-from ticketmcp.domain.models import PendingChange
+from ticketmcp.domain.models import MODES, PendingChange
 from ticketmcp.domain.sanitize import visible
 from ticketmcp.domain.scopes import Limits
 from ticketmcp.ports import StateStore
@@ -69,17 +69,46 @@ def describe(pending: PendingChange) -> str:
     return "\n".join(lines)
 
 
+def set_mode(state: StateStore, mode: str, operator: str, clock: Callable[[], float]) -> str:
+    """Switch the server to another mode, effective on the next call, and log it.
+
+    Returns the mode it replaced.
+
+    Raises:
+        ApprovalError: if ``mode`` is not one of ``MODES``.
+    """
+    if mode not in MODES:
+        raise ApprovalError(f"mode must be one of: {', '.join(MODES)}")
+    before = state.set_mode(mode)
+    state.append_audit(
+        clock(),
+        "operator",
+        operator,
+        "mode",
+        hash_arguments({"mode": mode}),
+        "changed",
+        f"{visible(before)} -> {mode}",
+    )
+    return before
+
+
 def approve(
     state: StateStore,
     change_id: str,
     approver: str,
     limits: Limits,
     clock: Callable[[], float],
+    shown: PendingChange | None = None,
 ) -> str:
     """Approve one pending change and return its one-time token.
 
+    ``shown`` is the change as the operator was shown it. If the stored change differs
+    from it, or no longer matches its own fingerprint, nothing is approved: what the
+    operator approves is exactly what can be committed.
+
     Raises:
-        ApprovalError: if the change is unknown, expired, used or already approved.
+        ApprovalError: if the change is unknown, expired, used, already approved, or
+            altered since it was stored or shown.
     """
     pending = state.get_pending(change_id)
     now = clock()
@@ -87,9 +116,26 @@ def approve(
         raise ApprovalError("no pending change with this id")
     if now >= pending.expires_at:
         raise ApprovalError("this change has expired; ask the agent for a new preview")
+    recomputed = fingerprint(
+        pending.user, pending.ticket_number, pending.ticket_version, pending.change
+    )
+    if recomputed != pending.fingerprint or (shown is not None and shown != pending):
+        state.append_audit(
+            now,
+            "operator",
+            approver,
+            "approve",
+            hash_arguments({"change_id": change_id}),
+            "refused",
+            f"{change_id} was altered after it was stored or shown; not approved",
+        )
+        raise ApprovalError("this change was altered after it was shown; nothing was approved")
     token = secrets.token_urlsafe(18)
     if not state.approve(
-        change_id, hash_token(token), now + limits.approval_token_minutes * 60, approver
+        change_id,
+        hash_token(token, pending.fingerprint),
+        now + limits.approval_token_minutes * 60,
+        approver,
     ):
         raise ApprovalError("this change was already approved or committed")
     state.append_audit(

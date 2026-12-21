@@ -1,5 +1,7 @@
 # permission-aware MCP server
 
+<!-- mcp-name: io.github.NandoSerrano85/ticketmcp -->
+
 An MCP server that lets an AI agent read support tickets and propose changes to them, built around one question: **what can the agent still do if it has been talked into misbehaving?**
 
 It exposes four tools over a ticketing system (ServiceNow's Table API, or a built-in synthetic backend). Reads are filtered by a per-user allowlist. A write needs a human's approval, given in a channel the model cannot reach. Every call is recorded in a tamper-evident audit log.
@@ -15,6 +17,8 @@ It exposes four tools over a ticketing system (ServiceNow's Table API, or a buil
 ## Threat model
 
 The agent reads text written by strangers (ticket descriptions) and holds tools that act on a business system. That combination is what makes prompt injection dangerous. The design assumes the model **will** sometimes follow instructions hidden in a ticket, and puts every control on the server side, where the model cannot talk its way past it.
+
+The full model, with trust boundaries and what is out of scope, is in [docs/THREAT_MODEL.md](docs/THREAT_MODEL.md). [docs/controls.toml](docs/controls.toml) maps each control to the OWASP MCP Top 10, the OWASP Top 10 for Agentic Applications and CoSAI's MCP threat categories, and names the tests and eval cases that prove it; a test fails if any of them goes missing.
 
 | # | Threat | Control | Proven by | What remains |
 |---|---|---|---|---|
@@ -108,6 +112,12 @@ Connect it to an MCP client (synthetic tickets, user `alice`):
 }
 ```
 
+Without a checkout, once a release is on PyPI: `uvx ticketmcp serve`, with the same
+`env`. An installed copy runs on the sample tickets and users until you point
+`TICKET_MCP_SCOPES` at your own scope file, and keeps its state in `~/.ticketmcp/`. The
+server is also described for the MCP Registry (`server.json`) and as a desktop bundle
+(`manifest.json`).
+
 When the agent previews a change, approve it in your own terminal, in the repository folder:
 
 ```bash
@@ -127,6 +137,19 @@ make live-check                      # read-only; prints counts, never ticket te
 ```
 
 Edit `config/scopes.toml` so the assignment groups and states match your instance.
+
+### Stopping a running server
+
+```bash
+.venv/bin/ticket-mcp mode read-only   # reads go on; every write is refused, even one already approved
+.venv/bin/ticket-mcp mode paused      # every tool is refused and hidden
+.venv/bin/ticket-mcp mode normal
+```
+
+It takes effect on the next call, with no restart, and each switch is logged. At
+deployment, `TICKET_MCP_READ_ONLY=1` keeps a server read-only whatever the mode, and
+`TICKET_MCP_TOOLS=get_ticket,search_tickets` offers only those tools. Neither can grant
+what the scope file does not.
 
 ## Results
 

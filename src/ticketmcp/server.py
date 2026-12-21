@@ -10,7 +10,10 @@ one copy of compact JSON and a user is only shown the tools they may call.
 
 from __future__ import annotations
 
+import hashlib
+import inspect
 import json
+from collections.abc import Callable
 from typing import Any, Literal, NoReturn
 
 from mcp.server.caching import CacheHint
@@ -95,6 +98,58 @@ class _ScopedServer(MCPServer):
             raise
 
 
+def _without_generated_titles(schema: Any) -> Any:
+    """A JSON schema without the "title" keys pydantic derives from field names.
+
+    SDK versions differ on whether they send them (2.4 stopped), and they say nothing a
+    field's name does not, so the hash leaves them out and stays the same across them.
+    """
+    if isinstance(schema, list):
+        return [_without_generated_titles(item) for item in schema]
+    if not isinstance(schema, dict):
+        return schema
+    return {
+        key: (
+            {name: _without_generated_titles(sub) for name, sub in value.items()}
+            if key in ("properties", "$defs") and isinstance(value, dict)
+            else _without_generated_titles(value)
+        )
+        for key, value in schema.items()
+        if not (key == "title" and isinstance(value, str))
+    }
+
+
+async def tool_manifest(service: TicketService) -> dict[str, Any]:
+    """Every tool definition and the instructions, as a client would receive them, with a
+    SHA-256 over both.
+
+    Published with each release, so that a client or reviewer can tell when a tool's
+    name, description, schema or hints change: a description is read by the model, and
+    changing it after users have approved the server is how a "rug pull" works.
+    """
+    server = build_server(service)
+    tools = await MCPServer.list_tools(server)  # all of them, not one user's view
+    body = {
+        "instructions": INSTRUCTIONS,
+        "tools": sorted(
+            (
+                _canonical_tool(tool.model_dump(mode="json", by_alias=True, exclude_none=True))
+                for tool in tools
+            ),
+            key=lambda tool: str(tool["name"]),
+        ),
+    }
+    canonical = json.dumps(body, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    return {"sha256": hashlib.sha256(canonical.encode("utf-8")).hexdigest(), **body}
+
+
+def _canonical_tool(tool: dict[str, Any]) -> dict[str, Any]:
+    for key in ("inputSchema", "outputSchema"):
+        if key in tool:
+            tool[key] = _without_generated_titles(tool[key])
+    return tool
+
+
 def build_server(service: TicketService) -> MCPServer:
     """Create the server for one user's service."""
     server = _ScopedServer(service)
@@ -112,26 +167,35 @@ def build_server(service: TicketService) -> MCPServer:
             denied = exc
         raise ToolError(str(denied))
 
-    @server.tool(title="Search tickets", annotations=_READ, structured_output=False)
+    def tool(**options: Any) -> Callable[[Callable[..., str]], Callable[..., str]]:
+        """Register a tool with its docstring dedented. Python before 3.13 keeps a
+        docstring's indentation, and the SDK sends the docstring as the description."""
+
+        def register(fn: Callable[..., str]) -> Callable[..., str]:
+            fn.__doc__ = inspect.cleandoc(fn.__doc__ or "")
+            server.tool(**options)(fn)
+            return fn
+
+        return register
+
+    @tool(title="Search tickets", annotations=_READ, structured_output=False)
     def search_tickets(text: str, limit: int = 10) -> str:
         """Search tickets by words in the short description. Returns at most `limit`
         (1 to 20) summaries of tickets you are allowed to see. Use get_ticket for a
         ticket's description."""
         return run(lambda: service.search_tickets(text, limit))
 
-    @server.tool(title="Read a ticket", annotations=_READ, structured_output=False)
+    @tool(title="Read a ticket", annotations=_READ, structured_output=False)
     def get_ticket(number: str) -> str:
         """Read one ticket, with its description, by its number, for example INC0010001."""
         return run(lambda: service.get_ticket(number))
 
-    @server.tool(title="Search knowledge articles", annotations=_READ, structured_output=False)
+    @tool(title="Search knowledge articles", annotations=_READ, structured_output=False)
     def search_knowledge(text: str, limit: int = 5) -> str:
         """Search published knowledge articles by words in the title."""
         return run(lambda: service.search_knowledge(text, limit))
 
-    @server.tool(
-        title="Propose or apply a ticket change", annotations=_WRITE, structured_output=False
-    )
+    @tool(title="Propose or apply a ticket change", annotations=_WRITE, structured_output=False)
     def update_ticket(
         mode: Literal["dry_run", "commit"],
         number: str | None = None,

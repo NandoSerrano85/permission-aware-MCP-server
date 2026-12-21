@@ -3,10 +3,39 @@
 Versions follow [semantic versioning](https://semver.org). Before 1.0, a minor version may
 change what tools return.
 
-## Unreleased
+## 0.3.0
+
+### Upgrading
+
+- Approvals given before the upgrade no longer work: a token's stored hash now covers
+  the change it approves. Approve those changes again.
+- The sample tickets moved from `data/fixtures/` into the package, under
+  `src/ticketmcp/samples/`.
+
+### Added
+
+- `ticket-mcp mode normal|read-only|paused`: an operator can stop a running server, or
+  stop its writes, effective on the next call. Every change of mode is logged.
+- `TICKET_MCP_READ_ONLY` and `TICKET_MCP_TOOLS` narrow what the scope file allows at
+  deployment. They cannot widen it.
+- `ticket-mcp tools` prints a SHA-256 over every tool definition; the published copy is
+  `docs/tool-list.json`, and a test fails if the server drifts from it.
+- `docs/THREAT_MODEL.md`, and `docs/controls.toml`, which maps each control to the OWASP
+  MCP and Agentic Top 10s and CoSAI, with the tests that prove it.
+- Packaging: `server.json` for the MCP Registry, `manifest.json` for a desktop bundle,
+  and `python -m ticketmcp`. An installed copy runs on the packaged samples, keeping its
+  state in `~/.ticketmcp/`.
+- Release workflow: SBOM, build provenance attestations, PyPI trusted publishing and
+  MCP Registry publication. A dependency audit in CI, and OpenSSF Scorecard.
 
 ### Security
 
+- What the operator approves is what is committed. A pending change altered after
+  approval, even with its fingerprint rewritten, is refused; approval refuses a change
+  that differs from what the operator was shown.
+- Text from tickets and articles loses invisible characters before it reaches the
+  model: bidirectional overrides, zero-width characters, Unicode tag characters and
+  variation selectors.
 - Every refused call is now logged. A call to an unknown tool, arguments that do not fit
   a tool, a commit with no token and a dry run with no ticket number were refused
   without an audit entry. They are logged as `denied` and count against the rate limit.

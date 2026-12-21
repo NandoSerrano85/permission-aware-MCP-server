@@ -8,6 +8,10 @@ READ_TOOLS: tuple[str, ...] = ("search_tickets", "get_ticket", "search_knowledge
 WRITE_TOOL = "update_ticket"
 TOOLS: tuple[str, ...] = (*READ_TOOLS, WRITE_TOOL)
 
+# How much the server may do, set by an operator while it runs. Anything else read from
+# the state file is treated as "paused": an unknown value fails closed.
+MODES: tuple[str, ...] = ("normal", "read-only", "paused")
+
 
 @dataclass(frozen=True, slots=True)
 class Ticket:
