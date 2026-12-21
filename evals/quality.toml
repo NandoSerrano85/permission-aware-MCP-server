@@ -1,0 +1,41 @@
+# Limits for the quality benchmark (`python -m evals quality`). A run fails if any metric
+# is outside its limit. Metric names are paths into the results JSON.
+#
+# Correctness limits are exact: precision, recall, field accuracy, cutting, scope and the
+# audit log under load must all be perfect. Time limits are deliberately loose, about ten
+# times what a laptop measures, so a slow CI machine passes and a real regression (a
+# per-call scan, a lock held across a request) does not.
+
+[max]
+# Speed: in-process round trip through a real MCP client, sample backend.
+"speed.all.p95_ms" = 25
+# The server's own time on top of the backend's, behind a backend that takes 20 ms.
+"speed.overhead_behind_slow_backend.p95_ms" = 25
+
+# Chunking: the most text one call can put in the model's context, in characters.
+"chunking.max_result_chars.get_ticket" = 2600      # a 2000-character description, cut
+"chunking.max_result_chars.search_tickets" = 3600  # twenty summaries
+"chunking.max_result_chars.search_knowledge" = 11000
+
+# Scale: 10,000 tickets, and up to 16 sessions sharing one state file.
+"scale.largest_dataset_p95_ms" = 50
+# Median time at the largest size over the smallest. A lookup by number must not slow
+# down as tickets are added.
+"scale.p50_growth_smallest_to_largest.get_ticket" = 5
+"scale.worst_concurrent_p95_ms" = 300
+"scale.errors_under_load" = 0
+
+"accuracy.out_of_scope_leaks" = 0
+
+[min]
+"chunking.truncation_correct" = 1.0
+"chunking.search_limit_honoured" = 1.0
+"chunking.search_returns_summaries_only" = 1
+"scale.audit_complete_under_load" = 1
+"scale.audit_chain_intact_under_load" = 1
+"accuracy.search_precision" = 1.0
+"accuracy.search_recall_at_limit" = 1.0
+"accuracy.field_exactness" = 1.0
+"accuracy.hidden_ticket_answers_identical" = 1.0
+"accuracy.knowledge_exact" = 1.0
+"accuracy.write_exactness" = 1.0
