@@ -74,12 +74,14 @@ ServiceNow tokens for writes are what remains.
 **Status:** shared state is built. With `TICKET_MCP_STATE_URL` set, pending changes,
 cursors, the mode switch and the audit log live in PostgreSQL. The single-use claim is
 one conditional `UPDATE`, appends lock the head row so every replica writes one chain,
-and triggers make the log append-only for every role. Still to do: shared rate limits,
-and publishing the chain head outside the database.
+and triggers make the log append-only for every role. Rate limits are counted in the same
+store, per user and for all users, and a ServiceNow 429 holds the account for every
+replica until its `Retry-After`. Still to do: publishing the chain head outside the
+database.
 
 - Pending changes move to a shared database. The single-use claim is already one conditional `UPDATE`, which carries over unchanged.
 - Audit entries are shipped to append-only storage as they are written, with the chain head published on a schedule so a rewritten log is detectable without an operator keeping it by hand.
-- Rate limits move from per-process memory to a shared counter keyed by user.
+- Rate limits move from per-process memory to a shared counter keyed by user. Done.
 - Scopes come from the identity provider's groups, not a file on the server's disk.
 
 **What breaks first:** the hash chain under concurrency. A single writer makes chaining trivial; many writers need either one sequencer or a chain per partition.

@@ -36,7 +36,7 @@ disappears.
 | T | Arguments shaped to break a query or the approval screen | Validators refuse before any backend call; property tests search for bypasses (C06, C08) |
 | R | A refused or crashed call leaves no trace | Every call is logged, including unknown tools, bad arguments and crashes (C09) |
 | I | Learning which hidden tickets exist | Same answer for hidden and missing; search filters before the limit, and pages are filled with in-scope tickets only (C03, C14) |
-| D | A loop floods the backend | Per-session rate limit (C11) |
+| D | A loop floods the backend | Per-user and all-users call limits counted in the shared state store, so replicas cannot multiply them (C11) |
 | E | The model approves its own change | No token ever crosses this boundary; approval happens at the terminal (C01, C04) |
 
 **2. Ticketing system → model (ticket text).** Text written by anyone with a ticket.
@@ -63,6 +63,7 @@ disappears.
 | T | The backend ignores the group filter | Results are filtered again and the mismatch is logged (C03) |
 | R | The ticket's history names only the shared account, so nobody can tell who asked or who approved | Every write adds a note naming the requester, the approver and the change, shown in the preview; per-user mode makes ServiceNow itself record the requester (C19) |
 | E | The shared account lets one user act with another's or broader rights | Per-user mode calls ServiceNow as each person, under their own roles and ACLs; a user with no ServiceNow account reaches nothing, and the server refuses to start with a shared account alongside (C19) |
+| D | One user trips ServiceNow's rate limit, and every process keeps retrying on the shared account | A 429 holds the account in the shared store until its `Retry-After`; calls on it are refused without being sent (C11) |
 | I | The signing key or client secret leaks | Environment and a key file readable by its owner only; never in errors, logs or `repr`; a token endpoint's reply is not repeated (C10, C19) |
 | T | ServiceNow answers a write with success but the ticket does not show it (a business rule or data policy undid it), or with an error after it landed | The ticket is read again after every write; only a re-read that shows the change is reported as confirmed, and a difference is an error logged as `mismatch` (C20) |
 | R | A client retries a commit whose answer was lost; a refusal reads as a failure and the agent proposes the change again | A repeat with the right token writes nothing and returns the first answer, logged as `repeated` (C20) |
@@ -109,7 +110,7 @@ disappears.
   `SERVICENOW_AUTH=per-user` closes this; whoever holds its signing key and client
   secret can act as any mapped user, so they need the care a password would.
 - **Several server processes.** With PostgreSQL state, any number of processes share
-  one store and one audit chain. The rate limit is still per process and per user.
+  one store, one audit chain and one set of call counts.
 - **The database's owner.** Whoever owns the schema can drop the triggers and rewrite
   the log. The chain shows edits; anchoring its head outside the database is on the
   roadmap.

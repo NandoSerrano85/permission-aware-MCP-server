@@ -141,13 +141,19 @@ evidence = [
 
 [[control]]
 id = "C11"
-threat = "A looping agent floods the ticketing system."
-control = "A per-session call limit; refused and malformed calls count against it and are logged."
+threat = "A looping agent floods the ticketing system, replicas multiply a per-process limit, or one user trips the ticketing system's own limit and every process keeps retrying on the shared account."
+control = "Call limits per user and for all users together, counted in the state store that every process shares; refused and malformed calls count and are logged, and refusals say how long to wait. A ServiceNow 429 holds the account it was made with until its Retry-After, capped at ten minutes, and calls on a held account are refused without being sent."
 owasp_mcp = []
 owasp_asi = ["ASI08"]
 cosai = ["T10"]
 evidence = [
   "tests/test_agent_level.py::test_14_rate_limit_is_enforced_and_logged",
+  "tests/test_rate_limits.py::test_two_processes_share_one_users_limit",
+  "tests/test_rate_limits.py::test_all_users_together_have_a_limit",
+  "tests/test_rate_limits.py::test_a_429_holds_the_shared_account_for_every_process",
+  "tests/test_rate_limits.py::test_in_per_user_mode_a_429_holds_only_that_persons_account",
+  "tests/test_rate_limits.py::test_a_throttled_write_writes_nothing_and_is_not_read_back",
+  "tests/test_state_contract.py::test_calls_counted_from_many_processes_are_counted_exactly",
   "eval:limits-01", "eval:limits-03",
 ]
 

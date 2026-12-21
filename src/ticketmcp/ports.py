@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
+from math import ceil
 from typing import Protocol
 
 from ticketmcp.domain.models import (
@@ -19,6 +20,20 @@ from ticketmcp.domain.models import (
 
 class BackendError(RuntimeError):
     """The ticketing system could not answer. The message must never hold a credential."""
+
+
+class RateLimitedError(BackendError):
+    """The ticketing system refused a request for coming too fast (HTTP 429).
+
+    ``retry_after`` is how many seconds it asked the caller to wait. Nothing the request
+    asked for was done.
+    """
+
+    def __init__(self, retry_after: float) -> None:
+        self.retry_after = retry_after
+        super().__init__(
+            f"ticketing system is rate limiting requests (asked to wait {ceil(retry_after)} s)"
+        )
 
 
 class TicketBackend(Protocol):
@@ -90,6 +105,20 @@ class StateStore(Protocol):
     def record_outcome(self, change_id: str, outcome: str) -> bool:
         """Keep what a claimed change's commit returned. Set once: False if the change is
         unknown, unclaimed or already has an outcome."""
+        ...
+
+    def count_call(self, key: str, window_start: float, forget_before: float) -> int:
+        """Count one call under ``key`` in the window that starts at ``window_start``, and
+        return the window's count, this call included. Atomic across every process that
+        shares the store. Windows that started before ``forget_before`` are deleted."""
+        ...
+
+    def hold(self, key: str, until: float) -> None:
+        """Keep ``key`` held until ``until``, or until a later time it is already held to."""
+        ...
+
+    def held_until(self, key: str) -> float | None:
+        """When the hold on ``key`` ends, or ``None`` if it was never held."""
         ...
 
     def append_audit(

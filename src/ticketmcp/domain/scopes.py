@@ -37,7 +37,9 @@ class UserScope:
 class Limits:
     """Rate and lifetime limits."""
 
-    calls_per_minute: int = 60
+    calls_per_minute: int = 60  # per user
+    # By all users together: what the ticketing system, or its shared account, can take.
+    all_users_calls_per_minute: int = 600
     pending_change_minutes: int = 10
     approval_token_minutes: int = 5
     search_cursor_minutes: int = 10

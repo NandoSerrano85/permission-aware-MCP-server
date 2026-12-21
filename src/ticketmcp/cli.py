@@ -270,6 +270,7 @@ def _cmd_serve(args: argparse.Namespace) -> int:
     enabled, read_only = _enabled_tools(), _read_only()
     with _open_state(shared=True) as state:
         backend = _backend(policy, [user])
+        per_user = isinstance(backend, PerUserServiceNow)
         if isinstance(backend, PerUserServiceNow):
             backend = backend.for_user(user)
         service = TicketService(
@@ -279,6 +280,7 @@ def _cmd_serve(args: argparse.Namespace) -> int:
             user,
             enabled_tools=enabled,
             read_only=read_only,
+            account=f"user:{user}" if per_user else "shared",
         )
         build_server(service).run("stdio")
     return EXIT_OK

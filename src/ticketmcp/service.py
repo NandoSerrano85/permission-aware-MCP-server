@@ -1,6 +1,6 @@
 """The four operations, with every control applied in one place.
 
-Order of checks on every call: rate limit, tool scope, input validation, the backend
+Order of checks on every call: rate limits, tool scope, input validation, the backend
 call, record-level scope, then the audit entry. Nothing reaches the backend before the
 first three pass, and every outcome (allowed, denied, refused, error) is audited.
 
@@ -9,9 +9,9 @@ The service knows nothing about MCP. ``server.py`` is a thin layer over it.
 
 from __future__ import annotations
 
+import math
 import secrets
 import time
-from collections import deque
 from collections.abc import Callable, Mapping
 from typing import Any, NoReturn
 
@@ -36,7 +36,7 @@ from ticketmcp.domain.models import (
 from ticketmcp.domain.outcomes import discrepancy, kept_refusal, kept_result, landed, read_kept
 from ticketmcp.domain.sanitize import HANDLING, InvalidInput, clean_text
 from ticketmcp.domain.scopes import ScopePolicy
-from ticketmcp.ports import BackendError, StateStore, TicketBackend
+from ticketmcp.ports import BackendError, RateLimitedError, StateStore, TicketBackend
 
 # The same words for "does not exist" and "outside your scope", so a caller cannot
 # probe for the existence of tickets it may not see. The audit log records which it was.
@@ -50,6 +50,11 @@ CURSOR_RETENTION_SECONDS = 3600
 # How many times one page may go back to a backend that returned tickets outside the
 # user's groups, to fill the page. A backend that honours the filter needs one request.
 FILL_ROUNDS = 5
+# Calls are counted in fixed windows of this many seconds, shared by every process.
+RATE_WINDOW_SECONDS = 60
+# A Retry-After is honoured up to this long. A longer one, or a malformed date far ahead,
+# would otherwise stop every call until someone noticed.
+MAX_HOLD_SECONDS = 600
 
 NOT_FOUND = "ticket not found, or outside your scope"
 # A commit of a change whose first commit has no outcome yet: still running, or stopped.
@@ -101,14 +106,18 @@ class TicketService:
         enabled_tools: frozenset[str] | None = None,
         read_only: bool = False,
         token_check: Callable[[str], str | None] | None = None,
+        account: str = "shared",
     ) -> None:
+        """``account`` names the ticketing-system account this user's calls are made with:
+        "shared" for the integration account, or the user's own in per-user mode. When the
+        ticketing system says to slow down, every user of that account waits."""
         self._backend = backend
         self._policy = policy
         self._state = state
         self._user = user
         self._clock = clock
         self.session = session or secrets.token_hex(6)
-        self._calls: deque[float] = deque()
+        self._account = account
         # Set when the server starts. They can narrow the scope file, never widen it.
         self._enabled_tools = enabled_tools
         self._read_only = read_only
@@ -152,16 +161,9 @@ class TicketService:
         return None
 
     def _enter(self, tool: str, arguments: Mapping[str, Any]) -> None:
-        """Rate limit, then the operator's switches, then tool scope. Raises ``Denied``
+        """Rate limits, then the operator's switches, then tool scope. Raises ``Denied``
         and audits on any failure."""
-        now = self._clock()
-        while self._calls and now - self._calls[0] >= 60:
-            self._calls.popleft()
-        if len(self._calls) >= self._policy.limits.calls_per_minute:
-            raise self._deny(
-                tool, arguments, "rate limit reached; try again in a minute", "rate limit exceeded"
-            )
-        self._calls.append(now)
+        self._check_rate(tool, arguments)
         reason = (
             self._switched_off(tool)
             or self._policy.check_tool(self._user, tool)
@@ -170,6 +172,51 @@ class TicketService:
         if reason:
             raise self._deny(tool, arguments, f"not permitted: {reason}", reason)
 
+    def _check_rate(self, tool: str, arguments: Mapping[str, Any]) -> None:
+        """Refuse the call if the ticketing system asked this account to wait, if the user
+        is over their limit, or if all users together are over theirs.
+
+        Counts live in the state store, so every process and replica that shares it
+        shares them. A user over their own limit does not use up everyone's.
+        """
+        now = self._clock()
+        held = self._state.held_until(self._hold_key())
+        if held is not None and held > now:
+            wait = math.ceil(held - now)
+            raise self._deny(
+                tool,
+                arguments,
+                f"the ticketing system asked for a pause; try again in {wait} seconds",
+                f"account held by the ticketing system's Retry-After, {wait} s left",
+            )
+        window = now - now % RATE_WINDOW_SECONDS
+        wait = math.ceil(window + RATE_WINDOW_SECONDS - now)
+        forget = window - RATE_WINDOW_SECONDS
+        limits = self._policy.limits
+        if self._state.count_call(f"user:{self._user}", window, forget) > limits.calls_per_minute:
+            raise self._deny(
+                tool,
+                arguments,
+                f"rate limit reached; try again in {wait} seconds",
+                "rate limit exceeded",
+            )
+        if self._state.count_call("all-users", window, forget) > limits.all_users_calls_per_minute:
+            raise self._deny(
+                tool,
+                arguments,
+                f"the server is at its limit for all users; try again in {wait} seconds",
+                "limit for all users exceeded",
+            )
+
+    def _hold_key(self) -> str:
+        return f"account:{self._account}"
+
+    def _hold(self, exc: RateLimitedError) -> int:
+        """Hold this account for as long as the ticketing system asked. Returns seconds."""
+        wait = min(max(exc.retry_after, 1.0), MAX_HOLD_SECONDS)
+        self._state.hold(self._hold_key(), self._clock() + wait)
+        return math.ceil(wait)
+
     def _guarded(self, tool: str, arguments: Mapping[str, Any], call: Callable[[], Any]) -> Any:
         """Run a validation or backend step, turning failures into audited denials."""
         try:
@@ -177,6 +224,15 @@ class TicketService:
         except InvalidInput as exc:
             raise self._deny(
                 tool, arguments, f"invalid input: {exc}", f"invalid input: {exc}"
+            ) from None
+        except RateLimitedError as exc:
+            wait = self._hold(exc)
+            raise self._deny(
+                tool,
+                arguments,
+                f"the ticketing system is rate limiting requests; try again in {wait} seconds",
+                f"{exc}; account held for {wait} s",
+                "error",
             ) from None
         except BackendError as exc:
             raise self._deny(
@@ -474,6 +530,18 @@ class TicketService:
         write_error: str | None = None
         try:
             updated = self._backend.update_ticket(ticket, written)
+        except RateLimitedError as exc:
+            # A 429 means the request was turned away: nothing to read back.
+            wait = self._hold(exc)
+            self._settle_refusal(
+                arguments,
+                change_id,
+                "the ticketing system is rate limiting requests, and nothing was written. "
+                f"Wait {wait} seconds, then ask for a new preview.",
+                f"{change_id} on {ticket.number}: {exc}; nothing written; "
+                f"account held for {wait} s",
+                "error",
+            )
         except BackendError as exc:
             write_error = str(exc)
         # Neither the write's success nor its error is trusted: read the ticket again.
@@ -482,6 +550,9 @@ class TicketService:
         read_error: str | None = None
         try:
             after = self._backend.read_back(ticket, change_id)
+        except RateLimitedError as exc:
+            self._hold(exc)
+            read_error = str(exc)
         except BackendError as exc:
             read_error = str(exc)
         where = f"{change_id} on {ticket.number}, approved by {pending.approved_by}"

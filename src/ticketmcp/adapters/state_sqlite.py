@@ -38,6 +38,12 @@ CREATE TABLE IF NOT EXISTS cursors (
     key TEXT PRIMARY KEY, user TEXT NOT NULL, binding TEXT NOT NULL,
     position INTEGER NOT NULL, created_at REAL NOT NULL, expires_at REAL NOT NULL
 );
+CREATE TABLE IF NOT EXISTS rate_windows (
+    key TEXT NOT NULL, window_start REAL NOT NULL, calls INTEGER NOT NULL,
+    PRIMARY KEY (key, window_start)
+);
+CREATE INDEX IF NOT EXISTS rate_windows_start ON rate_windows (window_start);
+CREATE TABLE IF NOT EXISTS holds (key TEXT PRIMARY KEY, until REAL NOT NULL);
 """
 # Version 0: no recorded head. Version 1: the head. Version 2: a commit's outcome.
 _VERSION = 2
@@ -213,6 +219,32 @@ class SqliteState:
             (outcome, change_id),
         )
         return cursor.rowcount == 1
+
+    def count_call(self, key: str, window_start: float, forget_before: float) -> int:
+        """Count one call. The write lock makes the count exact across processes."""
+        with self._transaction():
+            self._db.execute("DELETE FROM rate_windows WHERE window_start < ?", (forget_before,))
+            self._db.execute(
+                "INSERT INTO rate_windows VALUES (?, ?, 1) "
+                "ON CONFLICT (key, window_start) DO UPDATE SET calls = calls + 1",
+                (key, window_start),
+            )
+            row = self._db.execute(
+                "SELECT calls FROM rate_windows WHERE key = ? AND window_start = ?",
+                (key, window_start),
+            ).fetchone()
+        return int(row[0])
+
+    def hold(self, key: str, until: float) -> None:
+        self._db.execute(
+            "INSERT INTO holds VALUES (?, ?) "
+            "ON CONFLICT (key) DO UPDATE SET until = max(until, excluded.until)",
+            (key, until),
+        )
+
+    def held_until(self, key: str) -> float | None:
+        row = self._db.execute("SELECT until FROM holds WHERE key = ?", (key,)).fetchone()
+        return float(row[0]) if row else None
 
     def append_audit(
         self,

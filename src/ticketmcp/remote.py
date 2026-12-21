@@ -11,7 +11,8 @@ them; this module checks each one and maps it to a user in the scope file:
   names the user: not the client, not a header, not an argument.
 
 Every request carries its own token, so one process serves many users. Each user has
-their own ``TicketService``, built on first use, with its own rate limit. Pending changes
+their own ``TicketService``, built on first use. Rate limits are counted in the state
+store, so every replica shares them. Pending changes
 and search cursors are bound to that user, so a change proposed under one person's token
 cannot be committed under another's.
 
@@ -310,6 +311,7 @@ class ServiceDirectory:
         with self._lock:
             service = self._services.get(user)
             if service is None:
+                per_user = isinstance(self._backend, PerUserServiceNow)
                 backend = (
                     self._backend.for_user(user)
                     if isinstance(self._backend, PerUserServiceNow)
@@ -323,6 +325,7 @@ class ServiceDirectory:
                     enabled_tools=self._enabled_tools,
                     read_only=self._read_only,
                     token_check=_token_check,
+                    account=f"user:{user}" if per_user else "shared",
                 )
                 self._services[user] = service
             return service
