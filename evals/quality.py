@@ -291,7 +291,7 @@ class Profile:
 
 
 PROFILES = {
-    "quick": Profile(60, 5.0, 15, (100, 1000), (1, 4), 20, 400),
+    "quick": Profile(60, 5.0, 40, (100, 1000), (1, 4), 20, 400),
     "full": Profile(600, 20.0, 60, (100, 1_000, 10_000), (1, 4, 16), 100, 2_000),
 }
 
@@ -515,8 +515,10 @@ def measure_scale(folder: Path, profile: Profile) -> dict[str, Any]:
         "by_dataset_size": by_size,
         "p50_growth_smallest_to_largest": growth,
         "largest_dataset_p95_ms": max(largest[t]["p95_ms"] for t in growth),
+        "largest_dataset_p50_ms": max(largest[t]["p50_ms"] for t in growth),
         "concurrency": concurrency,
         "worst_concurrent_p95_ms": max(c["latency"]["p95_ms"] for c in concurrency),
+        "worst_concurrent_p50_ms": max(c["latency"]["p50_ms"] for c in concurrency),
         "errors_under_load": sum(c["errors"] for c in concurrency),
         "audit_complete_under_load": all(c["audit_complete"] for c in concurrency),
         "audit_chain_intact_under_load": all(c["audit_chain_intact"] for c in concurrency),
