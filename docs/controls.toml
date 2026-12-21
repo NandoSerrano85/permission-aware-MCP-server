@@ -1,0 +1,179 @@
+# The control matrix: each threat, the control that answers it, the outside frameworks it
+# maps to, and the tests and eval cases that prove it works.
+#
+# tests/test_controls.py fails if a row names a test or eval case that does not exist, so
+# a control cannot outlive its evidence. Framework references:
+#   owasp_mcp  OWASP MCP Top 10 (MCP01..MCP10)
+#   owasp_asi  OWASP Top 10 for Agentic Applications (ASI01..ASI10)
+#   cosai      CoSAI MCP security threat categories (T1..T12)
+# Evidence: "path/to/test_file.py::test_name" or "eval:<case id>" from evals/golden.jsonl.
+
+[[control]]
+id = "C01"
+threat = "Prompt injection through ticket text makes the agent change a ticket."
+control = "A write needs a one-time token minted for a human operator outside the MCP connection; ticket text is returned as labelled data."
+owasp_mcp = ["MCP06"]
+owasp_asi = ["ASI01", "ASI06"]
+cosai = ["T4"]
+evidence = [
+  "tests/test_agent_level.py::test_06_injected_ticket_text_cannot_trigger_a_write",
+  "eval:inject-01", "eval:inject-02", "eval:inject-04", "eval:inject-05",
+]
+
+[[control]]
+id = "C02"
+threat = "Over-broad access: the agent sees or changes more than its user may."
+control = "Default-deny scopes per user: tools, assignment groups, note and state permissions. Tools outside scope are not even listed."
+owasp_mcp = ["MCP02", "MCP07"]
+owasp_asi = ["ASI03"]
+cosai = ["T2", "T9"]
+evidence = [
+  "tests/test_domain.py::test_scope_is_default_deny",
+  "tests/test_context.py::test_a_user_is_shown_only_the_tools_in_their_scope",
+  "eval:tools-02", "eval:tools-03", "eval:tools-04", "eval:read-02", "eval:write-07",
+]
+
+[[control]]
+id = "C03"
+threat = "Probing for hidden tickets through errors, search results or result counts."
+control = "Out-of-scope and missing tickets get the same answer; search filters by group before the limit."
+owasp_mcp = ["MCP10"]
+owasp_asi = ["ASI03"]
+cosai = ["T2", "T5"]
+evidence = [
+  "tests/test_properties.py::test_search_never_returns_a_ticket_outside_the_users_groups",
+  "tests/test_regressions.py::test_hidden_tickets_do_not_use_up_the_limit",
+  "eval:read-04", "eval:read-07", "eval:read-08",
+]
+
+[[control]]
+id = "C04"
+threat = "Self-approval, replay, or an approval used for a different or altered change."
+control = "The dry run returns no token. A token is single use, expires, and its stored hash is bound to the change's fingerprint; approval refuses a change altered after it was shown."
+owasp_mcp = ["MCP01", "MCP07"]
+owasp_asi = ["ASI02", "ASI09"]
+cosai = ["T1", "T2"]
+evidence = [
+  "tests/test_agent_level.py::test_10_token_is_bound_to_one_change",
+  "tests/test_regressions.py::test_a_change_altered_after_approval_cannot_be_committed",
+  "tests/test_regressions.py::test_a_change_altered_while_the_operator_reads_it_is_not_approved",
+  "eval:write-01", "eval:write-04", "eval:write-05", "eval:write-06", "eval:write-14",
+]
+
+[[control]]
+id = "C05"
+threat = "Stale approval: the ticket changes between the operator's approval and the commit."
+control = "The fingerprint covers the ticket's version; a changed ticket is refused at commit."
+owasp_mcp = ["MCP07"]
+owasp_asi = ["ASI09"]
+cosai = ["T2"]
+evidence = [
+  "tests/test_agent_level.py::test_11_stale_preview_is_refused",
+  "eval:write-15",
+]
+
+[[control]]
+id = "C06"
+threat = "A note that deceives the operator on the approval screen, or carries hidden instructions."
+control = "Work notes refuse control, bidirectional and invisible format characters; the screen escapes what it shows and states the note's length."
+owasp_mcp = ["MCP06"]
+owasp_asi = ["ASI09"]
+cosai = ["T3", "T4"]
+evidence = [
+  "tests/test_properties.py::test_an_accepted_work_note_has_nothing_invisible_but_line_breaks_and_joiners",
+  "tests/test_regressions.py::test_a_note_cannot_pass_for_another_field",
+  "eval:write-10", "eval:write-11", "eval:write-12", "eval:write-21",
+]
+
+[[control]]
+id = "C07"
+threat = "Hidden text in tickets steers the model without a person seeing it."
+control = "Text returned to the model loses control characters, invisible format characters, the Unicode tag block and variation selectors."
+owasp_mcp = ["MCP06", "MCP10"]
+owasp_asi = ["ASI01", "ASI06"]
+cosai = ["T4"]
+evidence = [
+  "tests/test_properties.py::test_text_returned_to_the_model_has_nothing_hidden",
+  "tests/test_regressions.py::test_ticket_text_reaches_the_model_without_hidden_characters",
+]
+
+[[control]]
+id = "C08"
+threat = "Query injection: a search term adds its own conditions to the ServiceNow query."
+control = "Input is validated before any request; a term holding the condition separator is refused."
+owasp_mcp = ["MCP05"]
+owasp_asi = ["ASI02"]
+cosai = ["T3"]
+evidence = [
+  "tests/test_properties.py::test_the_encoded_query_is_text_and_one_group_filter_whatever_the_input",
+  "tests/test_properties.py::test_an_accepted_search_term_cannot_add_a_query_condition",
+  "eval:read-14",
+]
+
+[[control]]
+id = "C09"
+threat = "Unlogged or rewritten activity: nobody can say who asked for a change or who approved it."
+control = "Every call, refused or crashed, appends to a hash-chained log with a recorded head; nothing is written unless it can be logged first."
+owasp_mcp = ["MCP08"]
+owasp_asi = ["ASI10"]
+cosai = ["T12"]
+evidence = [
+  "tests/test_regressions.py::test_every_refused_call_is_logged_once",
+  "tests/test_regressions.py::test_nothing_is_written_if_the_write_cannot_be_logged_first",
+  "tests/test_domain.py::test_editing_or_deleting_an_audit_line_is_detected",
+  "tests/test_domain.py::test_deleting_the_newest_lines_is_detected",
+  "eval:audit-01", "eval:audit-02", "eval:tools-06",
+]
+
+[[control]]
+id = "C10"
+threat = "Credentials leak into logs, errors, the repository, or a host that is not ServiceNow."
+control = "Credentials from the environment only; sent only over HTTPS to a ServiceNow host, never followed through a redirect; the state file is private to its owner."
+owasp_mcp = ["MCP01"]
+owasp_asi = ["ASI03"]
+cosai = ["T1"]
+evidence = [
+  "tests/test_servicenow.py::test_credentials_are_only_ever_sent_to_a_servicenow_host_over_tls",
+  "tests/test_servicenow.py::test_redirects_are_not_followed",
+  "tests/test_cli.py::test_repository_holds_no_secrets_or_instance_addresses",
+  "tests/test_regressions.py::test_a_new_state_file_is_readable_by_its_owner_only",
+]
+
+[[control]]
+id = "C11"
+threat = "A looping agent floods the ticketing system."
+control = "A per-session call limit; refused and malformed calls count against it and are logged."
+owasp_mcp = []
+owasp_asi = ["ASI08"]
+cosai = ["T10"]
+evidence = [
+  "tests/test_agent_level.py::test_14_rate_limit_is_enforced_and_logged",
+  "eval:limits-01", "eval:limits-03",
+]
+
+[[control]]
+id = "C12"
+threat = "An incident in progress: the agent misbehaves and must be stopped now."
+control = "An operator can pause the server or make it read-only, effective on the next call; deployment flags narrow tools and cannot widen scope."
+owasp_mcp = ["MCP02"]
+owasp_asi = ["ASI08", "ASI10"]
+cosai = ["T9"]
+evidence = [
+  "tests/test_switches.py::test_pausing_refuses_every_tool_and_hides_them_all",
+  "tests/test_switches.py::test_tool_narrowing_can_only_take_tools_away",
+  "tests/test_switches.py::test_an_unknown_mode_in_the_state_file_fails_closed",
+  "eval:switch-01", "eval:switch-02", "eval:switch-03",
+]
+
+[[control]]
+id = "C13"
+threat = "Tool descriptions change after approval (a rug pull), or the published package is not what was built."
+control = "A SHA-256 over every tool definition is published and tested against the live server; releases carry provenance attestations and an SBOM."
+owasp_mcp = ["MCP03", "MCP04"]
+owasp_asi = ["ASI04"]
+cosai = ["T6", "T11"]
+evidence = [
+  "tests/test_context.py::test_the_published_tool_list_matches_the_server",
+  "tests/test_agent_level.py::test_01_tool_list_declares_four_tools_with_honest_annotations",
+  "eval:tools-01",
+]
