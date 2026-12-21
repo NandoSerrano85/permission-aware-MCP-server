@@ -25,7 +25,9 @@ classifiers = [
 authors = [{ name = "Fernando Serrano" }]
 dependencies = [
   # Major version 2 renamed FastMCP to MCPServer and targets the 2026-07-28 specification.
-  "mcp>=2.3,<3",
+  # 2.4 stopped sending a generated title for every argument, which keeps the tool list
+  # inside its budget (tests/test_context.py).
+  "mcp>=2.4,<3",
   "httpx>=0.27",
 ]
 
