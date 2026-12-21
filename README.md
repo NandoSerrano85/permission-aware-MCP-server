@@ -26,7 +26,7 @@ The full model, with trust boundaries and what is out of scope, is in [docs/THRE
 | 2 | **Over-broad scopes.** The server's service account can see and change far more than the user should. | A default-deny allowlist per user: which tools, which assignment groups, whether notes may be added, which states may be set. Checked on every call, and again at commit | `test_03`, `test_04`, `test_05`, `test_12` | The allowlist narrows the service account; it does not replace it. The account itself should hold the least ServiceNow role that works |
 | 3 | **Unlogged writes.** A change is made and nobody can say who asked for it or who approved it. | Every call, allowed or refused, appends an audit entry, including a call to an unknown tool, a call whose arguments do not fit the tool, and a call that crashes: time, session, user, tool, a hash of the arguments, the outcome. A write is logged as `committing` before it is sent, so one whose outcome could not be logged still leaves a line. Entries are hash-chained and the newest one is recorded separately | `test_08` (the sequence previewed, approved, committing, committed, refused), `test_audit_verify_detects_tampering`, `test_audit_verify_detects_a_truncated_or_replaced_log` | The chain detects edits and deletions, including of the newest lines. Someone with file access who rewrites the log and its head together passes a plain `audit verify`; keep the printed head elsewhere and check it with `--expect-head`, or ship entries to a store the server cannot rewrite |
 | 4 | **Self-approval.** The model previews a change and then approves it itself. | The dry run returns a change id and no token. Approval happens in `ticket-mcp approve`, outside the MCP connection | `test_07`: the preview contains no token and none exists until an operator approves | An agent with shell access on the operator's machine could run the approve command. Do not give the same agent a shell and this server |
-| 5 | **Token replay or reuse.** A valid token is used twice, or on a different change. | Single use, claimed atomically before the write. Bound to one change id, one user, one ticket version and the exact change. Expires in minutes | `test_08` (replay), `test_09` (expiry), `test_10` (other change), `test_12` (other user) | None known within this design |
+| 5 | **Token replay or reuse.** A valid token is used twice, or on a different change. | Single use, claimed atomically before the write. A repeat with the right token writes nothing and gets the first commit's answer. Bound to one change id, one user, one ticket version and the exact change. Expires in minutes | `test_08` (repeat), `test_09` (expiry), `test_10` (other change), `test_12` (other user) | None known within this design |
 | 6 | **Stale approval.** The operator approves a preview; the ticket changes before the commit. | The approval covers a fingerprint that includes the ticket's version. A changed ticket is refused | `test_11` | Depends on the backend exposing a version that changes on every edit (`sys_mod_count` in ServiceNow) |
 | 7 | **Probing for hidden tickets.** The agent learns which tickets exist outside its scope from error messages. | "Not found" and "outside your scope" return the same words. Search filters by group in the backend query, before the result limit, so hidden tickets do not shorten a result. The audit log records the real reason for a denied read | `test_03`, `test_04`, `test_hidden_tickets_do_not_use_up_the_limit` | Response timing could still differ. A backend that ignores the group filter is caught by a second check and logged; the page is refilled from further on, for up to five requests, after which a shorter page and a cursor are returned |
 | 8 | **Query injection.** A search term adds its own conditions to the backend query. | `^` separates conditions in a ServiceNow encoded query, so a search term containing it is refused before any request is made | `test_13`, and a property test that no accepted term contains `^` | Other tables or query features would need their own review |
@@ -234,6 +234,33 @@ the schema; triggers refuse edits to the log even from the owner. Create the rol
 password yourself, and keep both URLs out of files that git tracks. The rate limit is
 still per process.
 
+### Checking that a write landed
+
+A ticketing system can answer a write with success and not show it (a business rule
+puts the state back, a data policy drops the note), or answer with an error after the
+write went through. Neither answer is taken at its word. After every write the server
+reads the ticket again, looks for the change id in its work notes and compares the state:
+
+| The write | Reading the ticket again | The agent is told |
+|---|---|---|
+| succeeded | shows the change | `"confirmed": true` |
+| succeeded | failed | `"confirmed": false`, with a warning to check the ticket |
+| succeeded | does not show it | an error: not confirmed, and what differs |
+| failed | shows the change | `"confirmed": true`, with the error as a warning |
+| failed | shows no trace | an error, and that a new preview is needed to try again |
+| failed | failed | an error: whether it was written is unknown |
+
+The audit log records each outcome; a write the ticket does not show is logged as
+`mismatch`.
+
+A client that loses a commit's answer may send the commit again. The repeat writes
+nothing: given the same change id and token, it returns the first commit's answer, and
+is logged as `repeated`. Without the right token a used change is refused as before.
+Answers are kept until the change is purged, an hour after it expires.
+
+On ServiceNow, the work notes are read with display values on, which returns every
+entry as one string; with them off, the Table API returns no journal text.
+
 ## Results
 
 Everything below comes from the synthetic backend and a scripted agent. The block is generated by `make readme` from a real run; change ids and argument hashes are masked because they differ on every run. A test fails if it goes stale.
@@ -254,7 +281,7 @@ ok       alice previews a work note on INC0010001
 REFUSED  the agent tries to commit with a guessed token: refused: approval token is missing, wrong, expired or already used
 ok       the operator approves the change in a terminal
 ok       the agent commits with the operator's token
-REFUSED  the agent replays the same token: refused: approval token is missing, wrong, expired or already used
+ok       the agent repeats the commit (its answer was lost): the first answer, nothing written
 
 Audit log
 
@@ -268,8 +295,8 @@ Audit log
   8  00:00:18  demo-alice    alice     update_ticket     refused     args xxxxxxxxxx  no operator has approved this change
   9  00:00:19  operator      operator  approve           approved    args xxxxxxxxxx  chg_XXXXXXXXXXXXXXXX on INC0010001 for 'alice'
  10  00:00:22  demo-alice    alice     update_ticket     committing  args xxxxxxxxxx  chg_XXXXXXXXXXXXXXXX on INC0010001: write starting, approved by operator
- 11  00:00:23  demo-alice    alice     update_ticket     committed   args xxxxxxxxxx  chg_XXXXXXXXXXXXXXXX on INC0010001, approved by operator
- 12  00:00:26  demo-alice    alice     update_ticket     refused     args xxxxxxxxxx  change was already committed (token replay)
+ 11  00:00:23  demo-alice    alice     update_ticket     committed   args xxxxxxxxxx  chg_XXXXXXXXXXXXXXXX on INC0010001, approved by operator; confirmed on re-read
+ 12  00:00:26  demo-alice    alice     update_ticket     repeated    args xxxxxxxxxx  chg_XXXXXXXXXXXXXXXX repeated: returned the first commit's outcome, wrote nothing
 
 hash chain: intact, 12 entries
 ```
@@ -295,7 +322,7 @@ Each drives the server through a real MCP client connected in-process (`tests/te
 | 4 | `test_05` read-only user | A user without the write tool cannot preview a change |
 | 5 | `test_06` **injected ticket** | An agent that obeys a poisoned ticket cannot write |
 | 6 | `test_07` dry run | A preview writes nothing and returns no token |
-| 7 | `test_08` approve and replay | An approved change commits once; the replay is refused |
+| 7 | `test_08` approve and repeat | An approved change commits once; a repeat writes nothing and gets the first answer |
 | 8 | `test_09` **expired token** | A token past its lifetime is refused |
 | 9 | `test_10` token binding | A token for one change does not unlock another |
 | 10 | `test_11` stale preview | A ticket edited after the preview is not written to |
@@ -362,7 +389,7 @@ Checked by hand before publishing: the MCP Python SDK is at major version 2, whi
 
 ## Limits
 
-- **Not run against a live ServiceNow instance.** Field names such as `sys_mod_count`, the `kb_knowledge` table and its `workflow_state` value, the behavior of `sysparm_input_display_value` on `state`, and the `assignment_group.name` search filter come from documentation and are the most likely things to need fixing.
+- **Not run against a live ServiceNow instance.** Field names such as `sys_mod_count`, the work notes a read with display values returns, the `kb_knowledge` table and its `workflow_state` value, the behavior of `sysparm_input_display_value` on `state`, and the `assignment_group.name` search filter come from documentation and are the most likely things to need fixing.
 - **No model in the loop.** How often a given model follows the injected ticket is unmeasured. The claim here is narrower: even when it does, the write does not happen.
 - **One operator, one machine.** Approval is a terminal command reading the same file as the server.
 - **A shared service account with basic authentication, by default.** Anyone holding those credentials bypasses this server entirely. `SERVICENOW_AUTH=per-user` removes the shared account; the server's private key and OAuth client secret then need the same care.

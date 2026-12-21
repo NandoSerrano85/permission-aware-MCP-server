@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import base64
 import json
+from dataclasses import replace
 from typing import Any
 
 import httpx
@@ -137,6 +138,44 @@ def test_update_patches_only_the_approved_fields() -> None:
     assert (result.state, result.version) == ("In Progress", "5")
     backend.update_ticket(ticket, Change(work_note="only a note"))
     assert json.loads(seen[1].content) == {"work_notes": "only a note"}
+
+
+JOURNAL = (
+    "2026-12-21 10:01:00 - Alice Smith (Work notes)\nRebooted the AP.\n\n[ticket-mcp] "
+    "Requested by alice through an AI agent; approved by bob. Change chg_Ab-9_x.\n\n"
+    "2026-12-20 09:00:00 - Bob Jones (Work notes)\nEarlier note.\n\n"
+)
+
+
+def test_a_write_is_read_back_by_sys_id_with_its_work_notes() -> None:
+    row = {**ROW, "state": "In Progress", "work_notes": JOURNAL}
+    backend, seen = _backend(lambda r: httpx.Response(200, json={"result": [row]}))
+    ticket = backend.get_ticket("INC0010001")
+    assert ticket is not None
+    after = backend.read_back(ticket, "chg_Ab-9_x")
+    request = seen[-1]
+    assert request.method == "GET"
+    assert request.url.path == "/api/now/table/incident"
+    assert request.url.params["sysparm_query"] == "sys_id=abc123"
+    assert request.url.params["sysparm_limit"] == "1"
+    # Without display values the Table API returns no journal text at all.
+    assert request.url.params["sysparm_display_value"] == "true"
+    assert "work_notes" in request.url.params["sysparm_fields"].split(",")
+    assert after is not None
+    assert after.note_found is True
+    assert after.ticket.state == "In Progress"
+    assert backend.read_back(ticket, "chg_other") == replace(after, note_found=False)
+
+
+def test_a_read_back_with_no_journal_or_no_row_finds_nothing() -> None:
+    backend, _ = _backend(lambda r: httpx.Response(200, json={"result": [ROW]}))
+    ticket = backend.get_ticket("INC0010001")
+    assert ticket is not None
+    after = backend.read_back(ticket, "chg_Ab-9_x")
+    assert after is not None
+    assert after.note_found is False
+    gone, _ = _backend(lambda r: httpx.Response(200, json={"result": []}))
+    assert gone.read_back(ticket, "chg_Ab-9_x") is None
 
 
 @pytest.mark.parametrize(

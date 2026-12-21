@@ -64,6 +64,23 @@ def hash_token(token: str, change_fingerprint: str) -> str:
     return hashlib.sha256(f"{change_fingerprint}:{token}".encode()).hexdigest()
 
 
+def is_repeat(pending: PendingChange | None, user: str, token: str) -> bool:
+    """Whether a commit repeats one already made: the same user and the right token, for
+    a change that was claimed. A repeat writes nothing; it gets the first commit's answer.
+
+    Clients retry a call whose answer was lost. Refusing the retry would tell the agent
+    the change failed when it may have been written, and invite it to propose it again.
+    The token is still required, so a repeat tells nobody anything they were not told.
+    """
+    return (
+        pending is not None
+        and pending.user == user
+        and pending.used_at is not None
+        and pending.token_hash is not None
+        and hmac.compare_digest(pending.token_hash, hash_token(token, pending.fingerprint))
+    )
+
+
 def commit_refusal(
     pending: PendingChange | None, user: str, token: str, now: float
 ) -> tuple[str, str] | None:

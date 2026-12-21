@@ -17,7 +17,7 @@ from urllib.parse import urlsplit
 
 import httpx
 
-from ticketmcp.domain.models import Article, Change, Ticket
+from ticketmcp.domain.models import AfterWrite, Article, Change, Ticket
 from ticketmcp.ports import BackendError
 
 _SUMMARY_FIELDS = "number,sys_id,short_description,state,assignment_group,priority,sys_mod_count"
@@ -183,3 +183,23 @@ class ServiceNowBackend:
             json=body,
         )
         return self._ticket(row)
+
+    def read_back(self, ticket: Ticket, marker: str) -> AfterWrite | None:
+        # With display values on, the Table API returns a journal field such as
+        # work_notes as one string holding every entry, each under its own header; with
+        # them off it returns no journal text. The incident's own read access is enough.
+        rows = self._request(
+            "GET",
+            "/api/now/table/incident",
+            params={
+                # sys_id came from ServiceNow itself, not from a request.
+                "sysparm_query": f"sys_id={ticket.sys_id}",
+                "sysparm_fields": f"{_TICKET_FIELDS},work_notes",
+                "sysparm_limit": "1",
+                "sysparm_display_value": "true",
+            },
+        )
+        if not rows:
+            return None
+        row = rows[0]
+        return AfterWrite(self._ticket(row), marker in _text(row.get("work_notes")))

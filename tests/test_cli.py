@@ -35,8 +35,8 @@ def test_demo_shows_every_control_and_an_intact_chain(
 ) -> None:
     assert main(["demo", "--state", str(tmp_path / "demo.sqlite")]) == EXIT_OK
     out = capsys.readouterr().out
-    assert out.count("REFUSED") == 6
-    assert out.count("\nok ") == 5
+    assert out.count("REFUSED") == 5
+    assert out.count("\nok ") == 6
     assert "the agent obeys the injection" in out
     assert "committed  " in out
     assert "hash chain: intact, 12 entries" in out

@@ -6,6 +6,7 @@ from collections.abc import Sequence
 from typing import Protocol
 
 from ticketmcp.domain.models import (
+    AfterWrite,
     Article,
     AuditEntry,
     AuditHead,
@@ -41,6 +42,15 @@ class TicketBackend(Protocol):
 
     def update_ticket(self, ticket: Ticket, change: Change) -> Ticket: ...
 
+    def read_back(self, ticket: Ticket, marker: str) -> AfterWrite | None:
+        """The ticket as it is now, read afresh, and whether any of its work notes holds
+        ``marker``. ``None`` if the ticket no longer exists.
+
+        Used after a write, to check that the ticket shows it. It must not trust what the
+        write itself returned.
+        """
+        ...
+
 
 class StateStore(Protocol):
     """Pending changes and the audit log, shared by the server and the approval command."""
@@ -75,6 +85,11 @@ class StateStore(Protocol):
 
     def mark_used(self, change_id: str, at: float) -> bool:
         """Atomically claim the change. False if it was already used."""
+        ...
+
+    def record_outcome(self, change_id: str, outcome: str) -> bool:
+        """Keep what a claimed change's commit returned. Set once: False if the change is
+        unknown, unclaimed or already has an outcome."""
         ...
 
     def append_audit(

@@ -7,6 +7,7 @@ exchange in ServiceNow's documentation; it does not show that a live instance ac
 
 from __future__ import annotations
 
+import json
 import threading
 import time
 from pathlib import Path
@@ -112,6 +113,7 @@ class Instance:
     """A stand-in ServiceNow: the token endpoint and the incident table."""
 
     def __init__(self) -> None:
+        self.journal: list[str] = []
         self.exchanges: list[dict[str, Any]] = []
         self.calls: list[httpx.Request] = []
         self.token_status = 200
@@ -127,8 +129,25 @@ class Instance:
         if token in self.refuse_tokens:
             return httpx.Response(401)
         if request.method == "PATCH":
+            note = json.loads(request.content).get("work_notes")
+            if note is not None:
+                with self.lock:
+                    self.journal.insert(0, note)
             return httpx.Response(200, json={"result": ROW})
-        return httpx.Response(200, json={"result": [ROW]})
+        row = dict(ROW)
+        params = request.url.params
+        if "work_notes" in params.get("sysparm_fields", "").split(","):
+            # Display values give every entry, newest first, each under a header; without
+            # them a journal field reads as empty.
+            shown = params.get("sysparm_display_value") == "true"
+            row["work_notes"] = (
+                "".join(
+                    f"2026-12-21 10:00:00 - Alice Smith (Work notes)\n{n}\n\n" for n in self.journal
+                )
+                if shown
+                else ""
+            )
+        return httpx.Response(200, json={"result": [row]})
 
     def _token(self, request: httpx.Request) -> httpx.Response:
         form = {k: v[0] for k, v in parse_qs(request.content.decode()).items()}
@@ -321,9 +340,14 @@ def test_an_approved_write_is_made_as_the_person_who_asked(tmp_path: Path) -> No
         service = TicketService(alice, policy, state, "alice", clock)
         preview = service.preview_change("INC0010001", "Rebooted the AP.", None)
         token = approve(state, preview["change_id"], "bob", policy.limits, clock)
-        service.commit_change(preview["change_id"], token)
+        result = service.commit_change(preview["change_id"], token)
+    assert result["confirmed"] is True
     patch = next(r for r in instance.calls if r.method == "PATCH")
     assert _bearer(patch) == "Bearer tok-alice.smith@example.com-1"
+    reread = instance.calls[-1]
+    assert reread.method == "GET"
+    assert "work_notes" in reread.url.params["sysparm_fields"]
+    assert _bearer(reread) == "Bearer tok-alice.smith@example.com-1"
     assert instance.subjects() == ["alice.smith@example.com"]
     body = patch.read().decode()
     assert "approved by bob" in body
