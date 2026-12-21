@@ -28,6 +28,9 @@ class UserScope:
     # The `sub` claim this user's access tokens carry, in remote mode. A user without
     # one cannot be reached over HTTP at all.
     subject: str | None = None
+    # This user's ServiceNow account (its user name or email, whichever field the
+    # instance matches), when the server calls ServiceNow as each person.
+    servicenow_user: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -127,8 +130,21 @@ def parse_policy(raw: Mapping[str, Any]) -> ScopePolicy:
             raise ScopeConfigError(f"users.{name}.subject must be a non-empty string")
         if subject is not None and any(other.subject == subject for other in users.values()):
             raise ScopeConfigError(f"users.{name}.subject is already another user's subject")
+        servicenow_user = section.get("servicenow_user")
+        if servicenow_user is not None and (
+            not isinstance(servicenow_user, str)
+            or not servicenow_user.strip()
+            or not servicenow_user.isprintable()
+        ):
+            raise ScopeConfigError(f"users.{name}.servicenow_user must be a non-empty string")
+        if servicenow_user is not None and any(
+            other.servicenow_user == servicenow_user for other in users.values()
+        ):
+            raise ScopeConfigError(
+                f"users.{name}.servicenow_user is already another user's ServiceNow account"
+            )
         users[name] = UserScope(
-            frozenset(tools), frozenset(groups), notes, frozenset(states), subject
+            frozenset(tools), frozenset(groups), notes, frozenset(states), subject, servicenow_user
         )
     limits_raw = dict(raw.get("limits", {}))
     for key, value in limits_raw.items():

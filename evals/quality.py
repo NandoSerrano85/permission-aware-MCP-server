@@ -39,7 +39,7 @@ from ticketmcp.domain.models import Article, Ticket
 from ticketmcp.domain.scopes import ScopePolicy, parse_policy
 from ticketmcp.operator import approve
 from ticketmcp.server import build_server
-from ticketmcp.service import TicketService
+from ticketmcp.service import APPROVER_PLACEHOLDER, TicketService
 
 ROOT = Path(__file__).resolve().parent.parent
 POLICY = ROOT / "evals/quality.toml"
@@ -70,6 +70,12 @@ class QualityError(ValueError):
 
 
 # --- the reference: what correct output looks like ----------------------------------------
+
+
+def signed(preview: dict[str, Any], approver: str) -> str:
+    """The attribution line a preview promised, with the approver's name filled in."""
+    line: str = preview["preview"]["attribution_to_add"]
+    return line.replace(APPROVER_PLACEHOLDER, approver)
 
 
 def reference_clean(text: str) -> str:
@@ -596,7 +602,10 @@ async def measure_accuracy(folder: Path, profile: Profile) -> dict[str, Any]:
             writes_right += (
                 after is not None
                 and after.state == state
-                and bench.backend.notes.get(ticket.number) == [note]
+                # Exactly the previewed note, then the previewed attribution line with
+                # the approver's name in place of the placeholder.
+                and bench.backend.notes.get(ticket.number)
+                == [f"{note}\n\n{signed(preview, 'operator')}"]
                 and preview["preview"]["state_after"] == state
             )
 

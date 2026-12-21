@@ -176,8 +176,48 @@ export TICKET_MCP_JWKS_URL=https://login.example.com/.well-known/jwks.json
   are on the same machine. The server refuses to start otherwise.
 - Host and Origin are checked on every request. Add browser-based clients with
   `TICKET_MCP_ALLOWED_ORIGINS`.
-- ServiceNow still sees the one integration account from the environment, and approval
-  is still `ticket-mcp approve`, run where it can reach the same state.
+- Approval is still `ticket-mcp approve`, run where it can reach the same state.
+
+### Who the ticket's history names
+
+Every write adds a work note naming who asked and who approved, which the dry run and
+the approval screen both show before anything is written:
+
+```text
+[ticket-mcp] Requested by alice through an AI agent; approved by bob. Change chg_….
+```
+
+A change that only sets a state still adds this note. With the default shared
+integration account, ServiceNow's own history names that account, and this note is where
+the people are recorded.
+
+To have ServiceNow's history, roles and ACLs apply to the person themselves, set
+`SERVICENOW_AUTH=per-user`. The server then uses ServiceNow's OAuth JWT bearer grant: it
+signs a five-minute JWT naming the user, exchanges it at `/oauth_token.do` for that
+user's access token, and makes every call, reads included, as that user. No shared
+account is configured at all.
+
+1. Make a key pair and a certificate for it. Keep the key out of the repository:
+   ```bash
+   openssl req -x509 -newkey rsa:3072 -nodes -days 365 -subj "/CN=ticket-mcp" \
+     -keyout ticketmcp-jwt.key -out ticketmcp-jwt.crt && chmod 600 ticketmcp-jwt.key
+   ```
+2. In ServiceNow, an admin uploads the certificate, creates an *OAuth JWT API endpoint
+   for external clients* with a JWT verifier map for it (pick a key id), and sets its
+   *User Field* to the field `servicenow_user` holds (user name or email). The JWT's
+   `iss` and `aud` are both the client id.
+3. Give each user `servicenow_user` in the scope file. The server refuses to start if
+   anyone who can connect lacks one, and a user without one reaches nothing.
+4. Configure the server, and leave `SERVICENOW_USER` and `SERVICENOW_PASSWORD` unset:
+   ```bash
+   export SERVICENOW_AUTH=per-user
+   export SERVICENOW_CLIENT_ID=... SERVICENOW_CLIENT_SECRET=...
+   export SERVICENOW_JWT_KEY_FILE=/path/to/ticketmcp-jwt.key SERVICENOW_JWT_KEY_ID=...
+   ```
+
+The change is made as the person who asked for it; the note still names the approver.
+This is tested against a stand-in for ServiceNow's token endpoint, built from its
+documentation, not against a live instance.
 
 To run more than one process or replica, keep state in PostgreSQL (14 or newer), shared
 by every server and by `ticket-mcp approve`:
@@ -299,7 +339,7 @@ Full plan: [docs/SCALING.md](docs/SCALING.md).
 |---|---|---|
 | 1 | Run the live checks; fix what a real instance returns differently | The adapter is unproven against a live system |
 | 2 | Connect a real model and repeat the injection tests with it | A scripted agent shows the controls hold; it does not show how often a model attempts the write |
-| 3 | Streamable HTTP transport with OAuth: the server validates tokens issued for it and acts on behalf of the signed-in user. **First half done:** `serve --http` checks tokens and takes the user from them; ServiceNow still sees the shared account | Removes the shared service account. The specification forbids passing a client's token through to the downstream API [3] |
+| 3 | Streamable HTTP transport with OAuth: the server validates tokens issued for it and acts on behalf of the signed-in user. **Done:** `serve --http` checks tokens and takes the user from them, and `SERVICENOW_AUTH=per-user` calls ServiceNow as that user through the JWT bearer grant | Removes the shared service account. The specification forbids passing a client's token through to the downstream API [3] |
 | 4 | Approval in a web page or chat message with the operator's own sign-in, in place of a terminal | A terminal does not scale past one operator |
 | 5 | Audit entries shipped to append-only storage; scopes sourced from the identity provider's groups | The server should not be able to rewrite its own log or its own permissions |
 | 6 | More tools and more tables, each with its own threat review | Every new write is a new way to cause harm |
@@ -325,7 +365,7 @@ Checked by hand before publishing: the MCP Python SDK is at major version 2, whi
 - **Not run against a live ServiceNow instance.** Field names such as `sys_mod_count`, the `kb_knowledge` table and its `workflow_state` value, the behavior of `sysparm_input_display_value` on `state`, and the `assignment_group.name` search filter come from documentation and are the most likely things to need fixing.
 - **No model in the loop.** How often a given model follows the injected ticket is unmeasured. The claim here is narrower: even when it does, the write does not happen.
 - **One operator, one machine.** Approval is a terminal command reading the same file as the server.
-- **A shared service account with basic authentication.** Anyone holding those credentials bypasses this server entirely.
+- **A shared service account with basic authentication, by default.** Anyone holding those credentials bypasses this server entirely. `SERVICENOW_AUTH=per-user` removes the shared account; the server's private key and OAuth client secret then need the same care.
 - **The scope file is the security policy and is plain TOML.** Whoever can edit it can grant themselves anything. Protect it as you would the credentials.
 - **The audit log detects tampering; it does not prevent deletion.** Detecting a consistent rewrite needs a head kept outside the state file.
 - **Rate limiting is per process.**
@@ -337,7 +377,7 @@ Checked by hand before publishing: the MCP Python SDK is at major version 2, whi
 1. Run `make live-check` against a developer instance and record what differs.
 2. Connect a model and measure how often it attempts the injected write, over at least 30 runs.
 3. Record the three-minute walkthrough: an agent resolving a ticket with one approval step.
-4. Finish stage 3 of the scaling plan: per-user ServiceNow identity for writes.
+4. Check `SERVICENOW_AUTH=per-user` against a developer instance's JWT endpoint.
 
 ## References
 

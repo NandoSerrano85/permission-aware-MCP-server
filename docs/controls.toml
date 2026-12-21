@@ -261,3 +261,20 @@ evidence = [
   "tests/test_state_contract.py::test_an_unmigrated_schema_is_refused_with_the_fix",
   "tests/test_state_contract.py::test_remote_mode_runs_on_postgres",
 ]
+
+[[control]]
+id = "C19"
+threat = "A write the agent made on someone's behalf is recorded in the ticketing system under a shared integration account, so its history cannot say who asked or who approved, and every user acts with that account's rights."
+control = "Every write adds a work note naming the requester, the approving operator and the change id, shown in the dry run and on the approval screen before anything is written, with control characters escaped. With SERVICENOW_AUTH=per-user, the server calls ServiceNow as each person through the OAuth JWT bearer grant, so ServiceNow's own history, roles and ACLs apply to them; a user without a mapped ServiceNow account reaches nothing, and the server will not start with a shared account configured alongside."
+owasp_mcp = ["MCP07", "MCP08"]
+owasp_asi = ["ASI03", "ASI10"]
+cosai = ["T3", "T12"]
+evidence = [
+  "tests/test_identity.py::test_the_written_note_is_the_previewed_note_then_who_asked_and_who_approved",
+  "tests/test_identity.py::test_a_state_only_change_still_leaves_a_note_naming_both_people",
+  "tests/test_identity.py::test_an_approver_name_cannot_put_control_characters_into_the_ticket",
+  "tests/test_identity.py::test_each_person_is_exchanged_for_their_own_token_as_servicenow_documents",
+  "tests/test_identity.py::test_an_approved_write_is_made_as_the_person_who_asked",
+  "tests/test_identity.py::test_a_user_without_a_servicenow_account_reaches_nothing",
+  "tests/test_identity.py::test_per_user_mode_refuses_a_shared_account_alongside_it",
+]

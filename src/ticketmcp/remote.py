@@ -48,6 +48,7 @@ from starlette.datastructures import Headers
 from starlette.routing import Route
 from starlette.types import ASGIApp, Receive, Scope, Send
 
+from ticketmcp.adapters.servicenow_auth import PerUserServiceNow
 from ticketmcp.domain.models import WRITE_TOOL
 from ticketmcp.domain.scopes import ScopePolicy
 from ticketmcp.ports import StateStore, TicketBackend
@@ -282,13 +283,15 @@ class ServiceDirectory:
 
     def __init__(
         self,
-        backend: TicketBackend,
+        backend: TicketBackend | PerUserServiceNow,
         policy: ScopePolicy,
         state: StateStore,
         *,
         enabled_tools: frozenset[str] | None = None,
         read_only: bool = False,
     ) -> None:
+        """``backend`` is one shared connection, or ``PerUserServiceNow`` to call the
+        ticketing system as each user."""
         self._backend = backend
         self._policy = policy
         self._state = state
@@ -307,8 +310,13 @@ class ServiceDirectory:
         with self._lock:
             service = self._services.get(user)
             if service is None:
+                backend = (
+                    self._backend.for_user(user)
+                    if isinstance(self._backend, PerUserServiceNow)
+                    else self._backend
+                )
                 service = TicketService(
-                    self._backend,
+                    backend,
                     self._policy,
                     self._state,
                     user,

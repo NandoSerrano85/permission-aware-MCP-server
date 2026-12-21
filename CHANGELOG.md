@@ -27,6 +27,15 @@ change what tools return.
 
 ### Added
 
+- Every write adds a work note naming who asked and who approved, with the change id. The
+  dry run (`attribution_to_add`) and the approval screen show it first. A change that
+  only sets a state adds it too, so ServiceNow's history never records an agent's write
+  without the people behind it.
+- `SERVICENOW_AUTH=per-user`: call ServiceNow as each person through its OAuth JWT
+  bearer grant, so its history, roles and ACLs apply to them, not to a shared account.
+  Each user needs `servicenow_user` in the scope file. The server refuses to start with
+  a user missing one, with a shared account configured alongside, or with a signing key
+  that other users can read.
 - PostgreSQL state (`pip install 'ticketmcp[postgres]'`, `TICKET_MCP_STATE_URL`), for
   remote mode with more than one process or replica. `ticket-mcp state migrate
   [--grant-to ROLE]` creates the schema as its owner and grants the server's role only

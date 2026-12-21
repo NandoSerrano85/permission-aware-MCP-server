@@ -61,6 +61,8 @@ def describe(pending: PendingChange) -> str:
         f"Change      {pending.change_id}",
         f"Requested   by the agent acting for '{visible(pending.user)}'",
         f"Ticket      {visible(pending.ticket_number)}",
+        # Before the note, so the note's length stays next to the question.
+        f"Signed      a note on the ticket names '{visible(pending.user)}' and you as approver",
     ]
     if pending.change.state is not None:
         lines.append(f"Set state   {visible(pending.change.state)}")
