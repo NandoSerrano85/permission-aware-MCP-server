@@ -72,7 +72,16 @@ disappears.
 | E | A web page in the user's browser reaches the server (DNS rebinding) | Host and Origin are checked on every request; headers that disagree with the body are refused (C17) |
 | R | A request refused at the HTTP layer leaves no trace | The step-up refusal is audited; a token that fails its checks is logged by the server without the token (C09, C15) |
 
-**6. Release → user (supply chain).**
+**6. Server ↔ shared PostgreSQL state (`TICKET_MCP_STATE_URL`).** Every replica, and the operator's `approve`.
+
+| | Threat | Answer |
+|---|---|---|
+| T | Two replicas commit the same approved change | The claim is one conditional `UPDATE`; of any number at once, one succeeds (C18) |
+| T | Concurrent appends fork the audit chain | Each append locks the single head row, so appends are applied one at a time (C18) |
+| R | A compromised server rewrites, deletes or rewinds its own log | Triggers refuse it for every role; the server's role has no such grant and cannot alter the schema (C18) |
+| I | The connection URL and its password leak | Read from the environment only; errors name the failure, never the URL (C10, C18) |
+
+**7. Release → user (supply chain).**
 
 | | Threat | Answer |
 |---|---|---|
@@ -91,9 +100,11 @@ disappears.
 - **Per-user identity at ServiceNow.** In remote mode ServiceNow still sees one
   integration account (option A in the roadmap), so this server's checks are the only
   line between users. Per-user tokens for writes are planned.
-- **Several server processes.** The rate limit is per process and per user, and the
-  state file is local, so remote mode runs as one process until state moves to a shared
-  database.
+- **Several server processes.** With PostgreSQL state, any number of processes share
+  one store and one audit chain. The rate limit is still per process and per user.
+- **The database's owner.** Whoever owns the schema can drop the triggers and rewrite
+  the log. The chain shows edits; anchoring its head outside the database is on the
+  roadmap.
 - **Shadow servers and inter-agent messaging** (MCP09, ASI07): governance of the
   deploying organisation, not of one server.
 - **The client's own behaviour**, such as whether it shows tool annotations or asks the

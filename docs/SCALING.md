@@ -71,6 +71,12 @@ ServiceNow tokens for writes are what remains.
 
 **Unlocked by:** more than one server process.
 
+**Status:** shared state is built. With `TICKET_MCP_STATE_URL` set, pending changes,
+cursors, the mode switch and the audit log live in PostgreSQL. The single-use claim is
+one conditional `UPDATE`, appends lock the head row so every replica writes one chain,
+and triggers make the log append-only for every role. Still to do: shared rate limits,
+and publishing the chain head outside the database.
+
 - Pending changes move to a shared database. The single-use claim is already one conditional `UPDATE`, which carries over unchanged.
 - Audit entries are shipped to append-only storage as they are written, with the chain head published on a schedule so a rewritten log is detectable without an operator keeping it by hand.
 - Rate limits move from per-process memory to a shared counter keyed by user.

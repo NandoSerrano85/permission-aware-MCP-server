@@ -289,7 +289,7 @@ def _execute(path: Path, *statements: str) -> None:
 def test_deleting_the_newest_lines_is_detected(tmp_path: Path, tamper: str, seq: int) -> None:
     path = tmp_path / "state.sqlite"
     _three_entries(path)
-    _execute(path, f"DELETE FROM audit WHERE {tamper}")  # noqa: S608
+    _execute(path, f"DELETE FROM audit WHERE {tamper}")
     with SqliteState(path) as state:
         assert first_broken_link(state.audit_entries()) is None, "the chain alone misses it"
         assert first_problem(*state.audit_snapshot()) == seq

@@ -177,8 +177,22 @@ export TICKET_MCP_JWKS_URL=https://login.example.com/.well-known/jwks.json
 - Host and Origin are checked on every request. Add browser-based clients with
   `TICKET_MCP_ALLOWED_ORIGINS`.
 - ServiceNow still sees the one integration account from the environment, and approval
-  is still `ticket-mcp approve` on the server's machine. Run one process: the state
-  file and the rate limit are local to it.
+  is still `ticket-mcp approve`, run where it can reach the same state.
+
+To run more than one process or replica, keep state in PostgreSQL (14 or newer), shared
+by every server and by `ticket-mcp approve`:
+
+```bash
+pip install 'ticketmcp[postgres]'
+export TICKET_MCP_STATE_OWNER_URL=...   # the schema owner; only for the next command
+.venv/bin/ticket-mcp state migrate --grant-to ticketmcp_app
+export TICKET_MCP_STATE_URL=...         # the server connects as ticketmcp_app
+```
+
+The server's role can add audit entries but never change or delete one, and cannot alter
+the schema; triggers refuse edits to the log even from the owner. Create the role and its
+password yourself, and keep both URLs out of files that git tracks. The rate limit is
+still per process.
 
 ## Results
 

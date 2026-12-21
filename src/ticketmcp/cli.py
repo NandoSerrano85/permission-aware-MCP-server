@@ -8,6 +8,10 @@ Configuration comes from environment variables only:
                          no such file, the sample scopes shipped with the package)
     TICKET_MCP_STATE     state file (default state/ticketmcp.sqlite in a checkout, else
                          ~/.ticketmcp/ticketmcp.sqlite)
+    TICKET_MCP_STATE_URL postgresql://... to keep state in PostgreSQL instead, shared by
+                         every server process; see `ticket-mcp state migrate`
+    TICKET_MCP_STATE_SCHEMA  the PostgreSQL schema (default public)
+    TICKET_MCP_STATE_OWNER_URL  the schema owner's URL, for `state migrate` only
     TICKET_MCP_READ_ONLY "1" refuses every write, whatever the scope file allows
     TICKET_MCP_TOOLS     comma-separated tools to offer; the rest are turned off
     SERVICENOW_INSTANCE_URL, SERVICENOW_USER, SERVICENOW_PASSWORD
@@ -35,7 +39,8 @@ import sys
 import tempfile
 import time
 import tomllib
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
+from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import cast
@@ -44,6 +49,7 @@ import uvicorn
 
 from ticketmcp.adapters.fake_backend import FakeBackend
 from ticketmcp.adapters.servicenow import ServiceNowBackend
+from ticketmcp.adapters.state_postgres import PostgresState, StateUnavailableError, migrate
 from ticketmcp.adapters.state_sqlite import PerThreadState, SqliteState
 from ticketmcp.domain.audit import first_problem
 from ticketmcp.domain.models import MODES, TOOLS, AuditEntry
@@ -107,8 +113,27 @@ def _state_path() -> Path:
     return Path.home() / ".ticketmcp" / "ticketmcp.sqlite"
 
 
-def _state() -> SqliteState:
-    return SqliteState(_state_path())
+@contextmanager
+def _open_state(*, shared: bool = False) -> Iterator[StateStore]:
+    """The state store: PostgreSQL when TICKET_MCP_STATE_URL is set, else the SQLite file.
+
+    ``shared`` is for a server, whose tool calls run in several threads at once.
+    """
+    url = os.environ.get("TICKET_MCP_STATE_URL")
+    store: SqliteState | PerThreadState | PostgresState
+    if url:
+        try:
+            store = PostgresState(url, os.environ.get("TICKET_MCP_STATE_SCHEMA", "public"))
+        except StateUnavailableError as exc:
+            raise CliError(str(exc)) from None
+    elif shared:
+        store = PerThreadState(_state_path())
+    else:
+        store = SqliteState(_state_path())
+    try:
+        yield cast(StateStore, store)
+    finally:
+        store.close()
 
 
 def _list_env(name: str) -> tuple[str, ...]:
@@ -197,11 +222,11 @@ def _cmd_serve(args: argparse.Namespace) -> int:
     if user not in policy.users:
         raise CliError("TICKET_MCP_USER must name a user in the scope file")
     enabled, read_only = _enabled_tools(), _read_only()
-    with PerThreadState(_state_path()) as state:
+    with _open_state(shared=True) as state:
         service = TicketService(
             _backend(),
             policy,
-            cast(StateStore, state),
+            state,
             user,
             enabled_tools=enabled,
             read_only=read_only,
@@ -227,11 +252,11 @@ def _serve_http(args: argparse.Namespace) -> int:
         algorithms=config.algorithms,
         leeway_seconds=config.leeway_seconds,
     )
-    with PerThreadState(_state_path()) as state:
+    with _open_state(shared=True) as state:
         directory = ServiceDirectory(
             _backend(),
             policy,
-            cast(StateStore, state),
+            state,
             enabled_tools=_enabled_tools(),
             read_only=_read_only(),
         )
@@ -242,7 +267,7 @@ def _serve_http(args: argparse.Namespace) -> int:
 
 def _cmd_approve(args: argparse.Namespace) -> int:
     policy = _policy()
-    with _state() as state:
+    with _open_state() as state:
         pending = state.get_pending(args.change_id)
         if pending is None:
             raise CliError("no pending change with this id")
@@ -265,7 +290,7 @@ def _cmd_approve(args: argparse.Namespace) -> int:
 
 
 def _cmd_mode(args: argparse.Namespace) -> int:
-    with _state() as state:
+    with _open_state() as state:
         if args.mode is None:
             print(state.get_mode())
             return EXIT_OK
@@ -274,6 +299,21 @@ def _cmd_mode(args: argparse.Namespace) -> int:
         except ApprovalError as exc:
             raise CliError(str(exc)) from exc
     print(f"mode: {visible(before)} -> {args.mode}. Takes effect on the next call.")
+    return EXIT_OK
+
+
+def _cmd_state(args: argparse.Namespace) -> int:
+    """Create or update the PostgreSQL schema, as its owner."""
+    url = os.environ.get("TICKET_MCP_STATE_OWNER_URL") or os.environ.get("TICKET_MCP_STATE_URL")
+    if not url:
+        raise CliError("set TICKET_MCP_STATE_OWNER_URL (or TICKET_MCP_STATE_URL) to migrate")
+    schema = os.environ.get("TICKET_MCP_STATE_SCHEMA", "public")
+    try:
+        version = migrate(url, schema, grant_to=args.grant_to)
+    except StateUnavailableError as exc:
+        raise CliError(str(exc)) from None
+    granted = f"; granted to role {args.grant_to}" if args.grant_to else ""
+    print(f"schema {schema} is at version {version}{granted}")
     return EXIT_OK
 
 
@@ -297,7 +337,7 @@ def _expected_head(text: str) -> tuple[int, str]:
 
 def _cmd_audit(args: argparse.Namespace) -> int:
     expected = _expected_head(args.expect_head) if args.expect_head else None
-    with _state() as state:
+    with _open_state() as state:
         everything, head = state.audit_snapshot()
         broken = first_problem(everything, head)
         if args.action == "verify":
@@ -414,6 +454,14 @@ def build_parser() -> argparse.ArgumentParser:
     )
     mode.add_argument("mode", nargs="?", choices=MODES)
     mode.set_defaults(handler=_cmd_mode)
+    state = sub.add_parser("state", help="manage PostgreSQL state")
+    state.add_argument("action", choices=["migrate"])
+    state.add_argument(
+        "--grant-to",
+        metavar="ROLE",
+        help="also grant this role what the server needs, and nothing more",
+    )
+    state.set_defaults(handler=_cmd_state)
     tools = sub.add_parser("tools", help="print the SHA-256 of the tool definitions")
     tools.add_argument("--json", action="store_true", help="print every definition too")
     tools.set_defaults(handler=_cmd_tools)

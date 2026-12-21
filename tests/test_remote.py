@@ -119,9 +119,9 @@ def _hs256_with_public_key() -> str:
 
 
 class Remote:
-    def __init__(self, tmp_path: Path) -> None:
+    def __init__(self, tmp_path: Path, state: Any = None) -> None:
         self.policy = _policy()
-        self.state = PerThreadState(tmp_path / "state.sqlite")
+        self.state = state if state is not None else PerThreadState(tmp_path / "state.sqlite")
         self.directory = ServiceDirectory(
             FakeBackend.from_file(ROOT / "src/ticketmcp/samples/tickets.json"),
             self.policy,
