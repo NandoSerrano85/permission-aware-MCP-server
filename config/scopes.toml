@@ -2,6 +2,11 @@
 #
 # This layer narrows what the agent can do on a user's behalf. It does not replace the
 # ticketing system's own access rules; it sits in front of them.
+#
+# Remote mode (`ticket-mcp serve --http`) needs a `subject` for each user who may connect:
+# the `sub` claim of their access tokens, as your authorization server issues it, e.g.
+#   subject = "00u1a2b3c4d5e6f7g8h9"
+# A user without one cannot be reached over HTTP. Names are never matched against `sub`.
 
 [users.alice]
 # A service-desk agent: reads her group's tickets and may propose changes to them.

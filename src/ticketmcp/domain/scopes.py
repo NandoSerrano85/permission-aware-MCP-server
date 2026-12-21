@@ -25,6 +25,9 @@ class UserScope:
     assignment_groups: frozenset[str]
     may_add_work_notes: bool
     may_set_states: frozenset[str]
+    # The `sub` claim this user's access tokens carry, in remote mode. A user without
+    # one cannot be reached over HTTP at all.
+    subject: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -43,6 +46,14 @@ class ScopePolicy:
 
     users: Mapping[str, UserScope]
     limits: Limits = Limits()
+
+    def user_for_subject(self, subject: str) -> str | None:
+        """The user whose `subject` is this token's `sub`, if any. Never a name match:
+        a token whose `sub` happens to be "alice" is not alice."""
+        for name, scope in self.users.items():
+            if scope.subject is not None and scope.subject == subject:
+                return name
+        return None
 
     def check_tool(self, user: str, tool: str) -> str | None:
         """May this user call this tool at all?"""
@@ -111,7 +122,14 @@ def parse_policy(raw: Mapping[str, Any]) -> ScopePolicy:
         notes = section.get("may_add_work_notes", False)
         if not isinstance(notes, bool):
             raise ScopeConfigError(f"users.{name}.may_add_work_notes must be true or false")
-        users[name] = UserScope(frozenset(tools), frozenset(groups), notes, frozenset(states))
+        subject = section.get("subject")
+        if subject is not None and (not isinstance(subject, str) or not subject.strip()):
+            raise ScopeConfigError(f"users.{name}.subject must be a non-empty string")
+        if subject is not None and any(other.subject == subject for other in users.values()):
+            raise ScopeConfigError(f"users.{name}.subject is already another user's subject")
+        users[name] = UserScope(
+            frozenset(tools), frozenset(groups), notes, frozenset(states), subject
+        )
     limits_raw = dict(raw.get("limits", {}))
     for key, value in limits_raw.items():
         if (
