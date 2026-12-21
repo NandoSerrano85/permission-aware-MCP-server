@@ -282,6 +282,45 @@ def test_approvals_go_with_their_expired_change(store: StateStore) -> None:
     assert store.approvals("chg_new") == ["bob"]
 
 
+def test_the_queue_holds_changes_neither_committed_nor_expired_oldest_first(
+    store: StateStore,
+) -> None:
+    store.add_pending(replace(_pending("chg_new", expires_at=5_000.0), created_at=1_200.0))
+    store.add_pending(replace(_pending("chg_old", expires_at=5_000.0), created_at=1_100.0))
+    store.add_pending(_pending("chg_gone", expires_at=1_500.0))
+    store.add_pending(_pending("chg_done", expires_at=5_000.0))
+    assert store.mark_used("chg_done", 1_300.0)
+    assert [p.change_id for p in store.open_changes(2_000.0)] == ["chg_old", "chg_new"]
+    assert store.open_changes(9_000.0) == []
+
+
+def test_audit_counts_come_by_bucket_tool_and_outcome(store: StateStore) -> None:
+    for at, tool, outcome in [
+        (90.0, "get_ticket", "allowed"),  # before the range: not counted
+        (100.0, "get_ticket", "allowed"),
+        (159.0, "get_ticket", "allowed"),
+        (130.0, "update_ticket", "denied"),
+        (220.0, "get_ticket", "allowed"),
+        (399.0, "approve", "approved"),
+    ]:
+        store.append_audit(at, "s", "alice", tool, "h", outcome, "d")
+    assert sorted(store.audit_counts(100.0, 60)) == [
+        (100.0, "get_ticket", "allowed", 2),
+        (100.0, "update_ticket", "denied", 1),
+        (220.0, "get_ticket", "allowed", 1),
+        (340.0, "approve", "approved", 1),
+    ]
+    assert store.audit_counts(1_000.0, 60) == []
+
+
+def test_call_counts_are_read_for_one_window(store: StateStore) -> None:
+    for _ in range(3):
+        store.count_calls([("user:alice", 60), ("all-users", 600)], 120.0, 0.0)
+    store.count_calls([("user:bob", 60), ("all-users", 600)], 120.0, 0.0)
+    assert store.call_counts(120.0) == {"user:alice": 3, "user:bob": 1, "all-users": 4}
+    assert store.call_counts(180.0) == {}
+
+
 def test_settings_return_what_they_replace(store: StateStore) -> None:
     assert store.get_setting("auto_approve") is None
     assert store.set_setting("auto_approve", "on") is None
@@ -444,9 +483,9 @@ def test_a_version_1_schema_is_refused_until_migrated_and_keeps_its_rows() -> No
                 "ticket_sys_id, ticket_version, fingerprint, created_at, expires_at) "
                 "VALUES ('chg_old', 'alice', 'INC1', 's', '1', 'f', 1, 2)"
             )
-        with pytest.raises(StateUnavailableError, match="version 1; this server needs 4"):
+        with pytest.raises(StateUnavailableError, match="version 1; this server needs 5"):
             PostgresState(PG_URL, schema, timeout_seconds=5)
-        assert migrate(PG_URL, schema) == SCHEMA_VERSION == 4
+        assert migrate(PG_URL, schema) == SCHEMA_VERSION == 5
         assert migrate(PG_URL, schema) == SCHEMA_VERSION, "migrating again changes nothing"
         with PostgresState(PG_URL, schema) as upgraded:
             old = upgraded.get_pending("chg_old")
@@ -494,7 +533,7 @@ def test_the_commands_use_postgres_when_configured(
     monkeypatch.setenv("TICKET_MCP_STATE_SCHEMA", schema)
     try:
         assert main(["state", "migrate"]) == 0
-        assert "version 4" in capsys.readouterr().out
+        assert "version 5" in capsys.readouterr().out
         assert main(["mode", "read-only"]) == 0
         assert main(["mode"]) == 0
         assert "read-only" in capsys.readouterr().out

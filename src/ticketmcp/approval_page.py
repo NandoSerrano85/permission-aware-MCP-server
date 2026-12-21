@@ -33,6 +33,7 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
 from starlette.routing import Route
 
+from ticketmcp.dashboard import RangeError, overview
 from ticketmcp.domain.audit import hash_arguments
 from ticketmcp.domain.models import PendingChange
 from ticketmcp.domain.sanitize import visible
@@ -67,6 +68,15 @@ class ApprovalPageConfig:
         issuer = urlsplit(self.issuer)
         origins = {f"{issuer.scheme}://{issuer.netloc}", *self.connect_origins}
         return " ".join(["'self'", *sorted(origins)])
+
+
+# The page's files besides index.html. The scripts are ES modules that import each other.
+_ASSETS: dict[str, str] = {
+    "app.css": "text/css",
+    "app.js": "text/javascript",
+    "dashboard.js": "text/javascript",
+    "charts.js": "text/javascript",
+}
 
 
 def _asset(name: str) -> bytes:
@@ -107,9 +117,9 @@ class ApprovalPage:
     def routes(self) -> list[Route]:
         return [
             Route(PAGE_PATH, self._page, methods=["GET"]),
-            Route(f"{PAGE_PATH}/app.js", self._script, methods=["GET"]),
-            Route(f"{PAGE_PATH}/app.css", self._style, methods=["GET"]),
+            *(Route(f"{PAGE_PATH}/{name}", self._file(name), methods=["GET"]) for name in _ASSETS),
             Route(f"{PAGE_PATH}/config.json", self._settings, methods=["GET"]),
+            Route(f"{PAGE_PATH}/api/overview", self._overview, methods=["GET"]),
             Route(
                 f"{PAGE_PATH}/api/changes/{{change_id}}",
                 self._guarded(self._show),
@@ -140,11 +150,13 @@ class ApprovalPage:
     async def _page(self, request: Request) -> Response:
         return Response(_asset("index.html"), media_type="text/html", headers=self._headers())
 
-    async def _script(self, request: Request) -> Response:
-        return Response(_asset("app.js"), media_type="text/javascript", headers=self._headers())
+    def _file(self, name: str) -> Callable[[Request], Awaitable[Response]]:
+        kind = _ASSETS[name]
 
-    async def _style(self, request: Request) -> Response:
-        return Response(_asset("app.css"), media_type="text/css", headers=self._headers())
+        async def endpoint(request: Request) -> Response:
+            return Response(_asset(name), media_type=kind, headers=self._headers())
+
+        return endpoint
 
     async def _settings(self, request: Request) -> Response:
         return JSONResponse(
@@ -233,6 +245,27 @@ class ApprovalPage:
             "screen": describe(pending, approvers),
             "fingerprint": pending.fingerprint,
         }
+
+    async def _overview(self, request: Request) -> Response:
+        """The dashboard: the queue, outcomes and approvals over a range, and the limits."""
+        try:
+            operator = await self._operator(request)
+            try:
+                tz_offset = int(request.query_params.get("tz", "0"))
+            except ValueError:
+                raise _RefusedError(400, "tz must be minutes east of UTC") from None
+            range_name = request.query_params.get("range", "7d")
+            try:
+                view = await anyio.to_thread.run_sync(
+                    lambda: overview(
+                        self._state, self._policy, self._clock(), range_name, tz_offset
+                    )
+                )
+            except RangeError as exc:
+                raise _RefusedError(400, str(exc)) from None
+        except _RefusedError as exc:
+            return _error(exc)
+        return JSONResponse({**view, "you": visible(operator)}, headers=_NO_STORE)
 
     async def _show(self, request: Request, operator: str, change_id: str) -> Response:
         pending = await anyio.to_thread.run_sync(self._state.get_pending, change_id)

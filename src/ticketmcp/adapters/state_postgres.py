@@ -31,13 +31,14 @@ from typing import Any
 
 from ticketmcp.domain.models import AuditEntry, AuditHead, Change, PendingChange, SearchCursor
 
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 5
 # Applied in order; each is safe to apply again.
 _MIGRATIONS = (
     "001_initial.sql",
     "002_commit_outcome.sql",
     "003_rate_limits.sql",
     "004_approval_levels.sql",
+    "005_audit_by_time.sql",
 )
 _SCHEMA_NAME = re.compile(r"[a-z_][a-z0-9_]{0,62}")
 
@@ -105,6 +106,27 @@ def migrate(url: str, schema: str = "public", grant_to: str | None = None) -> in
     except psycopg.Error as exc:
         raise StateUnavailableError(f"migration failed: {_describe(exc)}") from None
     return SCHEMA_VERSION
+
+
+def _pending(row: Any) -> PendingChange:
+    return PendingChange(
+        change_id=row[0],
+        user=row[1],
+        ticket_number=row[2],
+        ticket_sys_id=row[3],
+        ticket_version=row[4],
+        change=Change(work_note=row[5], state=row[6]),
+        fingerprint=row[7],
+        created_at=row[8],
+        expires_at=row[9],
+        token_hash=row[10],
+        token_expires_at=row[11],
+        approved_by=row[12],
+        used_at=row[13],
+        outcome=row[14],
+        risk=row[15] or "normal",
+        approvals_needed=row[16] or 1,
+    )
 
 
 class PostgresState:
@@ -237,24 +259,7 @@ class PostgresState:
             ).fetchone()
         if row is None:
             return None
-        return PendingChange(
-            change_id=row[0],
-            user=row[1],
-            ticket_number=row[2],
-            ticket_sys_id=row[3],
-            ticket_version=row[4],
-            change=Change(work_note=row[5], state=row[6]),
-            fingerprint=row[7],
-            created_at=row[8],
-            expires_at=row[9],
-            token_hash=row[10],
-            token_expires_at=row[11],
-            approved_by=row[12],
-            used_at=row[13],
-            outcome=row[14],
-            risk=row[15] or "normal",
-            approvals_needed=row[16] or 1,
-        )
+        return _pending(row)
 
     def purge_pending(self, expired_before: float) -> int:
         with self._pool.connection() as conn:
@@ -366,6 +371,36 @@ class PostgresState:
         with self._pool.connection() as conn:
             row = conn.execute("SELECT until FROM holds WHERE key = %s", (key,)).fetchone()
         return float(row[0]) if row else None
+
+    def call_counts(self, window_start: float) -> dict[str, int]:
+        with self._pool.connection() as conn:
+            rows = conn.execute(
+                "SELECT key, calls FROM rate_windows WHERE window_start = %s", (window_start,)
+            ).fetchall()
+        return {str(key): int(calls) for key, calls in rows}
+
+    # --- the operators' view -----------------------------------------------------------
+
+    def open_changes(self, now: float) -> list[PendingChange]:
+        with self._pool.connection() as conn:
+            rows = conn.execute(
+                'SELECT change_id, "user", ticket_number, ticket_sys_id, ticket_version, '
+                "work_note, state, fingerprint, created_at, expires_at, token_hash, "
+                "token_expires_at, approved_by, used_at, outcome, risk, approvals_needed "
+                "FROM pending WHERE used_at IS NULL AND expires_at > %s ORDER BY created_at",
+                (now,),
+            ).fetchall()
+        return [_pending(row) for row in rows]
+
+    def audit_counts(self, since: float, bucket_seconds: int) -> list[tuple[float, str, str, int]]:
+        with self._pool.connection() as conn:
+            rows = conn.execute(
+                "SELECT %s + floor((at - %s) / %s) * %s AS bucket, tool, outcome, count(*) "
+                "FROM audit WHERE at >= %s "
+                "GROUP BY bucket, tool, outcome ORDER BY bucket, tool, outcome",
+                (since, since, bucket_seconds, bucket_seconds, since),
+            ).fetchall()
+        return [(float(b), str(t), str(o), int(c)) for b, t, o, c in rows]
 
     # --- search cursors ---------------------------------------------------------------
 

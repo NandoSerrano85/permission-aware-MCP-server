@@ -119,6 +119,8 @@ def test_without_a_client_id_there_is_no_page(tmp_path: Path) -> None:
     [
         ("/approve", "text/html"),
         ("/approve/app.js", "text/javascript"),
+        ("/approve/dashboard.js", "text/javascript"),
+        ("/approve/charts.js", "text/javascript"),
         ("/approve/app.css", "text/css"),
     ],
 )
@@ -140,10 +142,20 @@ def test_the_page_has_no_inline_script_or_html_injection_sink(page: Page) -> Non
     html = page.client.get("/approve").text
     assert "<script>" not in html
     assert "onclick" not in html
-    script = page.client.get("/approve/app.js").text
-    for sink in ("innerHTML", "outerHTML", "insertAdjacentHTML", "document.write", "eval("):
-        assert sink not in script
-    assert "localStorage" not in script, "the token is kept in memory only"
+    assert " style=" not in html, "the policy forbids inline style"
+    for name in ("app.js", "dashboard.js", "charts.js"):
+        script = page.client.get(f"/approve/{name}").text
+        for sink in ("innerHTML", "outerHTML", "insertAdjacentHTML", "document.write", "eval("):
+            assert sink not in script, name
+        assert "localStorage" not in script, "the token is kept in memory only"
+        assert 'setAttribute("style"' not in script, "the policy forbids inline style"
+        assert "cssText" not in script, "the policy forbids inline style"
+
+
+def test_only_the_pages_own_files_are_served(page: Page) -> None:
+    assert page.client.get("/approve/../pyproject.toml").status_code == 404
+    assert page.client.get("/approve/index.html").status_code == 404
+    assert page.client.get("/approve/nothing.js").status_code == 404
 
 
 def test_the_page_is_told_how_to_sign_in(page: Page) -> None:
