@@ -96,6 +96,27 @@ class _ScopedServer(MCPServer):
             raise
 
 
+def _without_generated_titles(schema: Any) -> Any:
+    """A JSON schema without the "title" keys pydantic derives from field names.
+
+    SDK versions differ on whether they send them (2.4 stopped), and they say nothing a
+    field's name does not, so the hash leaves them out and stays the same across them.
+    """
+    if isinstance(schema, list):
+        return [_without_generated_titles(item) for item in schema]
+    if not isinstance(schema, dict):
+        return schema
+    return {
+        key: (
+            {name: _without_generated_titles(sub) for name, sub in value.items()}
+            if key in ("properties", "$defs") and isinstance(value, dict)
+            else _without_generated_titles(value)
+        )
+        for key, value in schema.items()
+        if not (key == "title" and isinstance(value, str))
+    }
+
+
 async def tool_manifest(service: TicketService) -> dict[str, Any]:
     """Every tool definition and the instructions, as a client would receive them, with a
     SHA-256 over both.
@@ -109,12 +130,22 @@ async def tool_manifest(service: TicketService) -> dict[str, Any]:
     body = {
         "instructions": INSTRUCTIONS,
         "tools": sorted(
-            (tool.model_dump(mode="json", by_alias=True, exclude_none=True) for tool in tools),
+            (
+                _canonical_tool(tool.model_dump(mode="json", by_alias=True, exclude_none=True))
+                for tool in tools
+            ),
             key=lambda tool: str(tool["name"]),
         ),
     }
     canonical = json.dumps(body, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
     return {"sha256": hashlib.sha256(canonical.encode("utf-8")).hexdigest(), **body}
+
+
+def _canonical_tool(tool: dict[str, Any]) -> dict[str, Any]:
+    for key in ("inputSchema", "outputSchema"):
+        if key in tool:
+            tool[key] = _without_generated_titles(tool[key])
+    return tool
 
 
 def build_server(service: TicketService) -> MCPServer:

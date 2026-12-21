@@ -4,8 +4,10 @@ Configuration comes from environment variables only:
 
     TICKET_MCP_USER      who the agent acts for (must be in the scope file)
     TICKET_MCP_BACKEND   "fake" (default) or "servicenow"
-    TICKET_MCP_SCOPES    scope file (default config/scopes.toml)
-    TICKET_MCP_STATE     state file (default state/ticketmcp.sqlite)
+    TICKET_MCP_SCOPES    scope file (default config/scopes.toml; with the fake backend and
+                         no such file, the sample scopes shipped with the package)
+    TICKET_MCP_STATE     state file (default state/ticketmcp.sqlite in a checkout, else
+                         ~/.ticketmcp/ticketmcp.sqlite)
     TICKET_MCP_READ_ONLY "1" refuses every write, whatever the scope file allows
     TICKET_MCP_TOOLS     comma-separated tools to offer; the rest are turned off
     SERVICENOW_INSTANCE_URL, SERVICENOW_USER, SERVICENOW_PASSWORD
@@ -41,7 +43,8 @@ from ticketmcp.server import build_server, tool_manifest
 from ticketmcp.service import Denied, TicketService
 
 EXIT_OK, EXIT_BROKEN, EXIT_ERROR = 0, 1, 2
-FIXTURES = Path("data/fixtures/tickets.json")
+SAMPLES = Path(__file__).resolve().parent / "samples"
+FIXTURES = SAMPLES / "tickets.json"
 
 
 class CliError(Exception):
@@ -59,15 +62,38 @@ def load_policy(path: Path) -> ScopePolicy:
 
 
 def _policy() -> ScopePolicy:
-    return load_policy(Path(os.environ.get("TICKET_MCP_SCOPES", "config/scopes.toml")))
+    configured = os.environ.get("TICKET_MCP_SCOPES")
+    if configured:
+        return load_policy(Path(configured))
+    local = Path("config/scopes.toml")
+    if _in_checkout() or _backend_kind() != "fake":
+        return load_policy(local)
+    # Installed without a checkout, on sample data: the sample users are enough to try it.
+    return load_policy(SAMPLES / "scopes.toml")
+
+
+def _in_checkout() -> bool:
+    return Path("config/scopes.toml").exists()
 
 
 def _state() -> SqliteState:
-    return SqliteState(Path(os.environ.get("TICKET_MCP_STATE", "state/ticketmcp.sqlite")))
+    configured = os.environ.get("TICKET_MCP_STATE")
+    if configured:
+        return SqliteState(Path(configured))
+    if _in_checkout():
+        return SqliteState(Path("state/ticketmcp.sqlite"))
+    # Started by a desktop app, the working directory may be anywhere. The server and
+    # `ticket-mcp approve` must agree on the file, so it is a fixed place.
+    return SqliteState(Path.home() / ".ticketmcp" / "ticketmcp.sqlite")
+
+
+def _backend_kind() -> str:
+    # An empty value, as an installer may pass for an unset option, means the default.
+    return os.environ.get("TICKET_MCP_BACKEND") or "fake"
 
 
 def _backend() -> TicketBackend:
-    kind = os.environ.get("TICKET_MCP_BACKEND", "fake")
+    kind = _backend_kind()
     if kind == "fake":
         return FakeBackend.from_file(FIXTURES)
     if kind != "servicenow":

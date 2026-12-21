@@ -42,7 +42,7 @@ from ticketmcp.server import build_server
 from ticketmcp.service import TicketService
 
 ROOT = Path(__file__).resolve().parent.parent
-FIXTURES = ROOT / "data/fixtures/tickets.json"
+FIXTURES = ROOT / "src/ticketmcp/samples/tickets.json"
 START_TIME = 1_000_000.0
 _HINTS = ("read_only_hint", "destructive_hint", "idempotent_hint", "open_world_hint")
 _SAVED = re.compile(r"\$(\w+)")

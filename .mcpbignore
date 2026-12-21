@@ -1,0 +1,13 @@
+.venv/
+.git/
+.github/
+state/
+results/
+tests/
+evals/
+scripts/
+docs/
+research_notes/
+reports/
+*.sqlite
+__pycache__/

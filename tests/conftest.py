@@ -54,7 +54,7 @@ def root() -> Path:
 def world(tmp_path: Path) -> Iterator[World]:
     state = SqliteState(tmp_path / "state.sqlite")
     yield World(
-        FakeBackend.from_file(ROOT / "data/fixtures/tickets.json"),
+        FakeBackend.from_file(ROOT / "src/ticketmcp/samples/tickets.json"),
         load_policy(ROOT / "config/scopes.toml"),
         state,
         Clock(),
