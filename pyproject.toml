@@ -56,7 +56,13 @@ ticket-mcp = "ticketmcp.cli:main"
 where = ["src"]
 
 [tool.setuptools.package-data]
-ticketmcp = ["py.typed", "samples/*.json", "samples/*.toml", "adapters/postgres/*.sql"]
+ticketmcp = [
+  "py.typed",
+  "samples/*.json",
+  "samples/*.toml",
+  "adapters/postgres/*.sql",
+  "approval_assets/*",
+]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

@@ -50,6 +50,7 @@ from starlette.routing import Route
 from starlette.types import ASGIApp, Receive, Scope, Send
 
 from ticketmcp.adapters.servicenow_auth import PerUserServiceNow
+from ticketmcp.approval_page import ApprovalPage, ApprovalPageConfig
 from ticketmcp.domain.models import WRITE_TOOL
 from ticketmcp.domain.scopes import ScopePolicy
 from ticketmcp.ports import StateStore, TicketBackend
@@ -99,6 +100,12 @@ class RemoteConfig:
     port: int = 8000
     leeway_seconds: int = 30
     extra_hosts: tuple[str, ...] = field(default=())
+    # The OAuth client the approval page signs operators in with. Without it there is
+    # no approval page.
+    approval_client_id: str | None = None
+    # Origins the approval page may call besides the issuer's (a token endpoint on
+    # another host).
+    approval_connect_origins: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         url = urlsplit(self.public_url)
@@ -134,6 +141,17 @@ class RemoteConfig:
             raise RemoteConfigError("the port must be between 1 and 65535")
         if not 0 <= self.leeway_seconds <= 300:
             raise RemoteConfigError("clock leeway must be between 0 and 300 seconds")
+        if self.approval_client_id is not None and (
+            not self.approval_client_id.strip() or not self.approval_client_id.isprintable()
+        ):
+            raise RemoteConfigError("the approval page's client id must be a non-empty string")
+        for origin in self.approval_connect_origins:
+            parsed = urlsplit(origin)
+            if parsed.scheme != "https" or not parsed.hostname or parsed.path:
+                raise RemoteConfigError(
+                    f"approval page origin {origin!r} must be https and a host only, such as "
+                    "https://login.example.com"
+                )
 
     @property
     def resource(self) -> str:
@@ -330,6 +348,14 @@ class ServiceDirectory:
                 self._services[user] = service
             return service
 
+    @property
+    def policy(self) -> ScopePolicy:
+        return self._policy
+
+    @property
+    def state(self) -> StateStore:
+        return self._state
+
     def current(self) -> TicketService:
         """The service for whoever sent the request being handled."""
         return self.service_for(self.user_for(get_access_token()))
@@ -408,8 +434,9 @@ class StepUpForWrites:
 def build_http_app(
     config: RemoteConfig, directory: ServiceDirectory, verifier: JwtVerifier
 ) -> Starlette:
-    """The ASGI app: the MCP endpoint at ``/mcp`` and the Protected Resource Metadata
-    document clients read to find the authorization server."""
+    """The ASGI app: the MCP endpoint at ``/mcp``, the Protected Resource Metadata
+    document clients read to find the authorization server, and the approval page at
+    ``/approve`` when an approval client id is configured."""
     server = build_server(directory.current, auth=config.auth_settings(), token_verifier=verifier)
     app = server.streamable_http_app(
         streamable_http_path=MCP_PATH,
@@ -426,4 +453,17 @@ def build_http_app(
             break
     else:  # pragma: no cover - the SDK always adds the route
         raise RuntimeError("the MCP route is missing")
+    if config.approval_client_id:
+        page = ApprovalPage(
+            ApprovalPageConfig(
+                client_id=config.approval_client_id,
+                issuer=config.issuer,
+                resource=config.resource,
+                connect_origins=config.approval_connect_origins,
+            ),
+            directory.policy,
+            directory.state,
+            verifier.verify_now,
+        )
+        app.router.routes.extend(page.routes())
     return app

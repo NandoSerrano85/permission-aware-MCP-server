@@ -322,3 +322,19 @@ evidence = [
   "tests/test_approval_levels.py::test_automatic_approval_never_covers_a_normal_or_high_risk_change",
   "tests/test_state_contract.py::test_operators_approving_at_once_from_many_processes_are_all_recorded",
 ]
+
+[[control]]
+id = "C22"
+threat = "In remote mode an operator must reach a terminal on the server's state to approve; a browser approval page instead invites approvals by non-operators, cross-site requests, script injected through ticket text, and approving a change other than the one shown."
+control = "The approval page signs operators in with the same authorization server (PKCE) and calls the server with a bearer token for its audience carrying tickets:approve, whose subject must be a scope-file user with may_approve. It keeps no session or cookie, renders text only with textContent under a strict Content Security Policy, and sends back the fingerprint of the change it showed; a different stored change, a non-operator and a repeat approval are refused and logged."
+owasp_mcp = ["MCP07"]
+owasp_asi = ["ASI03", "ASI09"]
+cosai = ["T1", "T2"]
+evidence = [
+  "tests/test_approval_page.py::test_someone_who_is_not_an_operator_is_refused_and_logged",
+  "tests/test_approval_page.py::test_a_token_without_the_approve_scope_is_refused",
+  "tests/test_approval_page.py::test_a_change_different_from_the_one_shown_is_not_approved",
+  "tests/test_approval_page.py::test_the_page_is_served_with_a_strict_policy",
+  "tests/test_approval_page.py::test_the_page_has_no_inline_script_or_html_injection_sink",
+  "tests/test_approval_page.py::test_a_high_risk_change_takes_two_operators_and_never_the_requester",
+]

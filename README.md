@@ -176,7 +176,38 @@ export TICKET_MCP_JWKS_URL=https://login.example.com/.well-known/jwks.json
   are on the same machine. The server refuses to start otherwise.
 - Host and Origin are checked on every request. Add browser-based clients with
   `TICKET_MCP_ALLOWED_ORIGINS`.
-- Approval is still `ticket-mcp approve`, run where it can reach the same state.
+- Approval is `ticket-mcp approve`, run where it can reach the same state, or the
+  approval page below.
+
+#### The approval page
+
+Set `TICKET_MCP_APPROVAL_CLIENT_ID` and the server also serves `/approve`, a page where
+operators approve changes in a browser. It signs them in with the same authorization
+server (authorization code with PKCE), so register it there as a public single-page
+client:
+
+- redirect URI: the public URL's origin followed by `/approve`, such as
+  `https://tickets-mcp.example.com/approve`;
+- tokens for the same audience as the MCP clients (the public URL, via RFC 8707
+  `resource`), with a `tickets:approve` scope granted only to operators;
+- cross-origin requests from the page's origin allowed on the discovery document and the
+  token endpoint. If the token endpoint is not on the issuer's host, name its origin in
+  `TICKET_MCP_APPROVAL_CONNECT_ORIGINS`.
+
+An operator is a user in the scope file with a `subject` and `may_approve = true`; they
+need no tools. They open `/approve?change=<change_id>`, sign in, and see the same screen
+the terminal shows. The page sends back the fingerprint of the change it showed, so
+nothing is approved if the stored change differs. Each approval is logged under the
+operator's name, and the operator whose approval completes the change is shown the
+token once. The server keeps no session and sets no cookie, the page's script is
+covered by a strict Content Security Policy, and the access token is kept in the page's
+memory only.
+
+```toml
+[users.carol]
+subject = "00u-carol-5b1e"   # the operator's `sub`
+may_approve = true
+```
 
 ### Who the ticket's history names
 

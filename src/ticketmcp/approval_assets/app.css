@@ -1,0 +1,78 @@
+:root {
+  color-scheme: light dark;
+  --ink: #1d1f23;
+  --muted: #5c6370;
+  --line: #d6d9de;
+  --panel: #f6f7f9;
+  --accent: #1f5fbf;
+  --warn: #9a3412;
+  font-family: system-ui, -apple-system, "Segoe UI", sans-serif;
+  line-height: 1.5;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --ink: #e7e9ec;
+    --muted: #a3aab5;
+    --line: #3a3f47;
+    --panel: #1c1f24;
+    --accent: #7aa7f0;
+    --warn: #f0a07a;
+  }
+}
+
+body { margin: 0; color: var(--ink); background: Canvas; }
+main { max-width: 46rem; margin: 0 auto; padding: 2.5rem 1.25rem 4rem; }
+h1 { font-size: 1.5rem; margin: 0 0 0.25rem; }
+.lede, .hint, .who { color: var(--muted); }
+.hint { font-size: 0.875rem; }
+section { margin-top: 1.75rem; }
+label { display: block; font-weight: 600; margin-bottom: 0.35rem; }
+.row { display: flex; gap: 0.5rem; }
+input {
+  flex: 1;
+  font: inherit;
+  font-family: ui-monospace, "SF Mono", Menlo, monospace;
+  padding: 0.5rem 0.65rem;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: Canvas;
+  color: var(--ink);
+}
+button {
+  font: inherit;
+  font-weight: 600;
+  padding: 0.5rem 0.9rem;
+  border: 1px solid var(--accent);
+  border-radius: 6px;
+  background: var(--accent);
+  color: Canvas;
+  cursor: pointer;
+}
+button:disabled { opacity: 0.5; cursor: default; }
+button:focus-visible, input:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.facts { display: grid; grid-template-columns: max-content 1fr; gap: 0.25rem 1rem; margin: 0 0 1rem; }
+.facts dt { color: var(--muted); }
+.facts dd { margin: 0; }
+.high { color: var(--warn); font-weight: 600; }
+pre {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  font-family: ui-monospace, "SF Mono", Menlo, monospace;
+  font-size: 0.875rem;
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  padding: 0.9rem 1rem;
+}
+#token-box { display: flex; flex-wrap: wrap; align-items: center; gap: 0.5rem; }
+#token-box .hint { flex-basis: 100%; margin: 0.25rem 0 0; }
+code {
+  font-family: ui-monospace, "SF Mono", Menlo, monospace;
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  padding: 0.4rem 0.6rem;
+  user-select: all;
+}
+#message { color: var(--warn); min-height: 1.5em; }
