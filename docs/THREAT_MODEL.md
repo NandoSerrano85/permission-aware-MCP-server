@@ -91,6 +91,17 @@ disappears.
 | I | Script injected through a ticket note reads the token | Text is set with `textContent` only; CSP allows scripts from the server alone and no inline script; the access token stays in memory (C22, C06) |
 | I | The approval token or the sign-in code leaks through caches, history or referrers | API answers are `no-store`; the code and state leave the address bar at once; `Referrer-Policy: no-referrer` (C22) |
 
+**5b. Slack → server (`/slack/actions`, remote mode).** Anyone who can reach the port, and anyone in the Slack workspace.
+
+| | Threat | Answer |
+|---|---|---|
+| S | A forged or replayed button press | Slack's HMAC signature over the timestamp and body is checked, and the timestamp must be within five minutes; the workspace must be the configured one (C23) |
+| S | A workspace member who is not an operator presses Approve | The member id must be a scope-file user's `slack_user` with `may_approve`; the refusal is logged (C23) |
+| T | The change is altered after it was posted | The button carries its fingerprint; a different stored change is refused and logged (C23, C04) |
+| T | A note mentions `@channel` or disguises a link | Agent-written text is sent only as `plain_text` with emoji off; the fallback text is escaped (C23) |
+| I | The approval token is seen by the channel | It is sent as an ephemeral message to the operator who completed the approval; the channel's copy never holds it. It does pass through Slack's servers (C23) |
+| I | A press makes the server call an address of the attacker's choosing | Answers go only to `https://hooks.slack.com` response URLs (C23) |
+
 **6. Server ↔ shared PostgreSQL state (`TICKET_MCP_STATE_URL`).** Every replica, and the operator's `approve`.
 
 | | Threat | Answer |

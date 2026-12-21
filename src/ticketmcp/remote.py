@@ -53,9 +53,10 @@ from ticketmcp.adapters.servicenow_auth import PerUserServiceNow
 from ticketmcp.approval_page import ApprovalPage, ApprovalPageConfig
 from ticketmcp.domain.models import WRITE_TOOL
 from ticketmcp.domain.scopes import ScopePolicy
-from ticketmcp.ports import StateStore, TicketBackend
+from ticketmcp.ports import ApprovalNotifier, StateStore, TicketBackend
 from ticketmcp.server import build_server
 from ticketmcp.service import TicketService
+from ticketmcp.slack_actions import SlackActions
 
 log = logging.getLogger(__name__)
 
@@ -308,14 +309,17 @@ class ServiceDirectory:
         *,
         enabled_tools: frozenset[str] | None = None,
         read_only: bool = False,
+        notifier: ApprovalNotifier | None = None,
     ) -> None:
         """``backend`` is one shared connection, or ``PerUserServiceNow`` to call the
-        ticketing system as each user."""
+        ticketing system as each user. ``notifier`` tells operators about each change
+        that awaits approval."""
         self._backend = backend
         self._policy = policy
         self._state = state
         self._enabled_tools = enabled_tools
         self._read_only = read_only
+        self._notifier = notifier
         self._services: dict[str, TicketService] = {}
         self._lock = threading.Lock()
 
@@ -344,6 +348,7 @@ class ServiceDirectory:
                     read_only=self._read_only,
                     token_check=_token_check,
                     account=f"user:{user}" if per_user else "shared",
+                    notifier=self._notifier,
                 )
                 self._services[user] = service
             return service
@@ -432,11 +437,15 @@ class StepUpForWrites:
 
 
 def build_http_app(
-    config: RemoteConfig, directory: ServiceDirectory, verifier: JwtVerifier
+    config: RemoteConfig,
+    directory: ServiceDirectory,
+    verifier: JwtVerifier,
+    slack: SlackActions | None = None,
 ) -> Starlette:
     """The ASGI app: the MCP endpoint at ``/mcp``, the Protected Resource Metadata
     document clients read to find the authorization server, and the approval page at
-    ``/approve`` when an approval client id is configured."""
+    ``/approve`` when an approval client id is configured, and ``/slack/actions`` when
+    Slack approvals are."""
     server = build_server(directory.current, auth=config.auth_settings(), token_verifier=verifier)
     app = server.streamable_http_app(
         streamable_http_path=MCP_PATH,
@@ -466,4 +475,6 @@ def build_http_app(
             verifier.verify_now,
         )
         app.router.routes.extend(page.routes())
+    if slack is not None:
+        app.router.routes.extend(slack.routes())
     return app

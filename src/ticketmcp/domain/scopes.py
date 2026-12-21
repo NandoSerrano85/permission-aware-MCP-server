@@ -6,12 +6,16 @@ ticketing system's own access rules and does not replace them.
 
 from __future__ import annotations
 
+import re
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import Any
 
 from ticketmcp.domain.models import TOOLS, Change, Ticket
 from ticketmcp.domain.risk import MAX_APPROVERS, RiskRules
+
+# A Slack member id: U or W, then upper-case letters and digits.
+_SLACK_MEMBER = re.compile(r"[UW][A-Z0-9]{2,20}")
 
 
 class ScopeConfigError(ValueError):
@@ -32,8 +36,10 @@ class UserScope:
     # This user's ServiceNow account (its user name or email, whichever field the
     # instance matches), when the server calls ServiceNow as each person.
     servicenow_user: str | None = None
-    # May approve changes on the approval page, signed in with this user's subject.
+    # May approve changes on the approval page, signed in with this user's subject, or
+    # in Slack as this user's Slack member id.
     may_approve: bool = False
+    slack_user: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -55,6 +61,13 @@ class ScopePolicy:
     users: Mapping[str, UserScope]
     limits: Limits = Limits()
     approvals: RiskRules = field(default_factory=RiskRules)
+
+    def user_for_slack(self, member: str) -> str | None:
+        """The user whose `slack_user` is this Slack member id, if any."""
+        for name, scope in self.users.items():
+            if scope.slack_user is not None and scope.slack_user == member:
+                return name
+        return None
 
     def user_for_subject(self, subject: str) -> str | None:
         """The user whose `subject` is this token's `sub`, if any. Never a name match:
@@ -152,6 +165,15 @@ def parse_policy(raw: Mapping[str, Any]) -> ScopePolicy:
         may_approve = section.get("may_approve", False)
         if not isinstance(may_approve, bool):
             raise ScopeConfigError(f"users.{name}.may_approve must be true or false")
+        slack_user = section.get("slack_user")
+        if slack_user is not None and (
+            not isinstance(slack_user, str) or not _SLACK_MEMBER.fullmatch(slack_user)
+        ):
+            raise ScopeConfigError(
+                f"users.{name}.slack_user must be a Slack member id, such as U0123ABCD"
+            )
+        if slack_user is not None and any(o.slack_user == slack_user for o in users.values()):
+            raise ScopeConfigError(f"users.{name}.slack_user is already another user's")
         users[name] = UserScope(
             frozenset(tools),
             frozenset(groups),
@@ -160,6 +182,7 @@ def parse_policy(raw: Mapping[str, Any]) -> ScopePolicy:
             subject,
             servicenow_user,
             may_approve,
+            slack_user,
         )
     limits_raw = dict(raw.get("limits", {}))
     for key, value in limits_raw.items():

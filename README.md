@@ -209,6 +209,43 @@ subject = "00u-carol-5b1e"   # the operator's `sub`
 may_approve = true
 ```
 
+#### Approving in Slack
+
+In remote mode the server can post each change that awaits approval to a Slack channel,
+with an Approve button. Set all four:
+
+```bash
+export SLACK_BOT_TOKEN=...              # the app's bot token, scope chat:write
+export SLACK_SIGNING_SECRET=...         # the app's signing secret
+export TICKET_MCP_SLACK_CHANNEL=C0123ABCD
+export TICKET_MCP_SLACK_TEAM_ID=T0123ABCD
+```
+
+In the Slack app's settings, turn on Interactivity with the request URL
+`https://<your host>/slack/actions`, and invite the bot to the channel. Give each
+operator their Slack member id in the scope file:
+
+```toml
+[users.carol]
+slack_user = "U0123ABCD"
+may_approve = true
+```
+
+- The message shows the same screen as the terminal. Text the agent wrote is sent as
+  plain text, which Slack does not format, so a note cannot mention a channel or dress up
+  a link.
+- A press counts only with a valid Slack signature less than five minutes old, from the
+  configured workspace, by a member mapped to a user with `may_approve`. The button
+  carries the change's fingerprint; if the change has changed since, nothing is approved.
+  Refusals are logged.
+- High-risk changes still need their different operators; the channel message shows who
+  has approved so far.
+- The token is sent to the operator whose press completes the approval, in a message
+  only they can see. **It passes through Slack's servers on the way**, which the terminal
+  and the approval page avoid. If that is not acceptable, leave Slack off.
+- Posting is in the background: if Slack is down, previews, the terminal and the
+  approval page carry on.
+
 ### Who the ticket's history names
 
 Every write adds a work note naming who asked and who approved, which the dry run and

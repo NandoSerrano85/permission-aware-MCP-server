@@ -338,3 +338,19 @@ evidence = [
   "tests/test_approval_page.py::test_the_page_has_no_inline_script_or_html_injection_sink",
   "tests/test_approval_page.py::test_a_high_risk_change_takes_two_operators_and_never_the_requester",
 ]
+
+[[control]]
+id = "C23"
+threat = "Approvals by Slack button invite forged or replayed presses, presses by workspace members who are not operators, approval of a change altered after it was posted, notes that mention a channel or disguise a link, the token being seen by the channel, and the server being made to call an address of the requester's choosing."
+control = "Each press must carry Slack's HMAC signature over its timestamp and body, under five minutes old, from the configured workspace, by a member id mapped to a scope-file user with may_approve. The button carries the change's fingerprint; a different stored change is refused. Agent-written text is sent only as plain_text with emoji off. The token goes to the completing operator alone as an ephemeral message, and answers go only to Slack's response URLs. Every refusal is logged."
+owasp_mcp = ["MCP07"]
+owasp_asi = ["ASI03", "ASI09"]
+cosai = ["T1", "T2"]
+evidence = [
+  "tests/test_slack.py::test_an_unsigned_forged_or_replayed_press_approves_nothing",
+  "tests/test_slack.py::test_someone_who_is_not_an_operator_is_refused_privately_and_logged",
+  "tests/test_slack.py::test_a_change_altered_since_it_was_posted_is_not_approved",
+  "tests/test_slack.py::test_text_the_agent_wrote_is_never_formatted_by_slack",
+  "tests/test_slack.py::test_an_operators_press_sends_the_token_to_them_alone_and_updates_the_channel",
+  "tests/test_slack.py::test_answers_go_only_to_slacks_response_urls",
+]
