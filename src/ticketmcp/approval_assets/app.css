@@ -19,11 +19,9 @@
   --rule-strong: #b4b5af;   /* axes, unlit track */
   --clear: #1f6f5c;         /* locked, clear, the primary action */
   --clear-ink: #ffffff;
-  --clear-wash: #e2eee9;
   --caution: #8a5a00;       /* awaiting: text */
   --caution-mark: #b07d0a;  /* awaiting: marks, 3.4:1 on the ground */
   --danger: #b3261e;
-  --danger-wash: #f8e6e4;
   --hover: #ecece8;
 
   /* Chart marks. Volume is quiet; colour is kept for what went wrong and for approvals
@@ -35,7 +33,6 @@
   --c-error: #b3261e;
 
   --radius: 6px;
-  --step: 8px;
   --ease-out: cubic-bezier(0.16, 1, 0.3, 1);
 }
 
@@ -49,11 +46,9 @@
     --rule-strong: #4d4a45;
     --clear: #5cc2a6;
     --clear-ink: #0b1a15;
-    --clear-wash: #17302a;
     --caution: #e5b54d;
     --caution-mark: #e5b54d;
     --danger: #f07c72;
-    --danger-wash: #3a1d1b;
     --hover: #22201d;
 
     --c-quiet: #8a8780;
