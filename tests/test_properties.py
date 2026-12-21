@@ -32,6 +32,7 @@ NASTY = st.text(
         st.characters(),
         st.sampled_from("^\n\r\t=@%&|!<>\"'`\\;,*?~#\u202e\u200b\ufeff\u00ad\x00\x1b\x85"),
         st.characters(min_codepoint=0xE0000, max_codepoint=0xE007F),
+        st.characters(min_codepoint=0xD800, max_codepoint=0xDFFF),  # lone surrogates
     ),
     max_size=140,
 )
@@ -52,6 +53,7 @@ def test_an_accepted_search_term_cannot_add_a_query_condition(text: str) -> None
         assert "^" not in term
         # A tab is the one control character allowed: it cannot start a condition.
         assert not any(unicodedata.category(ch) == "Cc" and ch != "\t" for ch in term)
+        term.encode("utf-8")  # it can be sent
         assert 0 < len(term) <= sanitize.MAX_SEARCH_CHARS
 
 
@@ -89,6 +91,7 @@ def test_an_accepted_state_is_printable_and_short(text: str) -> None:
 def test_text_returned_to_the_model_has_nothing_hidden(text: str) -> None:
     cleaned = sanitize.clean_text(text)
     assert all(unicodedata.category(ch) not in INVISIBLE or ch in "\n\t" for ch in cleaned)
+    cleaned.encode("utf-8")
     assert not any(0xFE00 <= ord(ch) <= 0xFE0F for ch in cleaned)
     assert len(cleaned) <= sanitize.MAX_TEXT_OUT + len(" [truncated]")
 

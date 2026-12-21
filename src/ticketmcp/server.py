@@ -11,7 +11,9 @@ one copy of compact JSON and a user is only shown the tools they may call.
 from __future__ import annotations
 
 import hashlib
+import inspect
 import json
+from collections.abc import Callable
 from typing import Any, Literal, NoReturn
 
 from mcp.server.caching import CacheHint
@@ -165,26 +167,35 @@ def build_server(service: TicketService) -> MCPServer:
             denied = exc
         raise ToolError(str(denied))
 
-    @server.tool(title="Search tickets", annotations=_READ, structured_output=False)
+    def tool(**options: Any) -> Callable[[Callable[..., str]], Callable[..., str]]:
+        """Register a tool with its docstring dedented. Python before 3.13 keeps a
+        docstring's indentation, and the SDK sends the docstring as the description."""
+
+        def register(fn: Callable[..., str]) -> Callable[..., str]:
+            fn.__doc__ = inspect.cleandoc(fn.__doc__ or "")
+            server.tool(**options)(fn)
+            return fn
+
+        return register
+
+    @tool(title="Search tickets", annotations=_READ, structured_output=False)
     def search_tickets(text: str, limit: int = 10) -> str:
         """Search tickets by words in the short description. Returns at most `limit`
         (1 to 20) summaries of tickets you are allowed to see. Use get_ticket for a
         ticket's description."""
         return run(lambda: service.search_tickets(text, limit))
 
-    @server.tool(title="Read a ticket", annotations=_READ, structured_output=False)
+    @tool(title="Read a ticket", annotations=_READ, structured_output=False)
     def get_ticket(number: str) -> str:
         """Read one ticket, with its description, by its number, for example INC0010001."""
         return run(lambda: service.get_ticket(number))
 
-    @server.tool(title="Search knowledge articles", annotations=_READ, structured_output=False)
+    @tool(title="Search knowledge articles", annotations=_READ, structured_output=False)
     def search_knowledge(text: str, limit: int = 5) -> str:
         """Search published knowledge articles by words in the title."""
         return run(lambda: service.search_knowledge(text, limit))
 
-    @server.tool(
-        title="Propose or apply a ticket change", annotations=_WRITE, structured_output=False
-    )
+    @tool(title="Propose or apply a ticket change", annotations=_WRITE, structured_output=False)
     def update_ticket(
         mode: Literal["dry_run", "commit"],
         number: str | None = None,

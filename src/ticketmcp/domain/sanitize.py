@@ -42,7 +42,14 @@ def search_term(text: str) -> str:
         raise InvalidInput("search text is empty")
     if len(term) > MAX_SEARCH_CHARS:
         raise InvalidInput(f"search text is longer than {MAX_SEARCH_CHARS} characters")
-    if "^" in term or _CONTROL.search(term) or "\n" in term or "\r" in term:
+    if (
+        "^" in term
+        or _CONTROL.search(term)
+        or "\n" in term
+        or "\r" in term
+        # A lone surrogate, which JSON can carry as an escape, cannot be encoded to send.
+        or any(unicodedata.category(ch) == "Cs" for ch in term)
+    ):
         raise InvalidInput("search text contains a character that is not allowed")
     return term
 
@@ -110,7 +117,7 @@ def clean_text(text: str) -> str:
     """
     cleaned = _CONTROL.sub("", text.replace("\r\n", "\n").replace("\r", "\n"))
     cleaned = _VARIATION_SELECTORS.sub("", cleaned)
-    cleaned = "".join(ch for ch in cleaned if unicodedata.category(ch) != "Cf")
+    cleaned = "".join(ch for ch in cleaned if unicodedata.category(ch) not in ("Cf", "Cs"))
     if len(cleaned) > MAX_TEXT_OUT:
         return cleaned[:MAX_TEXT_OUT] + " [truncated]"
     return cleaned

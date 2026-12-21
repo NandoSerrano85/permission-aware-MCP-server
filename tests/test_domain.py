@@ -157,7 +157,7 @@ def test_sanitize_accepts_ordinary_input() -> None:
 
 
 @pytest.mark.parametrize(
-    "text", ["", "   ", "a^ORactive=true", "line\nbreak", "nul\x00", "x" * 101]
+    "text", ["", "   ", "a^ORactive=true", "line\nbreak", "nul\x00", "x" * 101, "lone \ud800"]
 )
 def test_search_term_rejects_query_separators_and_junk(text: str) -> None:
     with pytest.raises(InvalidInput):
