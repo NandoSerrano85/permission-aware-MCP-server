@@ -42,6 +42,12 @@ Where this server is today, what has to be true before each next step, and what 
 
 This is the on-behalf-of flow the project brief left as a next step.
 
+**Status:** the first half is built. `ticket-mcp serve --http` is a resource server that
+checks every token's signature, issuer, expiry and audience, takes the user from `sub`
+alone, and asks for `tickets:write` before a write. ServiceNow still sees the shared
+integration account (option A in `reports/MCP server product roadmap.md`); per-user
+ServiceNow tokens for writes are what remains.
+
 - Serve over Streamable HTTP. The server becomes an OAuth resource server: it accepts only access tokens issued for it, and validates the audience on every request [3].
 - Never pass the client's token through to ServiceNow. The specification forbids token passthrough, because the downstream system can no longer tell who is calling or apply its own limits [3]. Exchange the user's identity for a ServiceNow token scoped to that user instead.
 - With per-user ServiceNow tokens, ServiceNow's own access rules apply to each call, and the shared service account goes away. The allowlist in this server stays as a second, narrower layer.

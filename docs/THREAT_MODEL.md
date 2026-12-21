@@ -17,7 +17,8 @@ disappears.
 
 | Actor | Trusted for | Not trusted for |
 |---|---|---|
-| The user the server acts for (`TICKET_MCP_USER`) | Whatever the scope file grants them | Anything beyond it |
+| The user the server acts for (`TICKET_MCP_USER` over stdio; the token's `sub` in remote mode) | Whatever the scope file grants them | Anything beyond it |
+| The authorization server (remote mode) | Signing users in, and stating in a token who they are and which scopes they granted | Deciding what a user may do here: the scope file still does |
 | The model and its client | Nothing. Once it has read a ticket it may be following a stranger's instructions | Approving its own changes, choosing what it may see |
 | People who write tickets | Nothing. Their text reaches the model | Being followed |
 | The operator at the terminal | Approving a change they were shown; switching the server's mode | Seeing what the model sees, so the approval screen shows the stored change, escaped |
@@ -60,7 +61,18 @@ disappears.
 | I | Credentials sent to the wrong host, logged or committed | HTTPS to a ServiceNow host only, no redirects, never in errors or the repository (C10) |
 | T | The backend ignores the group filter | Results are filtered again and the mismatch is logged (C03) |
 
-**5. Release → user (supply chain).**
+**5. Client → server over HTTP (remote mode, `serve --http`).** Anyone who can reach the port.
+
+| | Threat | Answer |
+|---|---|---|
+| S | A token issued for another service, by another issuer, expired, or forged with `alg: none` or HS256 keyed with the public key | Signature, issuer, expiry and audience are checked; only asymmetric algorithms are accepted; any verifier error is a 401 (C15) |
+| S | A token whose `sub` spells a user's name, or names no user | Users are matched on an explicit `subject` only; an unknown one is served as a user with no scope, refused and audited (C16) |
+| S | User B commits a change user A proposed | Changes, tokens and cursors are bound to the user who created them (C16, C04) |
+| E | A read-only token writes | `tickets:write` is required: a 403 step-up challenge, and the service refuses again on its own (C17) |
+| E | A web page in the user's browser reaches the server (DNS rebinding) | Host and Origin are checked on every request; headers that disagree with the body are refused (C17) |
+| R | A request refused at the HTTP layer leaves no trace | The step-up refusal is audited; a token that fails its checks is logged by the server without the token (C09, C15) |
+
+**6. Release → user (supply chain).**
 
 | | Threat | Answer |
 |---|---|---|
@@ -74,9 +86,14 @@ disappears.
   deletions; it does not stop them. Anchoring the log head outside the host is on the
   roadmap.
 - **The scope file itself.** Whoever edits it decides access. Review it like code.
-- **Remote transport and OAuth.** The server speaks stdio only. An HTTP transport would
-  bring token audience checks and session binding into scope (MCP01, MCP07).
-- **Several server processes.** The rate limit is per process.
+- **The authorization server.** It signs users in and issues tokens; this server only
+  checks them. A compromised authorization server can mint a token for anyone.
+- **Per-user identity at ServiceNow.** In remote mode ServiceNow still sees one
+  integration account (option A in the roadmap), so this server's checks are the only
+  line between users. Per-user tokens for writes are planned.
+- **Several server processes.** The rate limit is per process and per user, and the
+  state file is local, so remote mode runs as one process until state moves to a shared
+  database.
 - **Shadow servers and inter-agent messaging** (MCP09, ASI07): governance of the
   deploying organisation, not of one server.
 - **The client's own behaviour**, such as whether it shows tool annotations or asks the

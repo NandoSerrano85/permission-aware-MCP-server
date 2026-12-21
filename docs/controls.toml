@@ -195,3 +195,52 @@ evidence = [
   "eval:page-01", "eval:page-02", "eval:page-03", "eval:page-04", "eval:page-05",
   "eval:page-06", "eval:page-07",
 ]
+
+[[control]]
+id = "C15"
+threat = "In remote mode, a token issued for another service, by another issuer, expired, unsigned, or signed with HS256 using the issuer's public key as the secret, is accepted."
+control = "Every request's JWT is checked against the issuer's published keys with an allowlist of asymmetric algorithms; issuer, expiry, subject and an audience equal to this server's URL (RFC 8707) are required, and the SDK's own resource check is turned on. Any verifier failure refuses the token with a 401; none crashes it."
+owasp_mcp = ["MCP01", "MCP07"]
+owasp_asi = ["ASI03"]
+cosai = ["T1", "T3"]
+evidence = [
+  "tests/test_remote.py::test_a_bad_token_is_refused",
+  "tests/test_remote.py::test_a_token_without_the_read_scope_is_refused",
+  "tests/test_remote.py::test_a_request_without_a_token_gets_a_challenge_naming_the_metadata",
+  "tests/test_remote.py::test_unsafe_configuration_is_refused",
+  "tests/test_remote.py::test_the_verifier_refuses_symmetric_algorithms",
+]
+
+[[control]]
+id = "C16"
+threat = "In remote mode, one person acts as another: by a token whose subject merely spells a user's name, by a subject the scope file does not know, or by committing a change another user proposed."
+control = "The user is the scope-file entry whose `subject` equals the token's `sub`, and nothing else names it. An unknown subject is served as a user with no scope, so every call is refused and audited. Pending changes, approval tokens and search cursors stay bound to the user who created them."
+owasp_mcp = ["MCP07", "MCP10"]
+owasp_asi = ["ASI03"]
+cosai = ["T1", "T2"]
+evidence = [
+  "tests/test_remote.py::test_each_token_sees_its_own_users_tools",
+  "tests/test_remote.py::test_calls_are_scoped_and_audited_as_the_tokens_user",
+  "tests/test_remote.py::test_a_subject_that_names_no_user_gets_nothing_and_is_audited",
+  "tests/test_remote.py::test_a_subject_equal_to_a_user_name_is_not_that_user",
+  "tests/test_remote.py::test_a_change_is_bound_to_the_user_whose_token_proposed_it",
+  "tests/test_remote.py::test_subjects_must_be_unique_and_non_empty",
+]
+
+[[control]]
+id = "C17"
+threat = "In remote mode, a token granted only for reading is used to write, or a web page in the user's browser reaches the server (DNS rebinding)."
+control = "The write tool needs the tickets:write scope: a token without it gets a 403 insufficient_scope challenge, and the service refuses the call again on its own, audited. Host and Origin are checked on every request whatever address the server binds to; GET is refused; a request whose Mcp-Method or Mcp-Name header disagrees with its body is refused."
+owasp_mcp = ["MCP02", "MCP07"]
+owasp_asi = ["ASI02", "ASI03"]
+cosai = ["T1", "T4"]
+evidence = [
+  "tests/test_remote.py::test_a_write_without_the_write_scope_gets_a_step_up_challenge",
+  "tests/test_remote.py::test_no_step_up_for_a_user_whose_scope_forbids_writing",
+  "tests/test_remote.py::test_the_service_refuses_a_write_even_without_the_tool_header",
+  "tests/test_remote.py::test_a_foreign_origin_is_refused",
+  "tests/test_remote.py::test_a_foreign_host_is_refused",
+  "tests/test_remote.py::test_get_is_not_served",
+  "tests/test_remote.py::test_headers_that_disagree_with_the_body_are_refused",
+  "tests/test_remote.py::test_a_public_deployment_checks_its_own_host_and_origin",
+]

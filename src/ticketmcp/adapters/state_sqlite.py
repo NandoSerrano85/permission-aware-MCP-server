@@ -9,9 +9,11 @@ from __future__ import annotations
 
 import os
 import sqlite3
+import threading
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
+from typing import Any
 
 from ticketmcp.domain.audit import GENESIS, chain_hash
 from ticketmcp.domain.models import AuditEntry, AuditHead, Change, PendingChange, SearchCursor
@@ -234,3 +236,44 @@ class SqliteState:
     def audit_snapshot(self) -> tuple[list[AuditEntry], AuditHead | None]:
         with self._transaction():
             return self.audit_entries(), self._head()
+
+
+class PerThreadState:
+    """One ``SqliteState`` per thread, all on the same file.
+
+    The MCP SDK runs each tool call in a worker thread, so calls from different users
+    can run at once. One SQLite connection cannot hold two transactions at a time, so
+    each thread gets its own; the file's locks keep the audit chain whole between them.
+    Every ``StateStore`` method is passed to the calling thread's connection.
+    """
+
+    def __init__(self, path: Path) -> None:
+        self._path = path
+        self._local = threading.local()
+        self._lock = threading.Lock()
+        self._opened: list[SqliteState] = []
+        self._current()  # create the file and its schema now, not on the first call
+
+    def _current(self) -> SqliteState:
+        state: SqliteState | None = getattr(self._local, "state", None)
+        if state is None:
+            state = SqliteState(self._path)
+            self._local.state = state
+            with self._lock:
+                self._opened.append(state)
+        return state
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._current(), name)
+
+    def close(self) -> None:
+        with self._lock:
+            for state in self._opened:
+                state.close()
+            self._opened.clear()
+
+    def __enter__(self) -> PerThreadState:
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        self.close()

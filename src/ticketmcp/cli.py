@@ -12,6 +12,15 @@ Configuration comes from environment variables only:
     TICKET_MCP_TOOLS     comma-separated tools to offer; the rest are turned off
     SERVICENOW_INSTANCE_URL, SERVICENOW_USER, SERVICENOW_PASSWORD
 
+Remote mode (`ticket-mcp serve --http`) takes the user from each request's access token
+instead of TICKET_MCP_USER, and needs:
+
+    TICKET_MCP_PUBLIC_URL      the URL clients use, ending in /mcp; every token's audience
+    TICKET_MCP_ISSUER          the authorization server that issues the tokens
+    TICKET_MCP_JWKS_URL        where that server publishes its signing keys
+    TICKET_MCP_ALGORITHMS      comma-separated signing algorithms (default RS256,ES256)
+    TICKET_MCP_ALLOWED_ORIGINS comma-separated browser origins allowed besides the public URL
+
 Exit codes: 0 success, 1 the audit chain is broken, 2 a usage or configuration error.
 """
 
@@ -29,16 +38,27 @@ import tomllib
 from collections.abc import Sequence
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import cast
+
+import uvicorn
 
 from ticketmcp.adapters.fake_backend import FakeBackend
 from ticketmcp.adapters.servicenow import ServiceNowBackend
-from ticketmcp.adapters.state_sqlite import SqliteState
+from ticketmcp.adapters.state_sqlite import PerThreadState, SqliteState
 from ticketmcp.domain.audit import first_problem
 from ticketmcp.domain.models import MODES, TOOLS, AuditEntry
 from ticketmcp.domain.sanitize import visible
 from ticketmcp.domain.scopes import ScopeConfigError, ScopePolicy, parse_policy
 from ticketmcp.operator import ApprovalError, approve, describe, set_mode
-from ticketmcp.ports import BackendError, TicketBackend
+from ticketmcp.ports import BackendError, StateStore, TicketBackend
+from ticketmcp.remote import (
+    JwtVerifier,
+    RemoteConfig,
+    RemoteConfigError,
+    ServiceDirectory,
+    build_http_app,
+    jwks_key_source,
+)
 from ticketmcp.server import build_server, tool_manifest
 from ticketmcp.service import Denied, TicketService
 
@@ -76,15 +96,46 @@ def _in_checkout() -> bool:
     return Path("config/scopes.toml").exists()
 
 
-def _state() -> SqliteState:
+def _state_path() -> Path:
     configured = os.environ.get("TICKET_MCP_STATE")
     if configured:
-        return SqliteState(Path(configured))
+        return Path(configured)
     if _in_checkout():
-        return SqliteState(Path("state/ticketmcp.sqlite"))
+        return Path("state/ticketmcp.sqlite")
     # Started by a desktop app, the working directory may be anywhere. The server and
     # `ticket-mcp approve` must agree on the file, so it is a fixed place.
-    return SqliteState(Path.home() / ".ticketmcp" / "ticketmcp.sqlite")
+    return Path.home() / ".ticketmcp" / "ticketmcp.sqlite"
+
+
+def _state() -> SqliteState:
+    return SqliteState(_state_path())
+
+
+def _list_env(name: str) -> tuple[str, ...]:
+    return tuple(item.strip() for item in os.environ.get(name, "").split(",") if item.strip())
+
+
+def remote_config(host: str, port: int) -> RemoteConfig:
+    """Remote mode's settings, from the environment."""
+    missing = [
+        name
+        for name in ("TICKET_MCP_PUBLIC_URL", "TICKET_MCP_ISSUER", "TICKET_MCP_JWKS_URL")
+        if not os.environ.get(name)
+    ]
+    if missing:
+        raise CliError("remote mode needs " + ", ".join(missing))
+    try:
+        return RemoteConfig(
+            public_url=os.environ["TICKET_MCP_PUBLIC_URL"],
+            issuer=os.environ["TICKET_MCP_ISSUER"],
+            jwks_url=os.environ["TICKET_MCP_JWKS_URL"],
+            algorithms=_list_env("TICKET_MCP_ALGORITHMS") or ("RS256", "ES256"),
+            allowed_origins=_list_env("TICKET_MCP_ALLOWED_ORIGINS"),
+            bind_host=host,
+            port=port,
+        )
+    except RemoteConfigError as exc:
+        raise CliError(str(exc)) from exc
 
 
 def _backend_kind() -> str:
@@ -139,16 +190,53 @@ def format_entry(entry: AuditEntry) -> str:
 
 
 def _cmd_serve(args: argparse.Namespace) -> int:
+    if args.http:
+        return _serve_http(args)
     user = os.environ.get("TICKET_MCP_USER", "")
     policy = _policy()
     if user not in policy.users:
         raise CliError("TICKET_MCP_USER must name a user in the scope file")
     enabled, read_only = _enabled_tools(), _read_only()
-    with _state() as state:
+    with PerThreadState(_state_path()) as state:
         service = TicketService(
-            _backend(), policy, state, user, enabled_tools=enabled, read_only=read_only
+            _backend(),
+            policy,
+            cast(StateStore, state),
+            user,
+            enabled_tools=enabled,
+            read_only=read_only,
         )
         build_server(service).run("stdio")
+    return EXIT_OK
+
+
+def _serve_http(args: argparse.Namespace) -> int:
+    if os.environ.get("TICKET_MCP_USER"):
+        raise CliError(
+            "TICKET_MCP_USER is not used in remote mode, where each request's token names "
+            "its user; unset it"
+        )
+    config = remote_config(args.host, args.port)
+    policy = _policy()
+    if not any(scope.subject for scope in policy.users.values()):
+        raise CliError("no user in the scope file has a subject, so no token could be accepted")
+    verifier = JwtVerifier(
+        issuer=config.issuer,
+        audience=config.resource,
+        key_source=jwks_key_source(config.jwks_url),
+        algorithms=config.algorithms,
+        leeway_seconds=config.leeway_seconds,
+    )
+    with PerThreadState(_state_path()) as state:
+        directory = ServiceDirectory(
+            _backend(),
+            policy,
+            cast(StateStore, state),
+            enabled_tools=_enabled_tools(),
+            read_only=_read_only(),
+        )
+        app = build_http_app(config, directory, verifier)
+        uvicorn.run(app, host=config.bind_host, port=config.port, log_level="info")
     return EXIT_OK
 
 
@@ -310,7 +398,13 @@ def build_parser() -> argparse.ArgumentParser:
         prog="ticket-mcp", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
     )
     sub = parser.add_subparsers(dest="command", required=True)
-    sub.add_parser("serve", help="run the MCP server on stdio").set_defaults(handler=_cmd_serve)
+    serve = sub.add_parser("serve", help="run the MCP server, on stdio unless --http is given")
+    serve.add_argument(
+        "--http", action="store_true", help="serve Streamable HTTP and check OAuth access tokens"
+    )
+    serve.add_argument("--host", default="127.0.0.1", help="address to listen on (with --http)")
+    serve.add_argument("--port", type=int, default=8000, help="port to listen on (with --http)")
+    serve.set_defaults(handler=_cmd_serve)
     approve_cmd = sub.add_parser("approve", help="review and approve one pending change")
     approve_cmd.add_argument("change_id")
     approve_cmd.add_argument("--yes", action="store_true", help="skip the confirmation question")

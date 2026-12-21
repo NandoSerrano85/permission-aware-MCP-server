@@ -11,9 +11,6 @@ change what tools return.
   which put the tool list over its budget once `search_tickets` gained `cursor`.
 - The quality benchmark's time limits apply to medians, not p95: one pause on a busy
   machine could fail a p95 over a few dozen samples.
-
-### Changed
-
 - `search_tickets` takes an optional `cursor`. When more in-scope matches exist than fit
   in `limit`, the result carries a `next_cursor`; pass it back with the same `text` for
   the next page. A cursor is bound to the user and the search text and expires after
@@ -23,8 +20,19 @@ change what tools return.
 - The ServiceNow search orders by `sys_updated_on`, then `sys_id`, and pages with
   `sysparm_offset`.
 
+- `ticket-mcp serve` runs each tool call's state access on its own SQLite connection per
+  thread. The SDK runs tools in worker threads, and one connection cannot hold two
+  transactions at once.
+- Requires `pyjwt[crypto]` and `uvicorn`, for remote mode.
+
 ### Added
 
+- Remote mode: `ticket-mcp serve --http` serves Streamable HTTP (2026-07-28) as an OAuth
+  resource server. Each request's JWT is checked against the issuer's keys (asymmetric
+  algorithms only; issuer, expiry and an audience equal to the server's URL required),
+  and its `sub` is matched to a user's new `subject` in the scope file. Writing needs the
+  `tickets:write` scope, asked for with a 403 step-up challenge. Host and Origin are
+  checked on every request. See "Remote mode" in the README.
 - `python -m evals quality` (`make quality`, `make quality-full`): a benchmark of speed,
   chunking, scale and accuracy through a real MCP client, against limits in
   `evals/quality.toml`.

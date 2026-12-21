@@ -29,6 +29,9 @@ dependencies = [
   # inside its budget (tests/test_context.py).
   "mcp>=2.4,<3",
   "httpx>=0.27",
+  # Remote mode: JWT access tokens signed with RSA or elliptic-curve keys.
+  "pyjwt[crypto]>=2.10",
+  "uvicorn>=0.30",
 ]
 
 [project.optional-dependencies]

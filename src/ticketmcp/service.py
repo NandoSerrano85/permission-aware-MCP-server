@@ -78,6 +78,7 @@ class TicketService:
         session: str | None = None,
         enabled_tools: frozenset[str] | None = None,
         read_only: bool = False,
+        token_check: Callable[[str], str | None] | None = None,
     ) -> None:
         self._backend = backend
         self._policy = policy
@@ -89,6 +90,9 @@ class TicketService:
         # Set when the server starts. They can narrow the scope file, never widen it.
         self._enabled_tools = enabled_tools
         self._read_only = read_only
+        # In remote mode: why the current request's access token may not call a tool
+        # (a missing scope), or None. Checked on every call, as tokens differ per request.
+        self._token_check = token_check
 
     # --- shared plumbing ---------------------------------------------------------
 
@@ -136,7 +140,11 @@ class TicketService:
                 tool, arguments, "rate limit reached; try again in a minute", "rate limit exceeded"
             )
         self._calls.append(now)
-        reason = self._switched_off(tool) or self._policy.check_tool(self._user, tool)
+        reason = (
+            self._switched_off(tool)
+            or self._policy.check_tool(self._user, tool)
+            or (self._token_check(tool) if self._token_check is not None else None)
+        )
         if reason:
             raise self._deny(tool, arguments, f"not permitted: {reason}", reason)
 
@@ -173,8 +181,15 @@ class TicketService:
             "unexpected error; see the server log",
         )
 
+    def record_refusal(self, tool: str, reason: str) -> None:
+        """Audit a call refused before its body was read, such as a step-up challenge."""
+        self._audit(_tool_name(tool), {}, "denied", reason)
+
     def may_use(self, tool: str) -> bool:
-        """Whether to offer a tool to this user. Every call is still checked and audited."""
+        """Whether to offer a tool to this user. Every call is still checked and audited.
+
+        A token's scopes are not considered: a tool the user's scope allows is listed even
+        when the current token lacks its scope, so that calling it can ask for the scope."""
         return (
             self._switched_off(tool) is None and self._policy.check_tool(self._user, tool) is None
         )

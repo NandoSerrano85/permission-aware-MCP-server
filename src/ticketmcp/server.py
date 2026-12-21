@@ -57,17 +57,21 @@ class _ScopedServer(MCPServer):
     it and writes the attempt to the audit log. Hiding a tool is not the control.
     """
 
-    def __init__(self, service: TicketService) -> None:
+    def __init__(self, service: Callable[[], TicketService], **options: Any) -> None:
         super().__init__(
             "ticket-mcp",
             version=__version__,
             instructions=INSTRUCTIONS,
             cache_hints={"tools/list": _TOOL_LIST_CACHE},
+            **options,
         )
+        # The service of whoever sent the current request: always the same one over
+        # stdio, chosen by the access token in remote mode.
         self._service = service
 
     async def list_tools(self) -> list[Tool]:
-        return [tool for tool in await super().list_tools() if self._service.may_use(tool.name)]
+        service = self._service()
+        return [tool for tool in await super().list_tools() if service.may_use(tool.name)]
 
     async def call_tool(
         self, name: str, arguments: dict[str, Any], context: Context[Any, Any] | None = None
@@ -80,7 +84,7 @@ class _ScopedServer(MCPServer):
         try:
             return await super().call_tool(name, arguments, context)
         except UnexpectedToolError:
-            self._service.record_crash(name, arguments)
+            self._service().record_crash(name, arguments)
             raise
         except ToolError as exc:
             if isinstance(exc.__cause__, ValidationError):
@@ -92,7 +96,7 @@ class _ScopedServer(MCPServer):
             else:
                 raise
             try:
-                self._service.reject(name, arguments, reason)
+                self._service().reject(name, arguments, reason)
             except Denied as denied:
                 raise ToolError(str(denied)) from None
             raise
@@ -150,9 +154,13 @@ def _canonical_tool(tool: dict[str, Any]) -> dict[str, Any]:
     return tool
 
 
-def build_server(service: TicketService) -> MCPServer:
-    """Create the server for one user's service."""
-    server = _ScopedServer(service)
+def build_server(service: TicketService | Callable[[], TicketService], **options: Any) -> MCPServer:
+    """Create the server for one user's service, or, in remote mode, for a function that
+    returns the current request's. ``options`` go to the SDK's ``MCPServer``."""
+    current: Callable[[], TicketService] = (
+        (lambda: service) if isinstance(service, TicketService) else service
+    )
+    server = _ScopedServer(current, **options)
 
     def run(call: Any) -> str:
         try:
@@ -162,7 +170,7 @@ def build_server(service: TicketService) -> MCPServer:
 
     def refuse(arguments: dict[str, Any], reason: str) -> NoReturn:
         try:
-            denied = service.reject("update_ticket", arguments, reason)
+            denied = current().reject("update_ticket", arguments, reason)
         except Denied as exc:
             denied = exc
         raise ToolError(str(denied))
@@ -184,17 +192,17 @@ def build_server(service: TicketService) -> MCPServer:
         (1 to 20) summaries of tickets you are allowed to see. Use get_ticket for a
         ticket's description. If the result has `next_cursor`, pass it as `cursor`
         with the same `text` for the next page."""
-        return run(lambda: service.search_tickets(text, limit, cursor))
+        return run(lambda: current().search_tickets(text, limit, cursor))
 
     @tool(title="Read a ticket", annotations=_READ, structured_output=False)
     def get_ticket(number: str) -> str:
         """Read one ticket, with its description, by its number, for example INC0010001."""
-        return run(lambda: service.get_ticket(number))
+        return run(lambda: current().get_ticket(number))
 
     @tool(title="Search knowledge articles", annotations=_READ, structured_output=False)
     def search_knowledge(text: str, limit: int = 5) -> str:
         """Search published knowledge articles by words in the title."""
-        return run(lambda: service.search_knowledge(text, limit))
+        return run(lambda: current().search_knowledge(text, limit))
 
     @tool(title="Propose or apply a ticket change", annotations=_WRITE, structured_output=False)
     def update_ticket(
@@ -219,12 +227,12 @@ def build_server(service: TicketService) -> MCPServer:
                     {"mode": mode, "work_note": work_note, "state": state},
                     "a dry run needs a ticket number",
                 )
-            return run(lambda: service.preview_change(number, work_note, state))
+            return run(lambda: current().preview_change(number, work_note, state))
         if change_id is None or approval_token is None:
             refuse(
                 {"mode": mode, "change_id": change_id},
                 "a commit needs change_id and approval_token",
             )
-        return run(lambda: service.commit_change(change_id, approval_token))
+        return run(lambda: current().commit_change(change_id, approval_token))
 
     return server

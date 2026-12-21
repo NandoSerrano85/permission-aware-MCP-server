@@ -38,10 +38,19 @@ def test_generated_data_is_repeatable_and_has_every_kind_of_ticket() -> None:
     assert {t.assignment_group for t in one.tickets} == set(quality.GROUPS)
 
 
-def test_the_quick_benchmark_passes_its_limits() -> None:
+def test_the_quick_benchmark_passes_its_correctness_limits() -> None:
+    """Every limit except time. Time is gated by the `quality` CI job, which runs the
+    benchmark on its own. Here it runs under coverage, beside three other test jobs on a
+    shared runner, where SQLite writers waiting on one lock can back off for 100 ms at a
+    time; one such run measured a 130 ms median and failed an unrelated change."""
     report = quality.run_quality("quick")
-    failing = [(c.name, c.value, c.limit) for c in report.checks if not c.passed]
+    failing = [
+        (c.name, c.value, c.limit)
+        for c in report.checks
+        if not c.passed and not c.name.endswith("_ms")
+    ]
     assert not failing
+    assert any(c.name.endswith("_ms") for c in report.checks), "time is still measured"
     assert report.results["accuracy"]["out_of_scope_leaks"] == 0
     assert report.results["scale"]["audit_complete_under_load"]
 
