@@ -3,51 +3,154 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Approve a ticket change</title>
+<meta name="color-scheme" content="light dark">
+<title>Operator console · ticket-mcp</title>
 <link rel="stylesheet" href="/approve/app.css">
-<script src="/approve/app.js" defer></script>
+<script type="module" src="/approve/app.js"></script>
 </head>
 <body>
-<main>
-  <h1>Approve a ticket change</h1>
-  <p class="lede">An AI agent proposed a change to a ticket. Nothing is written until enough operators approve exactly this change.</p>
+<svg class="sprite" aria-hidden="true" focusable="false">
+  <symbol id="i-back" viewBox="0 0 16 16"><path d="M10 3 5 8l5 5"/></symbol>
+  <symbol id="i-check" viewBox="0 0 16 16"><path d="m3.5 8.5 3 3 6-7"/></symbol>
+  <symbol id="i-alert" viewBox="0 0 16 16"><path d="M8 2 1.5 13.5h13Z"/><path d="M8 6.5v3.2M8 11.6v.1"/></symbol>
+  <symbol id="i-stop" viewBox="0 0 16 16"><circle cx="8" cy="8" r="6"/><path d="m5.6 5.6 4.8 4.8"/></symbol>
+  <symbol id="i-pause" viewBox="0 0 16 16"><circle cx="8" cy="8" r="6"/><path d="M6.5 5.8v4.4M9.5 5.8v4.4"/></symbol>
+  <symbol id="i-error" viewBox="0 0 16 16"><circle cx="8" cy="8" r="6"/><path d="M8 4.8v3.6M8 10.9v.1"/></symbol>
+  <symbol id="i-dot" viewBox="0 0 16 16"><circle cx="8" cy="8" r="3"/></symbol>
+  <symbol id="i-ring" viewBox="0 0 16 16"><circle cx="8" cy="8" r="5"/></symbol>
+  <symbol id="i-clock" viewBox="0 0 16 16"><circle cx="8" cy="8" r="6"/><path d="M8 4.8V8l2.2 1.5"/></symbol>
+  <symbol id="i-copy" viewBox="0 0 16 16"><rect x="5" y="5" width="8.5" height="8.5" rx="1.5"/><path d="M3 10.5V3.8A1.3 1.3 0 0 1 4.3 2.5H10"/></symbol>
+  <symbol id="i-lock" viewBox="0 0 16 16"><rect x="3" y="7" width="10" height="7" rx="1.5"/><path d="M5.5 7V5a2.5 2.5 0 0 1 5 0v2"/></symbol>
+</svg>
 
-  <section id="signin" hidden>
-    <p>Sign in with your organization's account to review changes.</p>
-    <button id="signin-button" type="button">Sign in</button>
+<header class="bar">
+  <a class="brand" href="/approve" id="brand">
+    <span class="brand-name">ticket-mcp</span>
+    <span class="brand-sub">Operator console</span>
+  </a>
+  <div class="you" id="you" hidden>
+    <span>Signed in as <strong id="you-name"></strong></span>
+    <button type="button" class="link" id="signout-button">Sign out</button>
+  </div>
+</header>
+
+<p class="banner" id="message" role="alert" hidden></p>
+
+<main id="main">
+
+  <!-- Sign in -->
+  <section class="view view-signin" id="view-signin" hidden aria-labelledby="signin-title">
+    <h1 id="signin-title">Approve the changes agents propose to tickets</h1>
+    <p class="lede">An agent can propose a change to a ticket, but nothing is written until enough operators approve exactly what will be written.</p>
+    <p class="signin-change" id="signin-change" hidden>After you sign in you'll see change <code id="signin-change-id"></code>.</p>
+    <button type="button" class="primary" id="signin-button">Sign in with your organization</button>
+
+    <h2 class="steps-title">How approving works</h2>
+    <ol class="steps">
+      <li><strong>Sign in.</strong> Use your organization's account. Only operators listed on this server can approve.</li>
+      <li><strong>Read the change.</strong> You see the stored change exactly as it will be written, not the agent's summary of it.</li>
+      <li><strong>Approve it.</strong> High-risk changes need more than one operator, and never the person who asked.</li>
+      <li><strong>Hand over the token.</strong> If your approval completes the change, you get a one-time token. Give it to the person who asked; it works once, for that change only.</li>
+    </ol>
   </section>
 
-  <section id="lookup" hidden>
-    <p class="who" id="who"></p>
-    <label for="change-id">Change id</label>
-    <div class="row">
-      <input id="change-id" autocomplete="off" spellcheck="false" placeholder="chg_…">
-      <button id="lookup-button" type="button">Show the change</button>
-    </div>
-  </section>
-
-  <section id="change" hidden>
-    <dl class="facts">
-      <dt>Status</dt><dd id="status"></dd>
-      <dt>Risk</dt><dd id="risk"></dd>
-      <dt>Approved by</dt><dd id="approved-by"></dd>
-      <dt>Expires in</dt><dd id="expires"></dd>
+  <!-- Dashboard -->
+  <section class="view view-dashboard" id="view-dashboard" hidden>
+    <dl class="instrument" id="instrument" aria-label="Server status">
+      <div><dt>Mode</dt><dd id="st-mode"></dd></div>
+      <div><dt>Automatic approval</dt><dd id="st-auto"></dd></div>
+      <div><dt>Waiting</dt><dd id="st-waiting"></dd></div>
+      <div><dt>Updated</dt><dd id="st-updated"></dd></div>
     </dl>
-    <p class="hint">Exactly what will be written. Characters that do not print are shown escaped.</p>
-    <pre id="screen"></pre>
-    <button id="approve-button" type="button">Approve exactly this change</button>
+
+    <section class="block" aria-labelledby="queue-title">
+      <div class="block-head">
+        <h1 id="queue-title">Waiting for approval</h1>
+        <p class="summary" id="queue-summary"></p>
+      </div>
+      <div class="frame-head" aria-hidden="true">
+        <span>No.</span><span>Ticket and change</span><span>Asked by</span><span>Risk</span><span>Approvals</span><span>Waiting</span><span>Expires in</span>
+      </div>
+      <ol class="frame" id="queue"></ol>
+      <p class="empty" id="queue-empty" hidden>Nothing is waiting. Changes appear here as agents propose them; this page checks again every 30 seconds.</p>
+      <form class="open-by-id" id="open-form" novalidate>
+        <label for="change-id">Open a change by its id</label>
+        <div class="field-row">
+          <input id="change-id" name="change-id" autocomplete="off" spellcheck="false" autocapitalize="off" placeholder="chg_…" aria-describedby="change-id-error">
+          <button type="submit" class="secondary">Open</button>
+        </div>
+        <p class="field-error" id="change-id-error" hidden></p>
+      </form>
+    </section>
+
+    <section class="block" aria-labelledby="activity-title">
+      <div class="block-head">
+        <h2 id="activity-title">Activity</h2>
+        <fieldset class="range" id="range">
+          <legend class="sr-only">Time range</legend>
+          <input type="radio" name="range" id="range-24h" value="24h"><label for="range-24h">24 hours</label>
+          <input type="radio" name="range" id="range-7d" value="7d" checked><label for="range-7d">7 days</label>
+          <input type="radio" name="range" id="range-30d" value="30d"><label for="range-30d">30 days</label>
+        </fieldset>
+      </div>
+      <div class="charts" id="charts"></div>
+    </section>
+
+    <section class="block" aria-labelledby="limits-title">
+      <div class="block-head">
+        <h2 id="limits-title">Rate limits this minute</h2>
+        <p class="summary" id="limits-summary"></p>
+      </div>
+      <p class="help">Each bar counts one user's tool calls in the current minute, out of the limit at its right end. A user at the limit waits for the next minute.</p>
+      <ul class="meters" id="meters"></ul>
+      <ul class="holds" id="holds"></ul>
+    </section>
   </section>
 
-  <section id="result" hidden>
-    <p id="result-text"></p>
-    <div id="token-box" hidden>
-      <code id="token"></code>
-      <button id="copy-button" type="button">Copy</button>
-      <p class="hint" id="token-hint"></p>
+  <!-- One change -->
+  <section class="view view-change" id="view-change" hidden aria-labelledby="change-title">
+    <a class="back" href="/approve" id="back-link"><svg class="icon" aria-hidden="true"><use href="#i-back"/></svg>Waiting for approval</a>
+    <h1 id="change-title"></h1>
+    <p class="change-id"><span>Change</span> <code id="change-id-text"></code></p>
+
+    <ol class="route" id="route" aria-label="Approval route"></ol>
+
+    <p class="risk-line" id="risk-line"></p>
+
+    <dl class="facts">
+      <div><dt>Asked by</dt><dd id="f-requested"></dd></div>
+      <div><dt>Status</dt><dd id="f-status"></dd></div>
+      <div><dt>Approved by</dt><dd id="f-approved"></dd></div>
+      <div><dt>Expires</dt><dd id="f-expires"></dd></div>
+    </dl>
+
+    <h2 class="screen-title">Exactly what will be written</h2>
+    <p class="help">This is the stored change, not the agent's description of it. Characters that don't print are shown escaped, so nothing is hidden.</p>
+    <pre class="screen" id="screen" tabindex="0" aria-label="The change as it will be written"></pre>
+
+    <div class="decide" id="decide">
+      <button type="button" class="primary" id="approve-button">Approve change</button>
+      <p class="help" id="decide-help"></p>
+      <p class="field-error" id="approve-error" role="alert" hidden></p>
     </div>
+
+    <p class="notice" id="recorded" hidden></p>
+
+    <section class="token" id="token-panel" hidden aria-labelledby="token-title">
+      <h2 id="token-title">One-time token</h2>
+      <p id="token-text"></p>
+      <div class="token-row">
+        <code class="token-value" id="token"></code>
+        <button type="button" class="primary" id="copy-button"><svg class="icon" aria-hidden="true"><use href="#i-copy"/></svg><span id="copy-label">Copy one-time token</span></button>
+      </div>
+      <p class="help copy-note" id="copy-note" role="status" hidden></p>
+      <p class="warn"><svg class="icon" aria-hidden="true"><use href="#i-alert"/></svg>It is shown once, only here. Copy it before you leave this page.</p>
+    </section>
   </section>
 
-  <p id="message" role="alert"></p>
 </main>
+
+<div class="tooltip" id="tooltip" role="tooltip" hidden></div>
+<p class="sr-only" id="live" aria-live="polite"></p>
 </body>
 </html>

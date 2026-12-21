@@ -49,6 +49,7 @@ CREATE TABLE IF NOT EXISTS rate_windows (
 );
 CREATE INDEX IF NOT EXISTS rate_windows_start ON rate_windows (window_start);
 CREATE TABLE IF NOT EXISTS holds (key TEXT PRIMARY KEY, until REAL NOT NULL);
+CREATE INDEX IF NOT EXISTS audit_at ON audit (at);
 """
 # Version 0: no recorded head. Version 1: the head. Version 2: a commit's outcome.
 # Version 3: a change's risk and how many approvals it needs.
@@ -167,24 +168,7 @@ class SqliteState:
         ).fetchone()
         if row is None:
             return None
-        return PendingChange(
-            change_id=row[0],
-            user=row[1],
-            ticket_number=row[2],
-            ticket_sys_id=row[3],
-            ticket_version=row[4],
-            change=Change(work_note=row[5], state=row[6]),
-            fingerprint=row[7],
-            created_at=row[8],
-            expires_at=row[9],
-            token_hash=row[10],
-            token_expires_at=row[11],
-            approved_by=row[12],
-            used_at=row[13],
-            outcome=row[14],
-            risk=row[15] or "normal",
-            approvals_needed=row[16] or 1,
-        )
+        return _pending(row)
 
     def purge_pending(self, expired_before: float) -> int:
         """Delete pending changes that expired before the given time."""
@@ -317,6 +301,29 @@ class SqliteState:
         row = self._db.execute("SELECT until FROM holds WHERE key = ?", (key,)).fetchone()
         return float(row[0]) if row else None
 
+    def open_changes(self, now: float) -> list[PendingChange]:
+        rows = self._db.execute(
+            f"SELECT {_PENDING_COLUMNS} FROM pending "  # noqa: S608
+            "WHERE used_at IS NULL AND expires_at > ? ORDER BY created_at",
+            (now,),
+        ).fetchall()
+        return [_pending(row) for row in rows]
+
+    def audit_counts(self, since: float, bucket_seconds: int) -> list[tuple[float, str, str, int]]:
+        rows = self._db.execute(
+            "SELECT ? + CAST((at - ?) / ? AS INTEGER) * ? AS bucket, tool, outcome, count(*) "
+            "FROM audit WHERE at >= ? "
+            "GROUP BY bucket, tool, outcome ORDER BY bucket, tool, outcome",
+            (since, since, bucket_seconds, bucket_seconds, since),
+        ).fetchall()
+        return [(float(b), str(t), str(o), int(c)) for b, t, o, c in rows]
+
+    def call_counts(self, window_start: float) -> dict[str, int]:
+        rows = self._db.execute(
+            "SELECT key, calls FROM rate_windows WHERE window_start = ?", (window_start,)
+        ).fetchall()
+        return {str(key): int(calls) for key, calls in rows}
+
     def append_audit(
         self,
         at: float,
@@ -365,6 +372,27 @@ class SqliteState:
     def audit_snapshot(self) -> tuple[list[AuditEntry], AuditHead | None]:
         with self._transaction():
             return self.audit_entries(), self._head()
+
+
+def _pending(row: Any) -> PendingChange:
+    return PendingChange(
+        change_id=row[0],
+        user=row[1],
+        ticket_number=row[2],
+        ticket_sys_id=row[3],
+        ticket_version=row[4],
+        change=Change(work_note=row[5], state=row[6]),
+        fingerprint=row[7],
+        created_at=row[8],
+        expires_at=row[9],
+        token_hash=row[10],
+        token_expires_at=row[11],
+        approved_by=row[12],
+        used_at=row[13],
+        outcome=row[14],
+        risk=row[15] or "normal",
+        approvals_needed=row[16] or 1,
+    )
 
 
 class PerThreadState:

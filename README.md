@@ -209,6 +209,17 @@ subject = "00u-carol-5b1e"   # the operator's `sub`
 may_approve = true
 ```
 
+Opened without a change id, `/approve` is the operators' console. It shows the server's
+mode and whether automatic approval is on, the changes waiting for approval (riskiest
+and oldest first, with each one's approvals so far and when it expires), tool-call
+outcomes and approvals over the last 24 hours, 7 days or 30 days, and each user's calls
+against the rate limit in the current minute. Every chart has a one-line summary and
+the same numbers as a table, and works from the keyboard. Its data comes from
+`/approve/api/overview`, which needs the same operator sign-in and never holds a note, a
+token or a fingerprint. Light and dark follow the operating system. The colours and type
+stacks are set in one block at the top of `approval_assets/app.css`; a self-hosted brand
+typeface also needs `font-src 'self'` added to the page's Content Security Policy.
+
 #### Approving in Slack
 
 In remote mode the server can post each change that awaits approval to a Slack channel,

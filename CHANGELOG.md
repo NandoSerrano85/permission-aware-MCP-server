@@ -7,6 +7,16 @@ change what tools return.
 
 ### Added
 
+- An operators' console at `/approve`, in remote mode. Operators see the queue of
+  changes waiting for approval, tool-call outcomes and approvals over the last 24 hours,
+  7 days or 30 days, and each user's calls against the rate limit, from a new read-only
+  `/approve/api/overview` that needs the same operator sign-in and never holds a note, a
+  token or a fingerprint. The approval page is redesigned around the change exactly as it
+  will be written and a route showing each approval, the token and the write; the token
+  has a copy button and the page warns before it is lost. Charts are hand-drawn SVG with
+  a text summary, a table and keyboard reading; light and dark follow the system.
+- PostgreSQL schema version 5: an index on the audit log's time, for the dashboard. Run
+  `ticket-mcp state migrate`.
 - OpenTelemetry tracing, off by default: `TICKET_MCP_TRACING=otlp` or `console`, with the
   `otel` extra. Spans for each HTTP request, MCP request, ServiceNow request, approval
   and Slack call. They name the audit entries a call wrote, and never hold arguments,

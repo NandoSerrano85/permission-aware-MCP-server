@@ -151,6 +151,22 @@ class StateStore(Protocol):
         """When the hold on ``key`` ends, or ``None`` if it was never held."""
         ...
 
+    def open_changes(self, now: float) -> Sequence[PendingChange]:
+        """Changes neither committed nor expired, oldest first: the operators' queue."""
+        ...
+
+    def audit_counts(
+        self, since: float, bucket_seconds: int
+    ) -> Sequence[tuple[float, str, str, int]]:
+        """Audit entries at or after ``since``, counted by time bucket, tool and outcome:
+        ``(bucket start, tool, outcome, count)``, oldest bucket first. Buckets are
+        ``bucket_seconds`` long and the first starts at ``since``."""
+        ...
+
+    def call_counts(self, window_start: float) -> dict[str, int]:
+        """Each rate-limit key's calls in the window that starts at ``window_start``."""
+        ...
+
     def append_audit(
         self,
         at: float,

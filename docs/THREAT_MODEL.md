@@ -90,6 +90,9 @@ disappears.
 | E | Another site makes the operator's browser approve (CSRF) | No cookies or session: every call carries a bearer token the other site cannot read (C22) |
 | I | Script injected through a ticket note reads the token | Text is set with `textContent` only; CSP allows scripts from the server alone and no inline script; the access token stays in memory (C22, C06) |
 | I | The approval token or the sign-in code leaks through caches, history or referrers | API answers are `no-store`; the code and state leave the address bar at once; `Referrer-Policy: no-referrer` (C22) |
+| I | The dashboard shows a note, a token or a fingerprint to every operator | `/approve/api/overview` holds counts, change ids, ticket numbers, risk, names and times only; a change's text is shown on its own page, as before (C25) |
+| S | Someone who is not an operator reads the dashboard | The same check as approving: a token with `tickets:approve` whose subject is an operator (C25) |
+| I | The dashboard is kept in a shared browser's cache | Its answers are `no-store`, and the page keeps them in memory only (C25) |
 
 **5b. Slack → server (`/slack/actions`, remote mode).** Anyone who can reach the port, and anyone in the Slack workspace.
 

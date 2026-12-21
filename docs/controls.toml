@@ -369,3 +369,17 @@ evidence = [
   "tests/test_tracing.py::test_an_exception_is_recorded_by_its_type_never_its_message",
   "tests/test_tracing.py::test_a_tool_call_is_one_server_span_that_names_its_audit_entry",
 ]
+
+[[control]]
+id = "C25"
+threat = "An operators' dashboard, readable by every operator, carries ticket text, work notes, approval tokens or fingerprints, is cached by the browser, or is readable by someone who is not an operator."
+control = "The dashboard's data comes from one read-only endpoint behind the approval page's operator check (a bearer token with tickets:approve whose subject is a scope-file user with may_approve). It holds counts by outcome, the queue's change ids, ticket numbers, risk, names and times, and the rate-limit counts: never a note, a token or a fingerprint. Answers are no-store, and the page draws them with textContent and SVG under the same Content Security Policy, with no inline style."
+owasp_mcp = ["MCP07", "MCP10"]
+owasp_asi = ["ASI03"]
+cosai = ["T1", "T5"]
+evidence = [
+  "tests/test_dashboard.py::test_it_never_carries_a_note_or_a_token",
+  "tests/test_dashboard.py::test_only_signed_in_operators_see_it",
+  "tests/test_dashboard.py::test_it_is_never_cached",
+  "tests/test_approval_page.py::test_the_page_has_no_inline_script_or_html_injection_sink",
+]
