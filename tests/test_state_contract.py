@@ -208,7 +208,7 @@ def _count_from_process(kind: str, where: str, count: int) -> None:
     opened = _open(kind, where)
     try:
         for _ in range(count):
-            opened.count_call("user:alice", 600.0, 0.0)
+            opened.count_calls([("user:alice", 10_000)], 600.0, 0.0)
     finally:
         opened.close()
 
@@ -227,17 +227,26 @@ def test_calls_counted_from_many_processes_are_counted_exactly(
     for worker in workers:
         worker.join(timeout=60)
         assert worker.exitcode == 0
-    assert store.count_call("user:alice", 600.0, 0.0) == 101
+    assert store.count_calls([("user:alice", 10_000)], 600.0, 0.0) == [101]
 
 
 def test_call_counts_are_per_key_and_per_window_and_old_windows_go(store: StateStore) -> None:
-    assert store.count_call("user:alice", 0.0, 0.0) == 1
-    assert store.count_call("user:alice", 0.0, 0.0) == 2
-    assert store.count_call("user:bob", 0.0, 0.0) == 1
-    assert store.count_call("user:alice", 60.0, 0.0) == 1, "a new window starts at one"
-    # Forgetting windows before 60 removes the first; counting in it starts again.
-    assert store.count_call("user:alice", 60.0, 60.0) == 2
-    assert store.count_call("user:alice", 0.0, 0.0) == 1
+    many = 10_000
+    assert store.count_calls([("user:alice", many)], 0.0, 0.0) == [1]
+    assert store.count_calls([("user:alice", many)], 0.0, 0.0) == [2]
+    assert store.count_calls([("user:bob", many)], 0.0, 0.0) == [1]
+    assert store.count_calls([("user:alice", many)], 60.0, 0.0) == [1], "a new window at one"
+    # A new window forgets the windows before 60; counting in the first starts again.
+    assert store.count_calls([("user:bob", many)], 60.0, 60.0) == [1]
+    assert store.count_calls([("user:alice", many)], 0.0, 0.0) == [1]
+
+
+def test_counting_stops_at_the_first_key_over_its_limit(store: StateStore) -> None:
+    keys = [("user:alice", 2), ("all-users", 100)]
+    assert store.count_calls(keys, 0.0, 0.0) == [1, 1]
+    assert store.count_calls(keys, 0.0, 0.0) == [2, 2]
+    assert store.count_calls(keys, 0.0, 0.0) == [3], "over its own limit: everyone's is spared"
+    assert store.count_calls([("all-users", 100)], 0.0, 0.0) == [3]
 
 
 def test_a_hold_keeps_the_later_time(store: StateStore) -> None:
@@ -334,7 +343,7 @@ def test_the_server_role_has_only_its_grants(pg_schema: str) -> None:
             limited.add_pending(_pending())
             assert limited.mark_used("chg_1", 2.0)
             assert limited.record_outcome("chg_1", '{"result":{}}')
-            assert limited.count_call("user:alice", 0.0, 0.0) == 1
+            assert limited.count_calls([("user:alice", 5)], 0.0, 0.0) == [1]
             limited.hold("account:shared", 5.0)
             assert limited.held_until("account:shared") == 5.0
             limited.set_mode("paused")

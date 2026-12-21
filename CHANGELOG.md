@@ -14,6 +14,10 @@ change what tools return.
   person's own in per-user mode) until its `Retry-After`, between one second and ten
   minutes. Calls on a held account are refused without being sent. A write turned away
   with a 429 is reported as not written and is not read back.
+- SQLite state uses write-ahead logging (`journal_mode=WAL`, `synchronous=FULL`): one
+  sync per commit instead of several, and readers in other processes no longer wait for a
+  writer. The `-wal` and `-shm` files beside it are owner-only like the file. Keep it on a
+  local disk; across hosts, use PostgreSQL state.
 - PostgreSQL state is at schema version 3. Run `ticket-mcp state migrate --grant-to
   <role>` before starting this version, so the server role can use the two new tables.
 

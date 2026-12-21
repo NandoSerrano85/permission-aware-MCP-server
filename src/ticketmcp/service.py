@@ -193,14 +193,24 @@ class TicketService:
         wait = math.ceil(window + RATE_WINDOW_SECONDS - now)
         forget = window - RATE_WINDOW_SECONDS
         limits = self._policy.limits
-        if self._state.count_call(f"user:{self._user}", window, forget) > limits.calls_per_minute:
+        # One transaction for both counts. A user over their own limit stops the count
+        # there, so they do not use up everyone else's.
+        counts = self._state.count_calls(
+            [
+                (f"user:{self._user}", limits.calls_per_minute),
+                ("all-users", limits.all_users_calls_per_minute),
+            ],
+            window,
+            forget,
+        )
+        if counts[0] > limits.calls_per_minute:
             raise self._deny(
                 tool,
                 arguments,
                 f"rate limit reached; try again in {wait} seconds",
                 "rate limit exceeded",
             )
-        if self._state.count_call("all-users", window, forget) > limits.all_users_calls_per_minute:
+        if counts[1] > limits.all_users_calls_per_minute:
             raise self._deny(
                 tool,
                 arguments,

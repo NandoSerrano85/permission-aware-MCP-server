@@ -287,17 +287,25 @@ class PostgresState:
 
     # --- rate limits --------------------------------------------------------------------
 
-    def count_call(self, key: str, window_start: float, forget_before: float) -> int:
-        """Count one call. The upsert is atomic: concurrent calls never lose a count."""
+    def count_calls(
+        self, keys: Sequence[tuple[str, int]], window_start: float, forget_before: float
+    ) -> list[int]:
+        """Count one call. Each upsert is atomic: concurrent calls never lose a count."""
+        counts: list[int] = []
         with self._transaction() as conn:
-            conn.execute("DELETE FROM rate_windows WHERE window_start < %s", (forget_before,))
-            row = conn.execute(
-                "INSERT INTO rate_windows VALUES (%s, %s, 1) "
-                "ON CONFLICT (key, window_start) DO UPDATE "
-                "SET calls = rate_windows.calls + 1 RETURNING calls",
-                (key, window_start),
-            ).fetchone()
-        return int(row[0])
+            for key, limit in keys:
+                row = conn.execute(
+                    "INSERT INTO rate_windows VALUES (%s, %s, 1) "
+                    "ON CONFLICT (key, window_start) DO UPDATE "
+                    "SET calls = rate_windows.calls + 1 RETURNING calls",
+                    (key, window_start),
+                ).fetchone()
+                counts.append(int(row[0]))
+                if counts[-1] > limit:
+                    break
+            if 1 in counts:
+                conn.execute("DELETE FROM rate_windows WHERE window_start < %s", (forget_before,))
+        return counts
 
     def hold(self, key: str, until: float) -> None:
         with self._pool.connection() as conn:

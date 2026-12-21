@@ -10,7 +10,7 @@ from __future__ import annotations
 import os
 import sqlite3
 import threading
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
@@ -65,6 +65,12 @@ class SqliteState:
         os.close(os.open(path, os.O_CREAT | os.O_RDWR, 0o600))
         # isolation_level=None: transactions are opened explicitly with BEGIN IMMEDIATE.
         self._db = sqlite3.connect(path, timeout=10, isolation_level=None, check_same_thread=False)
+        # Write-ahead logging: one sync per commit instead of several, and readers in other
+        # processes no longer wait for a writer. synchronous=FULL keeps every commit
+        # durable. The -wal and -shm files take the database file's permissions. WAL
+        # needs a local disk; on a network filesystem, use PostgreSQL state instead.
+        self._db.execute("PRAGMA journal_mode = WAL")
+        self._db.execute("PRAGMA synchronous = FULL")
         self._db.executescript(_SCHEMA)
         if self._version() < _VERSION:
             self._upgrade()
@@ -220,20 +226,31 @@ class SqliteState:
         )
         return cursor.rowcount == 1
 
-    def count_call(self, key: str, window_start: float, forget_before: float) -> int:
-        """Count one call. The write lock makes the count exact across processes."""
+    def count_calls(
+        self, keys: Sequence[tuple[str, int]], window_start: float, forget_before: float
+    ) -> list[int]:
+        """Count one call. The write lock makes the counts exact across processes, and one
+        transaction for every key keeps it to one commit per call."""
+        counts: list[int] = []
         with self._transaction():
-            self._db.execute("DELETE FROM rate_windows WHERE window_start < ?", (forget_before,))
-            self._db.execute(
-                "INSERT INTO rate_windows VALUES (?, ?, 1) "
-                "ON CONFLICT (key, window_start) DO UPDATE SET calls = calls + 1",
-                (key, window_start),
-            )
-            row = self._db.execute(
-                "SELECT calls FROM rate_windows WHERE key = ? AND window_start = ?",
-                (key, window_start),
-            ).fetchone()
-        return int(row[0])
+            for key, limit in keys:
+                self._db.execute(
+                    "INSERT INTO rate_windows VALUES (?, ?, 1) "
+                    "ON CONFLICT (key, window_start) DO UPDATE SET calls = calls + 1",
+                    (key, window_start),
+                )
+                row = self._db.execute(
+                    "SELECT calls FROM rate_windows WHERE key = ? AND window_start = ?",
+                    (key, window_start),
+                ).fetchone()
+                counts.append(int(row[0]))
+                if counts[-1] > limit:
+                    break
+            if 1 in counts:
+                self._db.execute(
+                    "DELETE FROM rate_windows WHERE window_start < ?", (forget_before,)
+                )
+        return counts
 
     def hold(self, key: str, until: float) -> None:
         self._db.execute(

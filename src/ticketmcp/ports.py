@@ -107,10 +107,16 @@ class StateStore(Protocol):
         unknown, unclaimed or already has an outcome."""
         ...
 
-    def count_call(self, key: str, window_start: float, forget_before: float) -> int:
-        """Count one call under ``key`` in the window that starts at ``window_start``, and
-        return the window's count, this call included. Atomic across every process that
-        shares the store. Windows that started before ``forget_before`` are deleted."""
+    def count_calls(
+        self, keys: Sequence[tuple[str, int]], window_start: float, forget_before: float
+    ) -> list[int]:
+        """Count one call under each ``(key, limit)`` in turn, in the window that starts
+        at ``window_start``, and return each window's count, this call included.
+
+        Counting stops at the first key whose count goes over its limit: the keys after it
+        are not counted, and the list is shorter. One transaction, atomic across every
+        process that shares the store. When a new window starts, windows that started
+        before ``forget_before`` are deleted."""
         ...
 
     def hold(self, key: str, until: float) -> None:
