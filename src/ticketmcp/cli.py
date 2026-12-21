@@ -36,6 +36,11 @@ instead of TICKET_MCP_USER, and needs:
     TICKET_MCP_APPROVAL_CONNECT_ORIGINS  comma-separated origins the page may call besides
                          the issuer's, if the token endpoint is on another host
 
+Tracing (OpenTelemetry; needs pip install 'ticketmcp[otel]'):
+
+    TICKET_MCP_TRACING         off (default), otlp, or console (spans on standard error)
+    OTEL_EXPORTER_OTLP_ENDPOINT  and the other standard OTEL_* variables, for otlp
+
 Slack approvals (remote mode only; set all four or none):
 
     SLACK_BOT_TOKEN            the Slack app's bot token (chat:write)
@@ -65,6 +70,7 @@ from typing import cast
 
 import uvicorn
 
+from ticketmcp import telemetry
 from ticketmcp.adapters.fake_backend import FakeBackend
 from ticketmcp.adapters.servicenow import ServiceNowBackend
 from ticketmcp.adapters.servicenow_auth import PerUserServiceNow, load_signing_key
@@ -308,8 +314,17 @@ def slack_settings() -> SlackSettings | None:
 
 
 def _cmd_serve(args: argparse.Namespace) -> int:
-    if args.http:
-        return _serve_http(args)
+    try:
+        stop_tracing = telemetry.setup_from_environment()
+    except telemetry.TelemetryConfigError as exc:
+        raise CliError(str(exc)) from None
+    try:
+        return _serve_http(args) if args.http else _serve_stdio()
+    finally:
+        stop_tracing()
+
+
+def _serve_stdio() -> int:
     if slack_settings() is not None:
         raise CliError(
             "Slack approvals need remote mode (serve --http), where Slack can reach the server"

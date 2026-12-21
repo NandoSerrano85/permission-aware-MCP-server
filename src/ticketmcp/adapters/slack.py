@@ -17,7 +17,9 @@ from typing import Any
 from urllib.parse import urlsplit
 
 import httpx
+from opentelemetry.trace import SpanKind
 
+from ticketmcp import telemetry
 from ticketmcp.domain.models import PendingChange
 from ticketmcp.domain.risk import HIGH
 from ticketmcp.domain.sanitize import visible
@@ -171,15 +173,19 @@ class SlackClient:
         Raises:
             SlackError: if Slack cannot be reached or refuses it.
         """
-        try:
-            response = self._http.post(
-                API_URL,
-                json={"channel": channel, "unfurl_links": False, **message},
-                headers={"authorization": f"Bearer {self._token}"},
-            )
-            body = response.json()
-        except (httpx.HTTPError, ValueError) as exc:
-            raise SlackError(f"could not post to Slack: {type(exc).__name__}") from None
+        with telemetry.span(
+            "Slack chat.postMessage", {"http.request.method": "POST"}, kind=SpanKind.CLIENT
+        ) as span:
+            try:
+                response = self._http.post(
+                    API_URL,
+                    json={"channel": channel, "unfurl_links": False, **message},
+                    headers={"authorization": f"Bearer {self._token}"},
+                )
+                body = response.json()
+            except (httpx.HTTPError, ValueError) as exc:
+                raise SlackError(f"could not post to Slack: {type(exc).__name__}") from None
+            span.set_attribute("http.response.status_code", response.status_code)
         if response.status_code != 200 or not body.get("ok"):
             raise SlackError(
                 f"Slack refused the message: {body.get('error', response.status_code)}"
@@ -196,10 +202,14 @@ class SlackClient:
         url = urlsplit(response_url)
         if url.scheme != "https" or url.hostname != RESPONSE_HOST or url.port is not None:
             raise SlackError("the response URL is not Slack's")
-        try:
-            response = self._http.post(response_url, json=message)
-        except httpx.HTTPError as exc:
-            raise SlackError(f"could not answer in Slack: {type(exc).__name__}") from None
+        with telemetry.span(
+            "Slack response_url", {"http.request.method": "POST"}, kind=SpanKind.CLIENT
+        ) as span:
+            try:
+                response = self._http.post(response_url, json=message)
+            except httpx.HTTPError as exc:
+                raise SlackError(f"could not answer in Slack: {type(exc).__name__}") from None
+            span.set_attribute("http.response.status_code", response.status_code)
         if response.status_code != 200:
             raise SlackError(f"Slack refused the answer: {response.status_code}")
 
@@ -231,10 +241,13 @@ class SlackNotifier:
         self._run = run
 
     def awaiting_approval(self, pending: PendingChange) -> None:
+        trace_context = telemetry.carrier()
+
         def job() -> None:
-            try:
-                self._client.post(self._channel, change_message(pending, []))
-            except SlackError as exc:
-                log.warning("change %s not posted to Slack: %s", pending.change_id, exc)
+            with telemetry.continued(trace_context):
+                try:
+                    self._client.post(self._channel, change_message(pending, []))
+                except SlackError as exc:
+                    log.warning("change %s not posted to Slack: %s", pending.change_id, exc)
 
         self._run(job)

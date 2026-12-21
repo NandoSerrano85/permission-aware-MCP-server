@@ -347,6 +347,31 @@ anyone; the ticket's note says "approved by automatic approval (low risk)", and 
 log records the switch and every change it approved. It never covers a normal or
 high-risk change. Without an `[approvals]` section every change is normal, as before.
 
+### Tracing
+
+The server records OpenTelemetry spans, which go nowhere until you turn them on:
+
+```bash
+pip install 'ticketmcp[otel]'
+export TICKET_MCP_TRACING=otlp                          # or console: spans on standard error
+export OTEL_EXPORTER_OTLP_ENDPOINT=http://collector:4318   # and other standard OTEL_* variables
+```
+
+You get one span for each HTTP request in remote mode (method, route and status). Under
+it is one span for each MCP request, named and shaped like the MCP SDK's own
+(`tools/call get_ticket`). It continues the trace a client sends in `_meta` or a
+`traceparent` header. Below that come a span for each ServiceNow request (method, table,
+status), one for each approval, and one for each call to Slack.
+
+A tool call's span carries the outcome, the risk and change id where there is one, the
+random session id, and an event for each audit entry the call wrote, with its sequence
+number. To learn who did what, read those audit entries; the trace only says which ones.
+
+No span holds arguments, ticket or article text, work notes, approval tokens, user or
+operator names, an exception's message, a URL's query or the ServiceNow address. A tool
+name the server does not have is recorded as `unknown`. A test runs a whole session with
+marker strings in every field and checks that none of them reaches a span.
+
 ### Checking that a write landed
 
 A ticketing system can answer a write with success and not show it (a business rule
@@ -512,6 +537,9 @@ Checked by hand before publishing: the MCP Python SDK is at major version 2, whi
   reach twice a limit. ServiceNow's own rules count per hour; set this server's limits
   below them so its refusals come first.
 - **Pending work notes are stored in clear text** in the state file until an hour after the change expires, then deleted. The audit log never holds them.
+- **Trace ids come from the caller.** A client may pick the trace its calls join, and so
+  scatter its spans across traces of its choosing. The ids carry no data, and the audit
+  log, not the trace, is the record.
 - **Reading is not approved.** A scoped agent can read every ticket in its groups and could be talked into repeating their contents elsewhere, if it has another tool that sends data out. This server has no such tool; the client it is connected to may.
 
 ## What comes next

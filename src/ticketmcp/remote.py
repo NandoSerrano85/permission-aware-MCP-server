@@ -43,12 +43,14 @@ from mcp.server.auth.provider import AccessToken
 from mcp.server.auth.routes import build_resource_metadata_url
 from mcp.server.auth.settings import AuthSettings
 from mcp.server.transport_security import TransportSecuritySettings
+from opentelemetry.trace import SpanKind
 from pydantic import AnyHttpUrl
 from starlette.applications import Starlette
 from starlette.datastructures import Headers
 from starlette.routing import Route
-from starlette.types import ASGIApp, Receive, Scope, Send
+from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
+from ticketmcp import telemetry
 from ticketmcp.adapters.servicenow_auth import PerUserServiceNow
 from ticketmcp.approval_page import ApprovalPage, ApprovalPageConfig
 from ticketmcp.domain.models import WRITE_TOOL
@@ -477,4 +479,51 @@ def build_http_app(
         app.router.routes.extend(page.routes())
     if slack is not None:
         app.router.routes.extend(slack.routes())
+    app.add_middleware(
+        TracedHTTP,
+        routes=frozenset(r.path for r in app.router.routes if isinstance(r, Route)),
+    )
     return app
+
+
+_METHODS = frozenset({"GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"})
+
+
+class TracedHTTP:
+    """A server span for each HTTP request: the method, the route if it is one of the
+    server's own, and the status. Never the query, the headers or the body. A W3C
+    ``traceparent`` header continues the caller's trace."""
+
+    def __init__(self, app: ASGIApp, routes: frozenset[str]) -> None:
+        self._app = app
+        self._routes = routes
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http":
+            await self._app(scope, receive, send)
+            return
+        method = scope["method"] if scope["method"] in _METHODS else "_OTHER"
+        route = scope["path"] if scope["path"] in self._routes else None
+        carrier = {
+            key.decode("latin-1"): value.decode("latin-1")
+            for key, value in scope["headers"]
+            if key in (b"traceparent", b"tracestate")
+        }
+        attributes = {"http.request.method": method}
+        if route is not None:
+            attributes["http.route"] = route
+        with telemetry.span(
+            f"{method} {route}" if route else method,
+            attributes,
+            kind=SpanKind.SERVER,
+            parent=telemetry.parent_from(carrier),
+        ) as span:
+
+            async def sending(message: Message) -> None:
+                if message["type"] == "http.response.start":
+                    span.set_attribute("http.response.status_code", message["status"])
+                    if message["status"] >= 500:
+                        telemetry.failed(str(message["status"]))
+                await send(message)
+
+            await self._app(scope, receive, sending)

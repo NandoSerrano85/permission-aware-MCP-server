@@ -111,6 +111,15 @@ disappears.
 | R | A compromised server rewrites, deletes or rewinds its own log | Triggers refuse it for every role; the server's role has no such grant and cannot alter the schema (C18) |
 | I | The connection URL and its password leak | Read from the environment only; errors name the failure, never the URL (C10, C18) |
 
+**6a. Server → trace collector (`TICKET_MCP_TRACING`).** Whoever can read the collector, often a wider group than can read the audit log.
+
+| | Threat | Answer |
+|---|---|---|
+| I | Ticket text, work notes, search text or arguments copied into spans | Spans hold names, outcomes, ids, counts and status codes only; the SDK's own middleware, which records exception messages and caller-chosen tool names, is replaced (C24) |
+| I | An approval token, a credential or the ServiceNow address in a span | Never set as an attribute; ServiceNow spans name the table only, Slack spans the method (C24) |
+| I | Who did what readable by everyone with the collector | Spans carry the random session id and audit sequence numbers, never user or operator names (C24) |
+| T | A caller picks its own trace id through `_meta` or `traceparent` | Accepted, as W3C intends; it joins spans to a trace and changes nothing else. The audit log stays the record |
+
 **7. Release → user (supply chain).**
 
 | | Threat | Answer |
