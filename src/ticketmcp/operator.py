@@ -20,6 +20,7 @@ from ticketmcp import telemetry
 from ticketmcp.domain.approvals import fingerprint, hash_token
 from ticketmcp.domain.audit import hash_arguments
 from ticketmcp.domain.models import MODES, PendingChange
+from ticketmcp.domain.oversight import WINDOW_SECONDS, health, reading_seconds, screen_words
 from ticketmcp.domain.risk import HIGH, LOW
 from ticketmcp.domain.sanitize import visible
 from ticketmcp.domain.scopes import Limits
@@ -151,11 +152,12 @@ def record_approval(
     limits: Limits,
     clock: Callable[[], float],
     shown: PendingChange | None = None,
+    channel: str = "terminal",
 ) -> ApprovalProgress:
     """Record one operator's approval, in a span that holds the progress and never the
-    operator's name. See ``_record_approval``."""
+    operator's name. See ``_record_approval``. ``channel`` names where it was given."""
     with telemetry.span("ticketmcp approve"):
-        progress = _record_approval(state, change_id, approver, limits, clock, shown)
+        progress = _record_approval(state, change_id, approver, limits, clock, shown, channel)
         telemetry.annotate(
             {
                 "ticketmcp.change_id": change_id,
@@ -167,6 +169,60 @@ def record_approval(
         return progress
 
 
+def show_to(
+    state: StateStore, pending: PendingChange, operator: str, channel: str, at: float
+) -> None:
+    """Note that ``operator`` was shown this change, so the time to their decision can be
+    measured. Only a change still awaiting approval counts, and only the first showing."""
+    if pending.used_at is not None or pending.token_hash is not None or at >= pending.expires_at:
+        return
+    words = screen_words(describe(pending))
+    state.note_shown(pending.change_id, operator, channel, pending.risk, words, at)
+
+
+def _note_decision(
+    state: StateStore,
+    pending: PendingChange,
+    approver: str,
+    channel: str,
+    now: float,
+    limits: Limits,
+) -> None:
+    """Keep the time this approval took, and log an alert when it tips the operator into
+    rubber-stamping (see ``ticketmcp.domain.oversight``). Automatic approval is not a
+    person and is not measured."""
+    if approver == AUTO_APPROVER:
+        return
+    words = screen_words(describe(pending))
+    state.note_decided(pending.change_id, approver, channel, pending.risk, words, now)
+    reviews = state.reviews(now - WINDOW_SECONDS, approver)
+    lifetime = limits.pending_change_minutes * 60
+    this = next((r for r in reviews if r.change_id == pending.change_id), None)
+    if this is not None and this.shown_at is not None:
+        seconds = max(0.0, now - this.shown_at)
+        telemetry.annotate(
+            {
+                "ticketmcp.decision_seconds": round(seconds, 3),
+                "ticketmcp.decision_quick": seconds < reading_seconds(words),
+            }
+        )
+    after = health(reviews, now, lifetime)
+    before = health((r for r in reviews if r.change_id != pending.change_id), now, lifetime)
+    if after and after[0].flagged and not (before and before[0].flagged):
+        state.append_audit(
+            now,
+            "operator",
+            approver,
+            "approval-health",
+            hash_arguments({"operator": approver}),
+            "alert",
+            f"possible rubber-stamping: {after[0].summary()}",
+        )
+        telemetry.event(
+            "ticketmcp rubber-stamp signal", {"ticketmcp.timed": len(after[0].decisions)}
+        )
+
+
 def _record_approval(
     state: StateStore,
     change_id: str,
@@ -174,6 +230,7 @@ def _record_approval(
     limits: Limits,
     clock: Callable[[], float],
     shown: PendingChange | None,
+    channel: str,
 ) -> ApprovalProgress:
     """Record one operator's approval. The token is minted when the last one needed is in.
 
@@ -222,6 +279,7 @@ def _record_approval(
     added, approvers = state.add_approval(change_id, approver, now)
     if not added:
         raise ApprovalError("you have already approved this change; it needs a different operator")
+    _note_decision(state, pending, approver, channel, now, limits)
     where = f"{change_id} on {pending.ticket_number} for '{pending.user}'"
     if len(approvers) < pending.approvals_needed:
         state.append_audit(
@@ -284,7 +342,9 @@ def approve_as_shown(
             f"{channel}: {change_id} differs from the change shown; not approved",
         )
         raise ApprovalError("this change differs from the one you were shown; nothing was approved")
-    return record_approval(state, change_id, approver, limits, clock, shown=pending)
+    return record_approval(
+        state, change_id, approver, limits, clock, shown=pending, channel=channel
+    )
 
 
 def approve(

@@ -13,6 +13,7 @@ import math
 from collections.abc import Mapping, Sequence
 from typing import Any
 
+from ticketmcp.domain import oversight
 from ticketmcp.domain.models import PendingChange
 from ticketmcp.domain.sanitize import visible
 from ticketmcp.domain.scopes import ScopePolicy
@@ -41,7 +42,7 @@ APPROVAL_GROUPS: Mapping[str, str] = {
 }
 APPROVAL_SERIES = ("approved", "recorded", "refused")
 # Lines an operator writes, not tool calls. "committing" precedes every commit's result.
-_OPERATOR_TOOLS = frozenset({"approve", "auto-approve", "mode"})
+_OPERATOR_TOOLS = frozenset({"approve", "auto-approve", "mode", "approval-health"})
 _NOT_AN_END = frozenset({"committing"})
 
 
@@ -139,6 +140,49 @@ def _limits(state: StateStore, policy: ScopePolicy, now: float) -> dict[str, Any
     }
 
 
+# At most this many decisions per operator go to the page, newest last.
+_DECISIONS_SHOWN = 200
+
+
+def _reviews(state: StateStore, policy: ScopePolicy, now: float) -> dict[str, Any]:
+    """Each operator's approvals this week: how many of the changes shown they approved,
+    and how each timed approval compares with the time the change takes to skim."""
+    rows = oversight.health(
+        state.reviews(now - oversight.WINDOW_SECONDS),
+        now,
+        policy.limits.pending_change_minutes * 60,
+    )
+    rule = oversight.RULE
+    return {
+        "window_days": oversight.WINDOW_SECONDS // oversight.DAY,
+        "skim_words_per_second": oversight.SKIM_WORDS_PER_SECOND,
+        "min_reading_seconds": oversight.MIN_READING_SECONDS,
+        "rule": {
+            "min_timed": rule.min_timed,
+            "approve_share": rule.approve_share,
+            "quick_share": rule.quick_share,
+        },
+        "operators": [
+            {
+                "operator": visible(row.operator),
+                "shown": row.shown,
+                "approved": row.approved,
+                "untimed": row.untimed,
+                "quick": row.quick,
+                "median_seconds": row.median_seconds,
+                "median_reading": row.median_reading,
+                "flagged": row.flagged,
+                # Each timed approval: seconds taken, seconds to skim, and the risk.
+                "decisions": [
+                    [round(d.seconds, 1), round(d.reading, 1), d.risk]
+                    for d in row.decisions[-_DECISIONS_SHOWN:]
+                ],
+            }
+            for row in rows
+        ],
+    }
+
+
 def overview(
     state: StateStore,
     policy: ScopePolicy,
@@ -163,4 +207,5 @@ def overview(
         "calls": _series(counts, start, size, buckets, approvals=False),
         "approvals": _series(counts, start, size, buckets, approvals=True),
         "limits": _limits(state, policy, now),
+        "reviews": _reviews(state, policy, now),
     }

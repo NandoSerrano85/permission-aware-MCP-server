@@ -93,6 +93,7 @@ disappears.
 | I | The dashboard shows a note, a token or a fingerprint to every operator | `/approve/api/overview` holds counts, change ids, ticket numbers, risk, names and times only; a change's text is shown on its own page, as before (C25) |
 | S | Someone who is not an operator reads the dashboard | The same check as approving: a token with `tickets:approve` whose subject is an operator (C25) |
 | I | The dashboard is kept in a shared browser's cache | Its answers are `no-store`, and the page keeps them in memory only (C25) |
+| E | Operators approve without reading, so a hijacked agent's change passes a person who never looked (approval fatigue) | Each approval is timed from the first showing against the time the change takes to skim; an operator who approves nearly everything, mostly faster than that, is flagged in the audit log, on the dashboard and in `ticket-mcp reviews`. It informs; it does not block (C26) |
 
 **5b. Slack → server (`/slack/actions`, remote mode).** Anyone who can reach the port, and anyone in the Slack workspace.
 

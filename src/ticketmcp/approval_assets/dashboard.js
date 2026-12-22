@@ -3,7 +3,7 @@
 // put on the page as text.
 "use strict";
 
-import { h, icon, n, stackedColumns, hideTooltip } from "./charts.js";
+import { h, s, icon, n, stackedColumns, hideTooltip } from "./charts.js";
 
 const $ = (id) => document.getElementById(id);
 const RISK_ORDER = { high: 0, normal: 1, low: 2 };
@@ -359,9 +359,88 @@ function limits(data) {
   );
 }
 
+// --- review health: one dot strip per operator ---
+
+// Where a decision sits on the strip: its time over the skim time, on a log scale from
+// 8 times quicker (0) to 8 times longer (1). Skim time is the middle.
+export function stripPosition(seconds, reading) {
+  const ratio = Math.min(8, Math.max(1 / 8, seconds / Math.max(reading, 0.001)));
+  return (Math.log2(ratio) + 3) / 6;
+}
+
+function strip(decisions) {
+  const svg = s("svg", { class: "strip", "aria-hidden": "true", focusable: "false" });
+  svg.append(s("rect", { class: "strip-quick", x: "0", y: "0", width: "50%", height: "100%" }));
+  svg.append(s("line", { class: "strip-skim", x1: "50%", x2: "50%", y1: "0", y2: "100%" }));
+  decisions.forEach(([seconds, reading], i) => {
+    const quick = seconds < reading;
+    svg.append(
+      s("circle", {
+        class: quick ? "dot-quick" : "dot-read",
+        // Kept a dot's width inside each end, so one at the edge is drawn whole.
+        cx: (Math.min(0.985, Math.max(0.015, stripPosition(seconds, reading))) * 100).toFixed(2) + "%",
+        cy: String(8 + ((i * 7) % 13)), // spread out, so equal times stay visible
+        r: "3.5",
+      })
+    );
+  });
+  return svg;
+}
+
+function reviewRow(row) {
+  const timed = row.decisions.length;
+  const share = row.shown ? Math.round((row.approved / row.shown) * 100) + "%" : "–";
+  const lines = [
+    `Approved ${n(row.approved)} of ${n(row.shown)} shown (${share})`,
+    timed
+      ? `${n(row.quick)} of ${n(timed)} quicker than skimming · median ${duration(row.median_seconds)}, skim ${duration(row.median_reading)}`
+      : "No timed approvals",
+  ];
+  if (row.untimed) lines.push(`${n(row.untimed)} from Slack, not timed`);
+  return h(
+    "li",
+    { class: "review" + (row.flagged ? " flagged" : "") },
+    h(
+      "span",
+      { class: "review-name" },
+      h("span", { class: "review-who", text: row.operator }),
+      row.flagged ? h("span", { class: "review-flag" }, icon("alert"), "Possible rubber-stamping") : null
+    ),
+    strip(row.decisions),
+    h("span", { class: "review-value" }, ...lines.map((text) => h("span", { text })))
+  );
+}
+
+function reviews(data) {
+  const r = data.reviews;
+  if (!r) return;
+  const flagged = r.operators.filter((row) => row.flagged).length;
+  $("reviews-summary").textContent = r.operators.length
+    ? plural(r.operators.length, "operator", "operators") +
+      " · " +
+      (flagged ? n(flagged) + " flagged" : "none flagged") +
+      " · last " +
+      plural(r.window_days, "day", "days")
+    : "Last " + plural(r.window_days, "day", "days");
+  $("reviews-help").textContent =
+    "Each dot is one approval, placed by how long it took against the time the change takes " +
+    `to skim (${r.skim_words_per_second} words a second, at least ${r.min_reading_seconds} seconds). ` +
+    "Dots left of the line came faster than the change could be skimmed. An operator is " +
+    `flagged after at least ${r.rule.min_timed} timed approvals when they approved ` +
+    `${Math.round(r.rule.approve_share * 100)}% or more of the changes shown to them and ` +
+    `${Math.round(r.rule.quick_share * 100)}% or more came that quickly. ` +
+    "Approvals from Slack cannot be timed. A flag is a reason to talk, not a block.";
+  const empty = r.operators.length === 0;
+  $("reviews-empty").hidden = !empty;
+  $("reviews-empty").textContent = empty ? `No one approved a change in the last ${plural(r.window_days, "day", "days")}.` : "";
+  document.querySelector(".strip-axis").hidden = empty;
+  $("reviews").replaceChildren(...r.operators.map(reviewRow));
+}
+
 export function renderOverview(data, openChange) {
   instrument(data);
   queue(data, openChange);
   activity(data);
+  reviews(data);
   limits(data);
 }

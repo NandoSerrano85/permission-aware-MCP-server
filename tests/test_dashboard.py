@@ -4,12 +4,13 @@ waiting changes, served on the approval page to operators only, never with ticke
 
 from __future__ import annotations
 
+import time
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
 import pytest
-from test_approval_page import APPROVE, CAROL, Page
+from test_approval_page import APPROVE, CAROL, DANA, Page
 from test_remote import ALICE, BOB, token
 
 from ticketmcp.adapters.state_sqlite import SqliteState
@@ -140,6 +141,42 @@ def test_it_reports_mode_switches_and_limits(page: Page) -> None:
     assert {"user": "alice", "calls": 1} in limits["users"]
     assert limits["all_users_calls"] >= 1
     assert view["you"] == "carol"
+
+
+def test_review_health_is_timed_from_the_page_showing_the_change(page: Page) -> None:
+    change_id = page.preview()
+    page.approve(change_id)  # shows the change to carol, then approves it
+    reviews = _get(page).json()["reviews"]
+    assert reviews["window_days"] == 7
+    assert reviews["rule"] == {"min_timed": 10, "approve_share": 0.95, "quick_share": 0.5}
+    [carol] = reviews["operators"]
+    assert (carol["operator"], carol["shown"], carol["approved"], carol["flagged"]) == (
+        "carol",
+        1,
+        1,
+        False,
+    )
+    [[seconds, reading, risk]] = carol["decisions"]
+    assert 0 <= seconds < 60
+    assert reading >= 2
+    assert risk == "normal"
+
+
+def test_only_a_change_awaiting_approval_counts_as_shown(page: Page) -> None:
+    change_id = page.preview()
+    page.approve(change_id)
+    page.show(change_id, sub=DANA)  # already approved: nothing left to decide
+    names = [row["operator"] for row in _get(page).json()["reviews"]["operators"]]
+    assert names == ["carol"]
+
+
+def test_an_alert_is_an_operator_line_not_a_failed_call(page: Page) -> None:
+    page.state.append_audit(
+        time.time(), "operator", "carol", "approval-health", "h", "alert", "synthetic"
+    )
+    view = _get(page).json()
+    assert sum(view["calls"]["error"]) == 0
+    assert sum(sum(series) for series in view["approvals"].values()) == 0
 
 
 # --- who may see it -----------------------------------------------------------------------

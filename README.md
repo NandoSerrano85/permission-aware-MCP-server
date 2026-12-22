@@ -358,6 +358,34 @@ anyone; the ticket's note says "approved by automatic approval (low risk)", and 
 log records the switch and every change it approved. It never covers a normal or
 high-risk change. Without an `[approvals]` section every change is normal, as before.
 
+### Spotting approvals nobody read
+
+An approval only protects anything if the operator read the change. The server notes
+when it first showed each operator a change, at the terminal or on the approval page,
+and when they approved it, and compares the time taken with the time the change takes to
+skim: 8 words a second, at least 2 seconds.
+
+```bash
+ticket-mcp reviews
+```
+
+```text
+How carefully changes were read before approval, last 7 days.
+...
+dana   approved 18 of 18 shown · median 2 s to approve, 8 s to skim · 14 of 18 quick  POSSIBLE RUBBER-STAMPING
+carol  approved 11 of 14 shown · median 25 s to approve, 8 s to skim · 1 of 11 quick
+```
+
+An operator is flagged when, over the last 7 days, they have at least 10 timed
+approvals, approved 95% or more of the changes shown to them, and approved at least half
+of the timed ones faster than skimming. The moment someone crosses that line, the audit
+log gets one `approval-health` entry saying so; the console shows each operator's
+approvals as dots against the skim time; traces carry each decision's time, never the
+operator's name. The flag is a reason to talk to the operator, or to move routine changes
+to automatic approval so the ones left get read: it blocks nothing. Automatic approval is
+not measured. Approvals from a Slack button count but are not timed, because the server
+cannot know when the message was read. The example output above is synthetic.
+
 ### Tracing
 
 The server records OpenTelemetry spans, which go nowhere until you turn them on:

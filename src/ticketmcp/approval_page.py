@@ -38,7 +38,13 @@ from ticketmcp.domain.audit import hash_arguments
 from ticketmcp.domain.models import PendingChange
 from ticketmcp.domain.sanitize import visible
 from ticketmcp.domain.scopes import ScopePolicy
-from ticketmcp.operator import ApprovalError, UnknownChangeError, approve_as_shown, describe
+from ticketmcp.operator import (
+    ApprovalError,
+    UnknownChangeError,
+    approve_as_shown,
+    describe,
+    show_to,
+)
 from ticketmcp.ports import StateStore
 
 log = logging.getLogger(__name__)
@@ -272,6 +278,9 @@ class ApprovalPage:
         if pending is None:
             raise _RefusedError(404, "no pending change with this id")
         view = await anyio.to_thread.run_sync(self._view, pending)
+        await anyio.to_thread.run_sync(
+            lambda: show_to(self._state, pending, operator, "approval page", self._clock())
+        )
         return JSONResponse({**view, "you": visible(operator)}, headers=_NO_STORE)
 
     async def _approve(self, request: Request, operator: str, change_id: str) -> Response:

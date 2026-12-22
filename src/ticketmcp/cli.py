@@ -77,6 +77,7 @@ from ticketmcp.adapters.servicenow_auth import PerUserServiceNow, load_signing_k
 from ticketmcp.adapters.slack import SlackClient, SlackNotifier, SlackSettings
 from ticketmcp.adapters.state_postgres import PostgresState, StateUnavailableError, migrate
 from ticketmcp.adapters.state_sqlite import PerThreadState, SqliteState
+from ticketmcp.domain import oversight
 from ticketmcp.domain.audit import first_problem
 from ticketmcp.domain.models import MODES, TOOLS, AuditEntry
 from ticketmcp.domain.sanitize import visible
@@ -89,6 +90,7 @@ from ticketmcp.operator import (
     record_approval,
     set_auto_approval,
     set_mode,
+    show_to,
 )
 from ticketmcp.ports import BackendError, StateStore, TicketBackend
 from ticketmcp.remote import (
@@ -410,6 +412,7 @@ def _cmd_approve(args: argparse.Namespace) -> int:
         if pending is None:
             raise CliError("no pending change with this id")
         print(describe(pending, state.approvals(args.change_id)))
+        show_to(state, pending, getpass.getuser(), "terminal", time.time())
         if not args.yes:
             answer = input("\nApprove exactly this change? Type 'yes' to approve: ")
             if answer.strip().lower() != "yes":
@@ -459,6 +462,56 @@ def _cmd_auto_approve(args: argparse.Namespace) -> int:
         f"automatic approval of low-risk changes: {'on' if before else 'off'} -> {args.switch}. "
         "Applies to changes previewed from now on."
     )
+    return EXIT_OK
+
+
+def _seconds(value: float | None) -> str:
+    if value is None:
+        return "-"
+    return f"{value:.0f} s" if value < 90 else f"{value / 60:.0f} min"
+
+
+def _cmd_reviews(args: argparse.Namespace) -> int:
+    """How carefully each operator read changes before approving them, this week."""
+    policy = _policy()
+    now = time.time()
+    with _open_state() as state:
+        rows = oversight.health(
+            state.reviews(now - oversight.WINDOW_SECONDS),
+            now,
+            policy.limits.pending_change_minutes * 60,
+        )
+    days = oversight.WINDOW_SECONDS // oversight.DAY
+    print(f"How carefully changes were read before approval, last {days} days.")
+    print(
+        "An approval counts as quick when it came faster than the change can be skimmed "
+        f"({oversight.SKIM_WORDS_PER_SECOND} words a second, at least "
+        f"{oversight.MIN_READING_SECONDS:.0f} seconds).\n"
+    )
+    if not rows:
+        print("No approvals by people in this time.")
+        return EXIT_OK
+    width = max(len(visible(row.operator)) for row in rows)
+    for row in rows:
+        timed = len(row.decisions)
+        parts = [
+            f"approved {row.approved} of {row.shown} shown",
+            f"median {_seconds(row.median_seconds)} to approve, "
+            f"{_seconds(row.median_reading)} to skim",
+            f"{row.quick} of {timed} quick",
+        ]
+        if row.untimed:
+            parts.append(f"{row.untimed} not timed (Slack)")
+        flag = "  POSSIBLE RUBBER-STAMPING" if row.flagged else ""
+        print(f"{visible(row.operator):<{width}}  {' · '.join(parts)}{flag}")
+    if any(row.flagged for row in rows):
+        rule = oversight.RULE
+        print(
+            f"\nFlagged: at least {rule.min_timed} timed approvals, "
+            f"{rule.approve_share:.0%} or more of the changes shown approved, and "
+            f"{rule.quick_share:.0%} or more of them quick. Talk to the operator; nothing "
+            "is blocked."
+        )
     return EXIT_OK
 
 
@@ -623,6 +676,10 @@ def build_parser() -> argparse.ArgumentParser:
     )
     auto.add_argument("switch", nargs="?", choices=["on", "off"])
     auto.set_defaults(handler=_cmd_auto_approve)
+    reviews = sub.add_parser(
+        "reviews", help="how carefully each operator read changes before approving, this week"
+    )
+    reviews.set_defaults(handler=_cmd_reviews)
     state = sub.add_parser("state", help="manage PostgreSQL state")
     state.add_argument("action", choices=["migrate"])
     state.add_argument(

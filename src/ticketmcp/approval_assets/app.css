@@ -363,6 +363,34 @@ input::placeholder { color: var(--ink-2); }
 .meter.full .meter-value { color: var(--danger); font-weight: 600; }
 .holds li { display: flex; gap: 8px; align-items: flex-start; padding: 8px 0; color: var(--caution); font-weight: 500; }
 
+/* Review health: one dot strip per operator, time taken against the time to skim, on a
+   shared log scale. The tinted left half is "faster than the change can be skimmed". */
+.reviews { list-style: none; margin: 4px 0 0; padding: 0; }
+.review, .strip-axis {
+  display: grid; grid-template-columns: minmax(120px, 220px) 1fr minmax(200px, 300px); gap: 16px;
+  align-items: center;
+}
+.review { padding: 10px 0; border-bottom: 1px solid var(--rule); }
+.review-name { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.review-who { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.review-flag { display: inline-flex; align-items: center; gap: 6px; color: var(--caution); font-weight: 600; font-size: 0.85rem; }
+.review-value { display: flex; flex-direction: column; gap: 2px; font-size: 0.85rem; color: var(--ink-2); font-variant-numeric: tabular-nums; }
+.review-value span:first-child { color: var(--ink); }
+.strip { display: block; width: 100%; height: 28px; overflow: visible; }
+.strip-quick { fill: var(--hover); }
+.strip-skim { stroke: var(--ink); stroke-width: 2px; }
+.dot-read { fill: var(--c-quiet); }
+.dot-quick { fill: var(--caution-mark); stroke: var(--ground); stroke-width: 1px; }
+.strip-axis { margin-top: 16px; font-size: 11px; color: var(--ink-2); font-variant-numeric: tabular-nums; }
+.strip-axis[hidden] { display: none; }
+.strip-axis .ax { grid-column: 2; grid-row: 1; justify-self: start; transform: translateX(-50%); white-space: nowrap; }
+.strip-axis .ax-1 { margin-left: calc(100% / 6); }
+.strip-axis .ax-2 { margin-left: calc(100% / 3); }
+.strip-axis .ax-3 { margin-left: 50%; color: var(--ink); font-weight: 600; }
+.strip-axis .ax-4 { margin-left: calc(200% / 3); }
+.strip-axis .ax-5 { margin-left: calc(500% / 6); }
+.empty-line { color: var(--ink-2); margin: 16px 0 0; }
+
 /* --- one change ----------------------------------------------------------------------- */
 
 .view-change { max-width: 920px; padding-top: 24px; }
@@ -472,6 +500,10 @@ input::placeholder { color: var(--ink-2); }
   .meter-name { grid-area: name; }
   .meter-track { grid-area: track; }
   .meter-value { grid-area: value; }
+  .review { grid-template-columns: 1fr; gap: 8px; }
+  .strip-axis { grid-template-columns: 1fr; }
+  .strip-axis .ax { grid-column: 1; }
+  .strip-axis .ax-2, .strip-axis .ax-4 { display: none; }
 }
 
 @media (max-width: 640px) {
@@ -501,5 +533,5 @@ input::placeholder { color: var(--ink-2); }
 }
 
 @media (forced-colors: active) {
-  .key, .meter-fill, .station { forced-color-adjust: none; }
+  .key, .meter-fill, .station, .strip { forced-color-adjust: none; }
 }
