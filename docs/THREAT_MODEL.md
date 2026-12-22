@@ -38,6 +38,7 @@ disappears.
 | I | Learning which hidden tickets exist | Same answer for hidden and missing; search filters before the limit, and pages are filled with in-scope tickets only (C03, C14) |
 | D | A loop floods the backend | Per-user and all-users call limits counted in the shared state store, so replicas cannot multiply them (C11) |
 | E | The model approves its own change | No token ever crosses this boundary; approval happens at the terminal (C01, C04) |
+| E | A change the per-user lists allow but the ticket's state or priority should not, such as a critical ticket closed by an agent | Cedar policies over the ticket as it is now, checked at the preview and again at the commit; checked against the schema at start, and a policy that fails refuses the request (C28) |
 
 **2. Ticketing system → model (ticket text).** Text written by anyone with a ticket.
 

@@ -54,6 +54,7 @@ from ticketmcp import telemetry
 from ticketmcp.adapters.servicenow_auth import PerUserServiceNow
 from ticketmcp.approval_page import ApprovalPage, ApprovalPageConfig
 from ticketmcp.domain.models import WRITE_TOOL
+from ticketmcp.domain.policy import PolicyEngine
 from ticketmcp.domain.scopes import ScopePolicy
 from ticketmcp.ports import ApprovalNotifier, StateStore, TicketBackend
 from ticketmcp.server import build_server
@@ -312,12 +313,14 @@ class ServiceDirectory:
         enabled_tools: frozenset[str] | None = None,
         read_only: bool = False,
         notifier: ApprovalNotifier | None = None,
+        engine: PolicyEngine | None = None,
     ) -> None:
         """``backend`` is one shared connection, or ``PerUserServiceNow`` to call the
         ticketing system as each user. ``notifier`` tells operators about each change
-        that awaits approval."""
+        that awaits approval. ``engine`` decides access, the scope file unless given."""
         self._backend = backend
         self._policy = policy
+        self._engine: PolicyEngine = engine if engine is not None else policy
         self._state = state
         self._enabled_tools = enabled_tools
         self._read_only = read_only
@@ -351,6 +354,7 @@ class ServiceDirectory:
                     token_check=_token_check,
                     account=f"user:{user}" if per_user else "shared",
                     notifier=self._notifier,
+                    engine=self._engine,
                 )
                 self._services[user] = service
             return service
@@ -368,7 +372,7 @@ class ServiceDirectory:
         return self.service_for(self.user_for(get_access_token()))
 
     def may_write(self, user: str) -> bool:
-        return self._policy.check_tool(user, WRITE_TOOL) is None
+        return self._engine.check_tool(user, WRITE_TOOL) is None
 
 
 class StepUpForWrites:

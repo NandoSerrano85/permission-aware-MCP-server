@@ -358,6 +358,58 @@ anyone; the ticket's note says "approved by automatic approval (low risk)", and 
 log records the switch and every change it approved. It never covers a normal or
 high-risk change. Without an `[approvals]` section every change is normal, as before.
 
+### Rules in Cedar
+
+The scope file says which tools, groups and states each user has. It cannot say "not from
+New straight to On Hold" or "a critical ticket's state is left to people". For rules like
+that, [Cedar](https://www.cedarpolicy.com) can decide instead:
+
+```bash
+pip install 'ticketmcp[cedar]'
+export TICKET_MCP_POLICY_ENGINE=cedar          # or cedar-log-only to try it first
+export TICKET_MCP_CEDAR_POLICIES=config/policies.cedar
+```
+
+Each time the server starts it compiles the scope file to Cedar and adds your policies.
+The compiled policies decide exactly as the scope file does; a property test checks that
+on generated scope files, names with quotes and line breaks included. Your own policies
+then see the ticket as it is now:
+
+```cedar
+@id("no hold before work starts")
+forbid (principal, action == Action::"change_ticket", resource)
+when { resource.state == "New" && context has to_state && context.to_state == "On Hold" };
+```
+
+| Cedar | Here |
+|---|---|
+| principal | `User::"<name>"`, as the scope file names the user |
+| action | each tool, on `Server::"ticket-mcp"`; `read_ticket` and `change_ticket`, on the ticket |
+| resource | the ticket: `number`, `assignment_group`, `state` (now), `priority` |
+| context | for `change_ticket`: `adds_work_note`, and `to_state` when the change sets one |
+
+- `ticket-mcp policy schema` prints the schema, `policy compile` the scope file as
+  Cedar, and `policy check --cedar FILE` checks your policies against the schema. The
+  server runs the same check at start and refuses to start on a misspelt attribute or
+  action. `src/ticketmcp/samples/policies.cedar` has two examples.
+- A change is checked against the ticket at the preview and again at the commit, so a
+  rule added in between stops the write.
+- A tool Cedar refuses is left out of the tool list, as with the scope file.
+- Cedar itself skips a policy that fails while it runs, which would let a failing
+  `forbid` through. This server refuses the request instead, and logs the error.
+- `cedar-log-only` keeps the scope file in charge. Cedar is asked the same questions,
+  and each one it would answer differently is logged as a `policy trial` warning, with a
+  `ticketmcp.policy.trial` span event when tracing is on. Run it on real traffic before
+  switching.
+- Searches still ask the ticketing system only for the scope file's assignment groups,
+  then drop what Cedar refuses. A `permit` reaching another group works for
+  `get_ticket` and for changes, not for search results.
+- Limits, approval levels, subjects and who may approve stay in the scope file.
+
+Cedar runs through `cedarpy`, a Python wrapper around Cedar's Rust engine that is not an
+official AWS or Cedar project. The extra holds it to one minor version, and everything
+it does sits behind one interface (`PolicyEngine`), so it can be replaced.
+
 ### Spotting approvals nobody read
 
 An approval only protects anything if the operator read the change. The server notes
@@ -618,7 +670,7 @@ Checked by hand before publishing: the MCP Python SDK is at major version 2, whi
 - **No model in the loop.** How often a given model follows the injected ticket is unmeasured. The claim here is narrower: even when it does, the write does not happen.
 - **One operator, one machine.** Approval is a terminal command reading the same file as the server.
 - **A shared service account with basic authentication, by default.** Anyone holding those credentials bypasses this server entirely. `SERVICENOW_AUTH=per-user` removes the shared account; the server's private key and OAuth client secret then need the same care.
-- **The scope file is the security policy and is plain TOML.** Whoever can edit it can grant themselves anything. Protect it as you would the credentials.
+- **The scope file is the security policy and is plain TOML.** Whoever can edit it, or the Cedar policy file when one is set, can grant themselves anything. Protect both as you would the credentials.
 - **The audit log detects tampering; it does not prevent deletion.** Detecting a consistent rewrite needs a head kept outside the state file.
 - **Rate limits count fixed one-minute windows.** A burst across the turn of a minute can
   reach twice a limit. ServiceNow's own rules count per hour; set this server's limits

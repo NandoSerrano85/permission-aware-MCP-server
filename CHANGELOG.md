@@ -7,6 +7,17 @@ change what tools return.
 
 ### Added
 
+- Cedar as the policy engine (`pip install 'ticketmcp[cedar]'`).
+  `TICKET_MCP_POLICY_ENGINE=cedar` compiles the scope file to Cedar, which decides exactly
+  as the scope file does, and adds your own policies from `TICKET_MCP_CEDAR_POLICIES`.
+  Policies see the ticket as it is now, so a rule can depend on the state it moves from
+  or its priority; changes are checked at the preview and again at the commit. Policies
+  are checked against the schema at start, a request during which a policy fails is
+  refused, and a tool Cedar refuses is not listed. `cedar-log-only` leaves the scope file
+  in charge and logs each question Cedar would answer differently. `ticket-mcp policy
+  schema | compile | check` prints the schema, prints the scope file as Cedar, and checks
+  policies. Nothing changes unless the engine is set.
+
 - Audit checkpoints anyone can check. `ticket-mcp audit keygen` makes an Ed25519 key
   pair; `audit checkpoint` signs the newest entry's number and hash
   (`TICKET_MCP_AUDIT_SIGNING_KEY`), and never signs a broken log. `audit export` writes
@@ -62,6 +73,14 @@ change what tools return.
   files upgrade themselves.
 
 ### Changed
+
+- A change is now checked against the user's scope after its ticket is read, not before,
+  so a rule can depend on the ticket. A change to a missing or hidden ticket is answered
+  as missing, as before; a change the scope refuses on a ticket the user can read is
+  refused as before.
+- The audit detail for search results the scope check drops now reads "dropped: outside
+  the user's scope", as Cedar may drop them as well as a backend that ignored the group
+  filter.
 
 - Rate limits are counted in the state store, so every process and replica that shares
   it shares them. A new limit, `all_users_calls_per_minute` (default 600), caps all users

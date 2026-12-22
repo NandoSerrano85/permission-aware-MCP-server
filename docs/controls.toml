@@ -414,3 +414,21 @@ evidence = [
   "tests/test_checkpoints.py::test_a_broken_log_is_never_signed",
   "tests/test_checkpoints.py::test_each_entry_is_an_ocsf_api_activity_event",
 ]
+
+[[control]]
+id = "C28"
+threat = "A rule the per-user lists cannot express, such as which state a ticket may move to from the state it is in now, is enforced by nobody; or a new rule that is wrong, or that fails while it runs, lets a request through unnoticed."
+control = "With TICKET_MCP_POLICY_ENGINE=cedar, Cedar decides who may call a tool, read a ticket or change it. The scope file is compiled to Cedar that decides exactly as it does, and the operator's own policies are added; a forbid always wins. Policies see the ticket as it is now and the change asked for, so transition and priority rules are possible, and a change is checked at the preview and again at the commit. Every policy is checked against the schema at start, and the server refuses to start on an error. A request during which any policy fails is refused, where Cedar alone would skip the failing policy. A tool Cedar refuses is not listed. cedar-log-only leaves the scope file in charge and logs every question Cedar would answer differently."
+owasp_mcp = ["MCP02", "MCP07"]
+owasp_asi = ["ASI03"]
+cosai = ["T2"]
+evidence = [
+  "tests/test_cedar.py::test_the_compiled_scope_file_decides_exactly_as_the_scope_file",
+  "tests/test_cedar.py::test_a_state_transition_rule_refuses_one_move_and_allows_another",
+  "tests/test_cedar.py::test_a_rule_added_after_the_preview_stops_the_commit",
+  "tests/test_cedar.py::test_a_rule_can_hide_tickets_from_reads_and_from_search",
+  "tests/test_cedar.py::test_a_tool_cedar_refuses_is_not_listed",
+  "tests/test_cedar.py::test_a_rule_that_fails_while_deciding_refuses_instead_of_being_skipped",
+  "tests/test_cedar.py::test_serve_refuses_to_start_on_policies_that_do_not_check",
+  "tests/test_cedar.py::test_log_only_keeps_the_scope_file_in_charge_and_reports_each_difference",
+]
