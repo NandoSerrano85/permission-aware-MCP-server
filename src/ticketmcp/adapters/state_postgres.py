@@ -29,9 +29,16 @@ from contextlib import contextmanager
 from importlib import resources
 from typing import Any
 
-from ticketmcp.domain.models import AuditEntry, AuditHead, Change, PendingChange, SearchCursor
+from ticketmcp.domain.models import (
+    AuditEntry,
+    AuditHead,
+    Change,
+    PendingChange,
+    Review,
+    SearchCursor,
+)
 
-SCHEMA_VERSION = 5
+SCHEMA_VERSION = 6
 # Applied in order; each is safe to apply again.
 _MIGRATIONS = (
     "001_initial.sql",
@@ -39,6 +46,7 @@ _MIGRATIONS = (
     "003_rate_limits.sql",
     "004_approval_levels.sql",
     "005_audit_by_time.sql",
+    "006_reviews.sql",
 )
 _SCHEMA_NAME = re.compile(r"[a-z_][a-z0-9_]{0,62}")
 
@@ -319,6 +327,43 @@ class PostgresState:
                 (change_id,),
             ).fetchall()
         return [str(row[0]) for row in rows]
+
+    def note_shown(
+        self, change_id: str, operator: str, channel: str, risk: str, words: int, at: float
+    ) -> None:
+        with self._pool.connection() as conn:
+            conn.execute(
+                "INSERT INTO reviews VALUES (%s, %s, %s, %s, %s, %s, %s, NULL) "
+                "ON CONFLICT DO NOTHING",
+                (change_id, operator, channel, risk, words, at, at),
+            )
+
+    def note_decided(
+        self, change_id: str, operator: str, channel: str, risk: str, words: int, at: float
+    ) -> None:
+        with self._pool.connection() as conn:
+            conn.execute(
+                "INSERT INTO reviews VALUES (%s, %s, %s, %s, %s, %s, NULL, %s) "
+                "ON CONFLICT (change_id, operator) DO UPDATE SET "
+                "decided_at = excluded.decided_at, channel = excluded.channel "
+                "WHERE reviews.decided_at IS NULL",
+                (change_id, operator, channel, risk, words, at, at),
+            )
+
+    def reviews(self, since: float, operator: str | None = None) -> list[Review]:
+        with self._pool.connection() as conn:
+            rows = conn.execute(
+                "SELECT change_id, operator, channel, risk, words, seen_at, shown_at, "
+                "decided_at FROM reviews WHERE seen_at >= %s "
+                "AND (%s::text IS NULL OR operator = %s) "
+                "ORDER BY seen_at, change_id, operator",
+                (since, operator, operator),
+            ).fetchall()
+        return [Review(*row) for row in rows]
+
+    def purge_reviews(self, before: float) -> int:
+        with self._pool.connection() as conn:
+            return int(conn.execute("DELETE FROM reviews WHERE seen_at < %s", (before,)).rowcount)
 
     def get_setting(self, key: str) -> str | None:
         with self._pool.connection() as conn:

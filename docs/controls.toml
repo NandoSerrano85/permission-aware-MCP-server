@@ -383,3 +383,18 @@ evidence = [
   "tests/test_dashboard.py::test_it_is_never_cached",
   "tests/test_approval_page.py::test_the_page_has_no_inline_script_or_html_injection_sink",
 ]
+
+[[control]]
+id = "C26"
+threat = "Operators approve changes without reading them (approval fatigue), so a change a hijacked agent asked for passes a person who never looked, and nobody notices that the approval step has become a rubber stamp."
+control = "The server records when it first showed each operator a change, at the terminal or on the approval page, and when they approved it. Each approval is measured against the time the change takes to skim (8 words a second, at least 2 seconds). Over the last 7 days, an operator with at least 10 timed approvals who approved 95% or more of the changes shown to them, with half or more faster than skimming, is flagged: once, as an audit entry when they cross the line, and on the dashboard and in `ticket-mcp reviews`. Traces carry each decision's time and an event, never the operator's name. Automatic approval is not measured, and approvals from Slack are counted but not timed. The signal informs a person; it blocks nothing."
+owasp_mcp = ["MCP07"]
+owasp_asi = ["ASI09"]
+cosai = ["T2"]
+evidence = [
+  "tests/test_oversight.py::test_nearly_every_change_approved_mostly_unread_is_flagged",
+  "tests/test_oversight.py::test_one_alert_when_an_operator_tips_into_rubber_stamping",
+  "tests/test_oversight.py::test_a_quick_approval_is_timed_from_the_first_showing",
+  "tests/test_oversight.py::test_the_terminal_report_names_who_is_flagged_and_why",
+  "tests/test_dashboard.py::test_review_health_is_timed_from_the_page_showing_the_change",
+]

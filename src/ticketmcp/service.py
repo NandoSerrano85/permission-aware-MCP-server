@@ -17,7 +17,7 @@ from collections.abc import Callable, Mapping
 from typing import Any, NoReturn
 
 from ticketmcp import telemetry
-from ticketmcp.domain import cursors, sanitize
+from ticketmcp.domain import cursors, oversight, sanitize
 from ticketmcp.domain.approvals import (
     as_written,
     attribution,
@@ -487,6 +487,7 @@ class TicketService:
             approvals_needed=needed,
         )
         self._state.purge_pending(now - PENDING_RETENTION_SECONDS)
+        self._state.purge_reviews(now - oversight.RETENTION_SECONDS)
         self._state.add_pending(pending)
         telemetry.annotate(
             {

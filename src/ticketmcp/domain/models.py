@@ -103,6 +103,27 @@ class SearchCursor:
 
 
 @dataclass(frozen=True, slots=True)
+class Review:
+    """One operator's look at one change, kept to measure how carefully changes are read.
+
+    ``shown_at`` is when the server first showed this operator the change, at the
+    terminal or on the approval page; ``None`` when it never did, as when an approval
+    comes from a Slack button. ``decided_at`` is when they approved it, ``None`` if they
+    have not. ``words`` is the length of the change's screen. Nothing here holds the
+    change's text.
+    """
+
+    change_id: str
+    operator: str
+    channel: str
+    risk: str
+    words: int
+    seen_at: float  # when this row began: shown_at, or decided_at if never shown
+    shown_at: float | None
+    decided_at: float | None
+
+
+@dataclass(frozen=True, slots=True)
 class AuditHead:
     """The newest entry's number and hash, kept apart from the entries themselves."""
 

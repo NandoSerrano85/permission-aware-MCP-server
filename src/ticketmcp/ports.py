@@ -13,6 +13,7 @@ from ticketmcp.domain.models import (
     AuditHead,
     Change,
     PendingChange,
+    Review,
     SearchCursor,
     Ticket,
 )
@@ -123,6 +124,28 @@ class StateStore(Protocol):
 
     def approvals(self, change_id: str) -> list[str]:
         """Who has approved the change so far, oldest first."""
+        ...
+
+    def note_shown(
+        self, change_id: str, operator: str, channel: str, risk: str, words: int, at: float
+    ) -> None:
+        """Record that ``operator`` was shown the change at ``at``. Only the first time
+        counts: showing it again changes nothing."""
+        ...
+
+    def note_decided(
+        self, change_id: str, operator: str, channel: str, risk: str, words: int, at: float
+    ) -> None:
+        """Record that ``operator`` approved the change at ``at``, through ``channel``.
+        Starts the row if the change was never shown to them; never moves a decision."""
+        ...
+
+    def reviews(self, since: float, operator: str | None = None) -> Sequence[Review]:
+        """Reviews begun at or after ``since``, oldest first; one operator's if named."""
+        ...
+
+    def purge_reviews(self, before: float) -> int:
+        """Delete reviews begun before ``before``. Returns how many."""
         ...
 
     def get_setting(self, key: str) -> str | None: ...

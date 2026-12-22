@@ -16,7 +16,14 @@ from pathlib import Path
 from typing import Any
 
 from ticketmcp.domain.audit import GENESIS, chain_hash
-from ticketmcp.domain.models import AuditEntry, AuditHead, Change, PendingChange, SearchCursor
+from ticketmcp.domain.models import (
+    AuditEntry,
+    AuditHead,
+    Change,
+    PendingChange,
+    Review,
+    SearchCursor,
+)
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS pending (
@@ -50,6 +57,13 @@ CREATE TABLE IF NOT EXISTS rate_windows (
 CREATE INDEX IF NOT EXISTS rate_windows_start ON rate_windows (window_start);
 CREATE TABLE IF NOT EXISTS holds (key TEXT PRIMARY KEY, until REAL NOT NULL);
 CREATE INDEX IF NOT EXISTS audit_at ON audit (at);
+CREATE TABLE IF NOT EXISTS reviews (
+    change_id TEXT NOT NULL, operator TEXT NOT NULL, channel TEXT NOT NULL,
+    risk TEXT NOT NULL, words INTEGER NOT NULL, seen_at REAL NOT NULL,
+    shown_at REAL, decided_at REAL,
+    PRIMARY KEY (change_id, operator)
+);
+CREATE INDEX IF NOT EXISTS reviews_seen_at ON reviews (seen_at);
 """
 # Version 0: no recorded head. Version 1: the head. Version 2: a commit's outcome.
 # Version 3: a change's risk and how many approvals it needs.
@@ -199,6 +213,37 @@ class SqliteState:
             (change_id,),
         ).fetchall()
         return [str(row[0]) for row in rows]
+
+    def note_shown(
+        self, change_id: str, operator: str, channel: str, risk: str, words: int, at: float
+    ) -> None:
+        self._db.execute(
+            "INSERT INTO reviews VALUES (?, ?, ?, ?, ?, ?, ?, NULL) ON CONFLICT DO NOTHING",
+            (change_id, operator, channel, risk, words, at, at),
+        )
+
+    def note_decided(
+        self, change_id: str, operator: str, channel: str, risk: str, words: int, at: float
+    ) -> None:
+        self._db.execute(
+            "INSERT INTO reviews VALUES (?, ?, ?, ?, ?, ?, NULL, ?) "
+            "ON CONFLICT (change_id, operator) DO UPDATE SET decided_at = excluded.decided_at, "
+            "channel = excluded.channel WHERE reviews.decided_at IS NULL",
+            (change_id, operator, channel, risk, words, at, at),
+        )
+
+    def reviews(self, since: float, operator: str | None = None) -> list[Review]:
+        rows = self._db.execute(
+            "SELECT change_id, operator, channel, risk, words, seen_at, shown_at, decided_at "
+            "FROM reviews WHERE seen_at >= ? AND (? IS NULL OR operator = ?) "
+            "ORDER BY seen_at, change_id, operator",
+            (since, operator, operator),
+        ).fetchall()
+        return [Review(*row) for row in rows]
+
+    def purge_reviews(self, before: float) -> int:
+        cursor = self._db.execute("DELETE FROM reviews WHERE seen_at < ?", (before,))
+        return cursor.rowcount
 
     def get_setting(self, key: str) -> str | None:
         row = self._db.execute("SELECT value FROM settings WHERE key = ?", (key,)).fetchone()

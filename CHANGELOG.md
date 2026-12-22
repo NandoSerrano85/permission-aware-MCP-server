@@ -7,6 +7,15 @@ change what tools return.
 
 ### Added
 
+- Approval health. The server times each approval from the moment it first showed that
+  operator the change, against the time the change takes to skim. An operator who, over
+  7 days, approves 95% or more of what they are shown, half or more of it faster than it
+  can be skimmed (at least 10 timed approvals), is flagged: one `approval-health` entry in
+  the audit log when they cross the line, a "How carefully changes are read" section on
+  the console, and `ticket-mcp reviews` at the terminal. It blocks nothing. PostgreSQL
+  schema version 6 adds the `reviews` table: run `ticket-mcp state migrate --grant-to
+  <role>`.
+
 - An operators' console at `/approve`, in remote mode. Operators see the queue of
   changes waiting for approval, tool-call outcomes and approvals over the last 24 hours,
   7 days or 30 days, and each user's calls against the rate limit, from a new read-only
