@@ -113,6 +113,7 @@ disappears.
 | T | Two replicas commit the same approved change | The claim is one conditional `UPDATE`; of any number at once, one succeeds (C18) |
 | T | Concurrent appends fork the audit chain | Each append locks the single head row, so appends are applied one at a time (C18) |
 | R | A compromised server rewrites, deletes or rewinds its own log | Triggers refuse it for every role; the server's role has no such grant and cannot alter the schema (C18) |
+| R | Whoever owns the database or state file rewrites the whole log with fresh hashes, or cuts off its newest entries | Signed checkpoints of the newest entry, kept where the operator cannot change them; `audit verify` checks the log or an export against them and names the rewritten or missing entry (C27) |
 | I | The connection URL and its password leak | Read from the environment only; errors name the failure, never the URL (C10, C18) |
 
 **6a. Server → trace collector (`TICKET_MCP_TRACING`).** Whoever can read the collector, often a wider group than can read the audit log.
@@ -135,8 +136,9 @@ disappears.
 
 - **A compromised host or state file owner.** Someone who can run code as the server's
   user can read the credentials and rewrite everything. The hash chain shows edits and
-  deletions; it does not stop them. Anchoring the log head outside the host is on the
-  roadmap.
+  deletions; it does not stop them. Signed checkpoints kept off the host (C27) show a
+  rewrite after the fact, back to the newest checkpoint; entries written after it can
+  still be rewritten until the next one.
 - **The scope file itself.** Whoever edits it decides access. Review it like code.
 - **The authorization server.** It signs users in and issues tokens; this server only
   checks them. A compromised authorization server can mint a token for anyone.
@@ -148,8 +150,8 @@ disappears.
 - **Several server processes.** With PostgreSQL state, any number of processes share
   one store, one audit chain and one set of call counts.
 - **The database's owner.** Whoever owns the schema can drop the triggers and rewrite
-  the log. The chain shows edits; anchoring its head outside the database is on the
-  roadmap.
+  the log. The chain shows edits; signed checkpoints kept outside the database show a
+  rewrite of anything up to the newest checkpoint (C27).
 - **Shadow servers and inter-agent messaging** (MCP09, ASI07): governance of the
   deploying organisation, not of one server.
 - **The client's own behaviour**, such as whether it shows tool annotations or asks the

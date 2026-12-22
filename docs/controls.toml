@@ -398,3 +398,19 @@ evidence = [
   "tests/test_oversight.py::test_the_terminal_report_names_who_is_flagged_and_why",
   "tests/test_dashboard.py::test_review_health_is_timed_from_the_page_showing_the_change",
 ]
+
+[[control]]
+id = "C27"
+threat = "Whoever runs the server rewrites the whole audit log, or cuts off its newest entries, recomputing every hash so the chain still checks; or a security team cannot read the log without a custom parser, so nobody outside the operator looks at it."
+control = "`ticket-mcp audit checkpoint` signs the newest entry's number and hash with an Ed25519 key kept in a file only its owner reads, and never signs a log whose chain is broken. The signed bytes are documented canonical JSON, so anyone with the public key can check a checkpoint without this package. `audit export` writes every entry as JSON lines; `audit verify --log` checks such an export, away from the server, against any number of checkpoints, and reports a rewritten entry, removed entries or an altered checkpoint. `audit export --format ocsf` writes each entry as an OCSF API Activity (6003) event carrying its previous and own hash. Keeping checkpoints where the operator cannot change them, such as storage under a compliance retention lock or a timestamp authority's receipt, is the deployment's part."
+owasp_mcp = ["MCP08"]
+owasp_asi = ["ASI10"]
+cosai = ["T12"]
+evidence = [
+  "tests/test_checkpoints.py::test_a_log_rewritten_from_the_start_keeps_a_valid_chain_but_fails_its_checkpoint",
+  "tests/test_checkpoints.py::test_an_export_cut_short_fails_an_older_checkpoint",
+  "tests/test_checkpoints.py::test_an_edited_checkpoint_or_one_from_another_key_is_caught",
+  "tests/test_checkpoints.py::test_a_checkpoint_can_be_checked_without_this_package",
+  "tests/test_checkpoints.py::test_a_broken_log_is_never_signed",
+  "tests/test_checkpoints.py::test_each_entry_is_an_ocsf_api_activity_event",
+]

@@ -7,6 +7,14 @@ change what tools return.
 
 ### Added
 
+- Audit checkpoints anyone can check. `ticket-mcp audit keygen` makes an Ed25519 key
+  pair; `audit checkpoint` signs the newest entry's number and hash
+  (`TICKET_MCP_AUDIT_SIGNING_KEY`), and never signs a broken log. `audit export` writes
+  every entry as JSON lines, and `audit verify --log FILE --checkpoint FILE --public-key
+  FILE` checks an export, away from the server, against the checkpoints: a log rewritten
+  with fresh hashes, or cut short, no longer matches. `audit export --format ocsf`
+  writes OCSF API Activity (6003) events, with both chain hashes, for a SIEM.
+
 - Approval health. The server times each approval from the moment it first showed that
   operator the change, against the time the change takes to skim. An operator who, over
   7 days, approves 95% or more of what they are shown, half or more of it faster than it
