@@ -103,8 +103,9 @@ class ScopePolicy:
             )
         return None
 
-    def check_change(self, user: str, change: Change) -> str | None:
-        """May this user request this change?"""
+    def check_change(self, user: str, change: Change, ticket: Ticket | None = None) -> str | None:
+        """May this user request this change? The scope file's rules do not depend on the
+        ticket, so ``ticket`` is not read."""
         scope = self.users.get(user)
         if scope is None:
             return f"user '{user}' has no scope"

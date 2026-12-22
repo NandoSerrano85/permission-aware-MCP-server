@@ -36,6 +36,7 @@ from ticketmcp.domain.models import (
     Ticket,
 )
 from ticketmcp.domain.outcomes import discrepancy, kept_refusal, kept_result, landed, read_kept
+from ticketmcp.domain.policy import PolicyEngine
 from ticketmcp.domain.risk import HIGH, LOW, approvals_needed, classify
 from ticketmcp.domain.sanitize import HANDLING, InvalidInput, clean_text
 from ticketmcp.domain.scopes import ScopePolicy
@@ -119,12 +120,17 @@ class TicketService:
         token_check: Callable[[str], str | None] | None = None,
         account: str = "shared",
         notifier: ApprovalNotifier | None = None,
+        engine: PolicyEngine | None = None,
     ) -> None:
         """``account`` names the ticketing-system account this user's calls are made with:
         "shared" for the integration account, or the user's own in per-user mode. When the
-        ticketing system says to slow down, every user of that account waits."""
+        ticketing system says to slow down, every user of that account waits.
+
+        ``engine`` decides who may call a tool, see a ticket or change it: the scope file
+        itself unless given, or Cedar. The scope file still sets limits and approvals."""
         self._backend = backend
         self._policy = policy
+        self._engine: PolicyEngine = engine if engine is not None else policy
         self._state = state
         self._user = user
         self._clock = clock
@@ -185,7 +191,7 @@ class TicketService:
         self._check_rate(tool, arguments)
         reason = (
             self._switched_off(tool)
-            or self._policy.check_tool(self._user, tool)
+            or self._engine.check_tool(self._user, tool)
             or (self._token_check(tool) if self._token_check is not None else None)
         )
         if reason:
@@ -299,7 +305,7 @@ class TicketService:
         A token's scopes are not considered: a tool the user's scope allows is listed even
         when the current token lacks its scope, so that calling it can ask for the scope."""
         return (
-            self._switched_off(tool) is None and self._policy.check_tool(self._user, tool) is None
+            self._switched_off(tool) is None and self._engine.check_tool(self._user, tool) is None
         )
 
     # --- read tools --------------------------------------------------------------
@@ -339,7 +345,7 @@ class TicketService:
         if start:
             detail += f" from position {start}"
         if dropped:
-            detail += f", {dropped} dropped: backend ignored the group filter"
+            detail += f", {dropped} dropped: outside the user's scope"
         if next_position is not None:
             result["next_cursor"] = self._issue_cursor(term, next_position)
             detail += f", cursor issued for position {next_position}"
@@ -352,10 +358,11 @@ class TicketService:
         """One page of in-scope matches from ``start``.
 
         Returns the page, the position the next page starts at (``None`` when there are
-        no more matches), and how many tickets the backend returned outside the user's
-        groups. One match more than the page is asked for, to learn whether there is a
-        next page. Every ticket is checked again here, in case a backend ignores the
-        filter; such tickets are dropped and the page is filled from further on, so a
+        no more matches), and how many tickets the backend returned that the policy
+        refused: outside the user's groups, or refused by a Cedar rule. One match more
+        than the page is asked for, to learn whether there is a next page. Every ticket
+        is checked again here, in case a backend ignores the filter or a Cedar rule is
+        narrower; such tickets are dropped and the page is filled from further on, so a
         hidden ticket never takes a place in the page.
         """
         want = size + 1
@@ -364,7 +371,7 @@ class TicketService:
         for _ in range(FILL_ROUNDS):
             found = self._backend.search_tickets(term, want, groups, offset=position)[:want]
             for index, ticket in enumerate(found):
-                if self._policy.check_ticket(self._user, ticket) is None:
+                if self._engine.check_ticket(self._user, ticket) is None:
                     kept.append((ticket, position + index + 1))
                 else:
                     dropped += 1
@@ -411,7 +418,7 @@ class TicketService:
         )
         if ticket is None:
             raise self._deny(tool, arguments, NOT_FOUND, f"ticket {valid} does not exist")
-        reason = self._policy.check_ticket(self._user, ticket)
+        reason = self._engine.check_ticket(self._user, ticket)
         if reason:
             raise self._deny(tool, arguments, NOT_FOUND, reason)
         return ticket
@@ -466,10 +473,11 @@ class TicketService:
         if state is not None:
             self._guarded("update_ticket", arguments, lambda: sanitize.state_name(state))
         change = Change(work_note=note, state=state)
-        reason = self._policy.check_change(self._user, change)
+        ticket = self._scoped_ticket("update_ticket", arguments, number)
+        # Checked against the ticket as it is, so a rule can depend on its current state.
+        reason = self._engine.check_change(self._user, change, ticket)
         if reason:
             raise self._deny("update_ticket", arguments, f"not permitted: {reason}", reason)
-        ticket = self._scoped_ticket("update_ticket", arguments, number)
         now = self._clock()
         risk = classify(self._policy.approvals, ticket, change)
         needed = approvals_needed(self._policy.approvals, risk)
@@ -565,7 +573,7 @@ class TicketService:
         assert pending is not None
         ticket = self._scoped_ticket("update_ticket", arguments, pending.ticket_number)
         # Scope is checked again: it may have been narrowed since the preview.
-        reason = self._policy.check_change(self._user, pending.change)
+        reason = self._engine.check_change(self._user, pending.change, ticket)
         if reason:
             raise self._deny("update_ticket", arguments, f"not permitted: {reason}", reason)
         current = fingerprint(

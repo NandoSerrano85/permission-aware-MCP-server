@@ -23,6 +23,16 @@ Configuration comes from environment variables only:
     SERVICENOW_JWT_KEY_FILE  the server's RSA private key (chmod 600), for per-user
     SERVICENOW_JWT_KEY_ID    the key id ServiceNow's verifier map has for it
 
+Policy engine (Cedar needs pip install 'ticketmcp[cedar]'; see `ticket-mcp policy`):
+
+    TICKET_MCP_POLICY_ENGINE  "scopes" (default): the scope file decides who may call a
+                         tool, read a ticket or change it. "cedar": Cedar decides, with
+                         the scope file compiled to Cedar plus TICKET_MCP_CEDAR_POLICIES.
+                         "cedar-log-only": the scope file decides, and each question on
+                         which Cedar would decide otherwise is logged
+    TICKET_MCP_CEDAR_POLICIES  a file of your own Cedar policies, added to the compiled
+                         scope file: forbid rules to narrow it, such as state transitions
+
 Remote mode (`ticket-mcp serve --http`) takes the user from each request's access token
 instead of TICKET_MCP_USER, and needs:
 
@@ -78,6 +88,7 @@ from typing import cast
 import uvicorn
 
 from ticketmcp import checkpoints, telemetry
+from ticketmcp.adapters.cedar import CedarEngine, CedarPolicyError, LogOnly, validate
 from ticketmcp.adapters.fake_backend import FakeBackend
 from ticketmcp.adapters.servicenow import ServiceNowBackend
 from ticketmcp.adapters.servicenow_auth import PerUserServiceNow, load_signing_key
@@ -88,6 +99,7 @@ from ticketmcp.domain import oversight
 from ticketmcp.domain.audit import GENESIS, first_broken_link, first_problem
 from ticketmcp.domain.audit_export import ExportError, read_lines, to_line, to_ocsf
 from ticketmcp.domain.models import MODES, TOOLS, AuditEntry, AuditHead
+from ticketmcp.domain.policy import SCHEMA, PolicyEngine, compile_scopes
 from ticketmcp.domain.sanitize import visible
 from ticketmcp.domain.scopes import ScopeConfigError, ScopePolicy, parse_policy
 from ticketmcp.operator import (
@@ -141,6 +153,45 @@ def _policy() -> ScopePolicy:
         return load_policy(local)
     # Installed without a checkout, on sample data: the sample users are enough to try it.
     return load_policy(SAMPLES / "scopes.toml")
+
+
+ENGINES = ("scopes", "cedar", "cedar-log-only")
+
+
+def _cedar_policies(path: Path | None = None) -> tuple[str, str] | None:
+    """The operator's own Cedar policies and where they came from, if there are any."""
+    if path is None:
+        configured = os.environ.get("TICKET_MCP_CEDAR_POLICIES")
+        if not configured:
+            return None
+        path = Path(configured)
+    try:
+        return path.read_text(encoding="utf-8"), str(path)
+    except (OSError, UnicodeDecodeError) as exc:
+        why = exc.strerror if isinstance(exc, OSError) else "not UTF-8 text"
+        raise CliError(f"{path}: cannot read Cedar policies ({why})") from None
+
+
+def _engine(policy: ScopePolicy) -> PolicyEngine:
+    """The policy engine TICKET_MCP_POLICY_ENGINE names, built and checked at start."""
+    kind = os.environ.get("TICKET_MCP_POLICY_ENGINE") or "scopes"
+    if kind not in ENGINES:
+        raise CliError(f"TICKET_MCP_POLICY_ENGINE must be one of {', '.join(ENGINES)}")
+    extra = _cedar_policies()
+    if kind == "scopes":
+        if extra is not None:
+            # A rule file that is silently ignored is worse than none.
+            raise CliError(
+                "TICKET_MCP_CEDAR_POLICIES is set, but TICKET_MCP_POLICY_ENGINE is scopes, so "
+                "those policies would be ignored; set the engine to cedar or cedar-log-only"
+            )
+        return policy
+    try:
+        cedar = CedarEngine(policy, extra[0] if extra else "")
+    except CedarPolicyError as exc:
+        source = f"{extra[1]} with the scope file" if extra else "the scope file as Cedar"
+        raise CliError(f"{source}: {exc}") from None
+    return cedar if kind == "cedar" else LogOnly(policy, cedar)
 
 
 def _in_checkout() -> bool:
@@ -344,6 +395,7 @@ def _serve_stdio() -> int:
     if user not in policy.users:
         raise CliError("TICKET_MCP_USER must name a user in the scope file")
     enabled, read_only = _enabled_tools(), _read_only()
+    engine = _engine(policy)
     with _open_state(shared=True) as state:
         backend = _backend(policy, [user])
         per_user = isinstance(backend, PerUserServiceNow)
@@ -357,6 +409,7 @@ def _serve_stdio() -> int:
             enabled_tools=enabled,
             read_only=read_only,
             account=f"user:{user}" if per_user else "shared",
+            engine=engine,
         )
         build_server(service).run("stdio")
     return EXIT_OK
@@ -379,6 +432,7 @@ def _serve_http(args: argparse.Namespace) -> int:
         algorithms=config.algorithms,
         leeway_seconds=config.leeway_seconds,
     )
+    engine = _engine(policy)
     slack = slack_settings()
     if slack is not None and not any(s.slack_user and s.may_approve for s in policy.users.values()):
         raise CliError(
@@ -398,6 +452,7 @@ def _serve_http(args: argparse.Namespace) -> int:
                 if slack is not None and client is not None
                 else None
             ),
+            engine=engine,
         )
         actions = (
             SlackActions(slack, policy, state, client)
@@ -546,6 +601,30 @@ def _cmd_tools(args: argparse.Namespace) -> int:
         print(json.dumps(manifest, indent=2, ensure_ascii=False))
     else:
         print(manifest["sha256"])
+    return EXIT_OK
+
+
+def _cmd_policy(args: argparse.Namespace) -> int:
+    """Print the schema or the compiled scope file, or check Cedar policies."""
+    if args.action == "schema":
+        print(SCHEMA, end="")
+        return EXIT_OK
+    compiled = compile_scopes(_policy())
+    if args.action == "compile":
+        print(compiled, end="")
+        return EXIT_OK
+    extra = _cedar_policies(args.cedar)
+    text = compiled + ("\n" + extra[0] if extra else "")
+    try:
+        problems = validate(text)
+    except CedarPolicyError as exc:
+        raise CliError(str(exc)) from None
+    source = f"the scope file and {extra[1]}" if extra else "the scope file"
+    if problems:
+        for problem in problems:
+            print(f"  {problem}", file=sys.stderr)
+        raise CliError(f"{source}: {len(problems)} problem(s) with the Cedar policies")
+    print(f"{source}: valid Cedar, checked against the schema")
     return EXIT_OK
 
 
@@ -866,6 +945,17 @@ def build_parser() -> argparse.ArgumentParser:
         "--out", type=Path, metavar="FILE", help="checkpoint: write it to this new file"
     )
     audit.set_defaults(handler=_cmd_audit)
+    policy_cmd = sub.add_parser(
+        "policy", help="print the Cedar schema or the scope file as Cedar, or check policies"
+    )
+    policy_cmd.add_argument("action", choices=["compile", "schema", "check"])
+    policy_cmd.add_argument(
+        "--cedar",
+        type=Path,
+        metavar="FILE",
+        help="check: your own Cedar policies (default: TICKET_MCP_CEDAR_POLICIES)",
+    )
+    policy_cmd.set_defaults(handler=_cmd_policy)
     demo = sub.add_parser("demo", help="run one scripted session on synthetic tickets")
     demo.add_argument("--state", default="state/demo.sqlite")
     demo.set_defaults(handler=_cmd_demo)

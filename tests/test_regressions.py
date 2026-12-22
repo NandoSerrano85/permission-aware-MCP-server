@@ -129,7 +129,7 @@ def test_a_backend_that_ignores_the_filter_is_caught_and_logged(world: World) ->
     world.backend = Careless([], [])
     found = world.service("alice").search_tickets("acquisition")
     assert [t["number"] for t in found["tickets"]] == ["INC0000002"]
-    assert "1 dropped: backend ignored" in world.state.audit_entries()[-1].detail
+    assert "1 dropped: outside the user's scope" in world.state.audit_entries()[-1].detail
 
 
 def test_a_user_with_no_groups_finds_nothing(world: World) -> None:
