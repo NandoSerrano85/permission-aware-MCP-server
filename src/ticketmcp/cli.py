@@ -48,6 +48,13 @@ Slack approvals (remote mode only; set all four or none):
     TICKET_MCP_SLACK_CHANNEL   the channel id changes are posted to, such as C0123ABCD
     TICKET_MCP_SLACK_TEAM_ID   the Slack workspace id presses must come from, such as T0123ABCD
 
+Signed audit checkpoints (`ticket-mcp audit checkpoint`):
+
+    TICKET_MCP_AUDIT_SIGNING_KEY  the Ed25519 private key file (chmod 600), made with
+                         `ticket-mcp audit keygen`
+    TICKET_MCP_AUDIT_LOG_NAME     the name checkpoints and OCSF events give this log
+                         (default ticket-mcp)
+
 Exit codes: 0 success, 1 the audit chain is broken, 2 a usage or configuration error.
 """
 
@@ -70,7 +77,7 @@ from typing import cast
 
 import uvicorn
 
-from ticketmcp import telemetry
+from ticketmcp import checkpoints, telemetry
 from ticketmcp.adapters.fake_backend import FakeBackend
 from ticketmcp.adapters.servicenow import ServiceNowBackend
 from ticketmcp.adapters.servicenow_auth import PerUserServiceNow, load_signing_key
@@ -78,8 +85,9 @@ from ticketmcp.adapters.slack import SlackClient, SlackNotifier, SlackSettings
 from ticketmcp.adapters.state_postgres import PostgresState, StateUnavailableError, migrate
 from ticketmcp.adapters.state_sqlite import PerThreadState, SqliteState
 from ticketmcp.domain import oversight
-from ticketmcp.domain.audit import first_problem
-from ticketmcp.domain.models import MODES, TOOLS, AuditEntry
+from ticketmcp.domain.audit import GENESIS, first_broken_link, first_problem
+from ticketmcp.domain.audit_export import ExportError, read_lines, to_line, to_ocsf
+from ticketmcp.domain.models import MODES, TOOLS, AuditEntry, AuditHead
 from ticketmcp.domain.sanitize import visible
 from ticketmcp.domain.scopes import ScopeConfigError, ScopePolicy, parse_policy
 from ticketmcp.operator import (
@@ -548,25 +556,154 @@ def _expected_head(text: str) -> tuple[int, str]:
     return int(seq), entry_hash
 
 
-def _cmd_audit(args: argparse.Namespace) -> int:
+def _log_name(args: argparse.Namespace) -> str:
+    return str(
+        args.log_name
+        or os.environ.get(checkpoints.LOG_NAME_ENV, "")
+        or checkpoints.DEFAULT_LOG_NAME
+    )
+
+
+def _read_export(path: Path) -> list[AuditEntry]:
+    try:
+        with path.open(encoding="utf-8") as lines:
+            entries = list(read_lines(lines))
+    except OSError:
+        raise CliError(f"the export {path.name} cannot be read") from None
+    except ExportError as exc:
+        raise CliError(f"the export {path.name}: {exc}") from None
+    if entries and entries[0].seq != 1:
+        raise CliError(
+            f"the export {path.name} starts at entry {entries[0].seq}; verifying needs the "
+            "whole log, so export it without --after-seq"
+        )
+    return entries
+
+
+def _read_checkpoints(args: argparse.Namespace) -> list[tuple[str, checkpoints.Checkpoint]]:
+    if args.checkpoint and not args.public_key:
+        raise CliError("--checkpoint needs --public-key, the key the checkpoints were signed with")
+    found = []
+    for path in args.checkpoint or []:
+        try:
+            found.append((path.name, checkpoints.parse(path.read_text(encoding="utf-8"))))
+        except OSError:
+            raise CliError(f"the checkpoint {path.name} cannot be read") from None
+        except checkpoints.CheckpointError as exc:
+            raise CliError(f"the checkpoint {path.name}: {exc}") from None
+    return found
+
+
+def _verify(args: argparse.Namespace, entries: Sequence[AuditEntry], head: AuditHead | None) -> int:
     expected = _expected_head(args.expect_head) if args.expect_head else None
+    signed = _read_checkpoints(args)
+    public = None
+    if signed:
+        try:
+            public = checkpoints.load_public_key(args.public_key)
+        except checkpoints.CheckpointError as exc:
+            raise CliError(str(exc)) from None
+    # An export has no separate head: only a checkpoint or --expect-head shows that its
+    # newest entries were cut off.
+    broken = first_broken_link(entries) if head is None else first_problem(entries, head)
+    if broken is not None:
+        print(f"AUDIT LOG BROKEN at entry {broken}: it was edited, removed or reordered")
+        return EXIT_BROKEN
+    if expected and expected not in {(e.seq, e.entry_hash) for e in entries}:
+        print(f"AUDIT LOG BROKEN: it no longer contains entry {expected[0]} as recorded")
+        return EXIT_BROKEN
+    for name, checkpoint in signed:
+        assert public is not None
+        if checkpoint.key != checkpoints.key_id(public):
+            raise CliError(
+                f"the checkpoint {name} was signed by key {checkpoint.key}, not by "
+                f"{args.public_key.name} (key {checkpoints.key_id(public)})"
+            )
+        if not checkpoints.signed_by(checkpoint, public):
+            print(f"CHECKPOINT {name} IS FORGED OR ALTERED: its signature does not match it")
+            return EXIT_BROKEN
+        problem = checkpoints.against_log(checkpoint, entries)
+        if problem is not None:
+            print(f"AUDIT LOG BROKEN: checkpoint {name}, made {checkpoint.made_at}: {problem}")
+            return EXIT_BROKEN
+        print(
+            f"checkpoint {name}: entry {checkpoint.seq} matches, signed {checkpoint.made_at} "
+            f"by key {checkpoint.key}"
+        )
+    print(f"audit log intact: {len(entries)} entries, hash chain verified")
+    if entries:
+        print(f"head {entries[-1].seq}:{entries[-1].entry_hash}")
+    if head is None and not signed and not expected:
+        print("An export alone cannot show that its newest entries were removed: add a checkpoint.")
+    return EXIT_OK
+
+
+def _checkpoint(args: argparse.Namespace) -> int:
+    try:
+        key = checkpoints.load_private_key(os.environ.get(checkpoints.KEY_ENV, ""))
+    except checkpoints.CheckpointError as exc:
+        raise CliError(str(exc)) from None
+    if args.out and args.out.exists():
+        raise CliError(f"{args.out.name} exists; a checkpoint is never replaced")
+    with _open_state() as state:
+        entries, head = state.audit_snapshot()
+    broken = first_problem(entries, head)
+    if broken is not None:
+        print(f"AUDIT LOG BROKEN at entry {broken}: not signing it", file=sys.stderr)
+        return EXIT_BROKEN
+    newest = (
+        AuditHead(entries[-1].seq, entries[-1].entry_hash) if entries else AuditHead(0, GENESIS)
+    )
+    try:
+        signed = checkpoints.sign(key, _log_name(args), newest, time.time())
+    except checkpoints.CheckpointError as exc:
+        raise CliError(str(exc)) from None
+    if args.out:
+        with args.out.open("x", encoding="utf-8") as out:
+            out.write(signed.to_json())
+        print(f"checkpoint of entry {signed.seq} written to {args.out}")
+    else:
+        sys.stdout.write(signed.to_json())
+    return EXIT_OK
+
+
+def _keygen(args: argparse.Namespace) -> int:
+    if not args.private_key or not args.public_key:
+        raise CliError("keygen needs --private-key and --public-key, the files to write")
+    try:
+        key = checkpoints.write_key_pair(args.private_key, args.public_key)
+    except checkpoints.CheckpointError as exc:
+        raise CliError(str(exc)) from None
+    print(f"key {key}: private key in {args.private_key} (only you can read it),")
+    print(f"public key in {args.public_key}, for whoever verifies checkpoints.")
+    print(f"Sign with: {checkpoints.KEY_ENV}={args.private_key} ticket-mcp audit checkpoint")
+    return EXIT_OK
+
+
+def _cmd_audit(args: argparse.Namespace) -> int:
+    if args.action == "keygen":
+        return _keygen(args)
+    if args.action == "checkpoint":
+        return _checkpoint(args)
+    if args.action == "verify" and args.log:
+        return _verify(args, _read_export(args.log), None)
     with _open_state() as state:
         everything, head = state.audit_snapshot()
-        broken = first_problem(everything, head)
-        if args.action == "verify":
-            if expected and expected not in {(e.seq, e.entry_hash) for e in everything}:
-                print(f"AUDIT LOG BROKEN: it no longer contains entry {expected[0]} as recorded")
-                return EXIT_BROKEN
-            if broken is None:
-                print(f"audit log intact: {len(everything)} entries, hash chain verified")
-                if everything:
-                    print(f"head {everything[-1].seq}:{everything[-1].entry_hash}")
-                return EXIT_OK
-            print(f"AUDIT LOG BROKEN at entry {broken}: it was edited, removed or reordered")
-            return EXIT_BROKEN
-        shown = [e for e in everything if args.session in (None, e.session)]
-    for entry in shown:
-        print(format_entry(entry))
+    if args.action == "verify":
+        return _verify(args, everything, head)
+    if args.action == "export":
+        log = _log_name(args)
+        for entry in everything:
+            if entry.seq <= args.after_seq:
+                continue
+            if args.format == "ocsf":
+                print(json.dumps(to_ocsf(entry, log), sort_keys=True, ensure_ascii=False))
+            else:
+                print(to_line(entry))
+        return EXIT_OK
+    for entry in everything:
+        if args.session in (None, entry.session):
+            print(format_entry(entry))
     return EXIT_OK
 
 
@@ -691,13 +828,42 @@ def build_parser() -> argparse.ArgumentParser:
     tools = sub.add_parser("tools", help="print the SHA-256 of the tool definitions")
     tools.add_argument("--json", action="store_true", help="print every definition too")
     tools.set_defaults(handler=_cmd_tools)
-    audit = sub.add_parser("audit", help="show or verify the audit log")
-    audit.add_argument("action", choices=["show", "verify"])
-    audit.add_argument("--session", help="show one session only")
+    audit = sub.add_parser(
+        "audit", help="show, verify, export or sign checkpoints of the audit log"
+    )
+    audit.add_argument("action", choices=["show", "verify", "export", "checkpoint", "keygen"])
+    audit.add_argument("--session", help="show: one session only")
     audit.add_argument(
         "--expect-head",
         metavar="SEQ:HASH",
         help="verify: also require this head, recorded earlier and kept somewhere else",
+    )
+    audit.add_argument(
+        "--log", type=Path, metavar="FILE", help="verify: a JSON-lines export, not the state"
+    )
+    audit.add_argument(
+        "--checkpoint",
+        type=Path,
+        action="append",
+        metavar="FILE",
+        help="verify: a signed checkpoint the log must still match (repeatable)",
+    )
+    audit.add_argument(
+        "--public-key",
+        type=Path,
+        metavar="FILE",
+        help="verify: the checkpoint key; keygen: where to write it",
+    )
+    audit.add_argument("--private-key", type=Path, metavar="FILE", help="keygen: where to write it")
+    audit.add_argument(
+        "--format", choices=["jsonl", "ocsf"], default="jsonl", help="export: the form"
+    )
+    audit.add_argument(
+        "--after-seq", type=int, default=0, metavar="N", help="export: only entries after entry N"
+    )
+    audit.add_argument("--log-name", help="checkpoint and export: the log's name")
+    audit.add_argument(
+        "--out", type=Path, metavar="FILE", help="checkpoint: write it to this new file"
     )
     audit.set_defaults(handler=_cmd_audit)
     demo = sub.add_parser("demo", help="run one scripted session on synthetic tickets")
