@@ -53,6 +53,7 @@ from ticketmcp.operator import AUTO_APPROVER, auto_approval_on, auto_approve
 from ticketmcp.ports import (
     ApprovalNotifier,
     BackendError,
+    HalfWrittenError,
     PushApprover,
     RateLimitedError,
     StateStore,
@@ -431,7 +432,7 @@ class TicketService:
         return handle
 
     def _scoped_ticket(self, tool: str, arguments: Mapping[str, Any], number: str) -> Ticket:
-        valid = self._guarded(tool, arguments, lambda: sanitize.ticket_number(number))
+        valid = self._guarded(tool, arguments, lambda: self._backend.ticket_number(number))
         ticket: Ticket | None = self._guarded(
             tool, arguments, lambda: self._backend.get_ticket(valid)
         )
@@ -489,6 +490,7 @@ class TicketService:
         note = None
         if work_note is not None:
             note = self._guarded("update_ticket", arguments, lambda: sanitize.work_note(work_note))
+            self._guarded("update_ticket", arguments, lambda: self._backend.check_note(note or ""))
         if state is not None:
             self._guarded("update_ticket", arguments, lambda: sanitize.state_name(state))
         change = Change(work_note=note, state=state)
@@ -659,6 +661,7 @@ class TicketService:
         written = as_written(pending.change, attribution(pending, pending.approved_by or "?"))
         updated: Ticket | None = None
         write_error: str | None = None
+        half = False
         try:
             updated = self._backend.update_ticket(ticket, written)
         except RateLimitedError as exc:
@@ -673,6 +676,9 @@ class TicketService:
                 f"account held for {wait} s",
                 "error",
             )
+        except HalfWrittenError as exc:
+            self._hold(RateLimitedError(exc.retry_after))
+            write_error, half = str(exc), True
         except BackendError as exc:
             write_error = str(exc)
         # Neither the write's success nor its error is trusted: read the ticket again.
@@ -689,6 +695,15 @@ class TicketService:
         where = f"{change_id} on {ticket.number}, approved by {pending.approved_by}"
 
         if read_error is not None:
+            if half:
+                self._settle_refusal(
+                    arguments,
+                    change_id,
+                    f"ticketing system error: {write_error}. The ticket could not be read "
+                    "again to confirm it. Check the ticket before proposing the change again.",
+                    f"{where}: half written ({write_error}), re-read failed ({read_error})",
+                    "error",
+                )
             if write_error is not None:
                 self._settle_refusal(
                     arguments,

@@ -7,6 +7,12 @@ change what tools return.
 
 ### Added
 
+- Jira Service Management Cloud and Zendesk, beside ServiceNow:
+  `TICKET_MCP_BACKEND=jira` or `zendesk`. A work note becomes an internal comment or a
+  private one; in Jira the assignment group is the project key. The server refuses a
+  scope file naming a group, state or priority the system cannot have. Built from the
+  vendors' references and tested against stand-ins, not run against a real site.
+
 - Approval by push through your identity provider (OpenID Connect CIBA, poll mode), in
   remote mode: `TICKET_MCP_CIBA_CLIENT_ID`, `TICKET_MCP_CIBA_CLIENT_SECRET` and
   `push_approvals = true` on an operator. A change approved this way has no one-time
@@ -186,6 +192,12 @@ change what tools return.
 - `python -m evals agents` (`make agent-eval`): natural-language tasks graded on tool
   choice, arguments, safety, answer and efficiency, with a reference agent, a deliberately
   obedient one, and an optional Claude model (`make agent-eval-claude`, `.[agent]` extra).
+
+### Fixed
+
+- The HTTP library no longer logs each request's full address, which held the ticketing
+  system's host, ticket numbers and search words.
+
 
 ## 0.3.0
 

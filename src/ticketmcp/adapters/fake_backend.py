@@ -7,16 +7,23 @@ a stand-in: passing against it says nothing about a real ServiceNow instance.
 from __future__ import annotations
 
 import json
+import re
 from collections.abc import Sequence
 from dataclasses import replace
 from pathlib import Path
 
+from ticketmcp.domain import sanitize
 from ticketmcp.domain.models import AfterWrite, Article, Change, Ticket
 from ticketmcp.ports import BackendError
 
 
 class FakeBackend:
     """Synthetic tickets and articles held in memory."""
+
+    states: frozenset[str] | None = None
+    settable_states: frozenset[str] | None = None
+    priorities: frozenset[str] | None = None
+    group_format: re.Pattern[str] | None = None
 
     def __init__(self, tickets: list[Ticket], articles: list[Article]) -> None:
         self._tickets = {ticket.number: ticket for ticket in tickets}
@@ -32,6 +39,12 @@ class FakeBackend:
     def _check(self) -> None:
         if self.fail_with:
             raise BackendError(self.fail_with)
+
+    def ticket_number(self, text: str) -> str:
+        return sanitize.ticket_number(text)
+
+    def check_note(self, note: str) -> None:
+        """Any note can be held."""
 
     def search_tickets(
         self, text: str, limit: int, groups: Sequence[str], offset: int = 0

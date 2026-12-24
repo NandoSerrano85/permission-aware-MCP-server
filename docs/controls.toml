@@ -488,3 +488,28 @@ evidence = [
   "tests/test_push_approvals.py::test_each_release_token_needs_the_secret_and_is_for_one_change",
   "tests/test_push_approvals.py::test_a_rejection_wins_over_an_approval_given_while_it_was_on_its_way",
 ]
+
+[[controls]]
+id = "C32"
+threat = "A second ticketing system widens what the agent can reach, shows a customer an internal note, or writes something other than what was approved."
+control = "A search names only the user's own groups and only the term's letters and digits, and is not sent without both. A ticket number must have the system's own shape before it reaches a path. A note is written as internal or private and read back as such, escaped or preformatted so its markup stays text. A scope file naming a group, state or priority the system cannot have stops the server."
+owasp_mcp = ["MCP02", "MCP05", "MCP10"]
+owasp_asi = ["ASI02", "ASI03"]
+cosai = ["T2", "T4"]
+evidence = [
+  "tests/test_jira.py::test_search_names_only_the_users_projects_and_only_words",
+  "tests/test_jira.py::test_a_search_that_cannot_be_bounded_is_not_sent",
+  "tests/test_jira.py::test_only_an_issue_key_reaches_a_path",
+  "tests/test_jira.py::test_requests_are_not_logged_with_their_addresses",
+  "tests/test_jira.py::test_a_leaked_note_is_not_offered_for_another_try",
+  "tests/test_zendesk.py::test_a_note_with_a_placeholder_is_refused_at_the_preview",
+  "tests/test_jira.py::test_an_approved_change_is_an_internal_note_and_then_a_transition",
+  "tests/test_jira.py::test_a_note_that_reached_the_customer_is_not_confirmed",
+  "tests/test_jira.py::test_an_issue_moved_to_another_project_is_judged_where_it_now_is",
+  "tests/test_zendesk.py::test_search_asks_for_the_users_groups_by_id_and_a_phrase_of_words",
+  "tests/test_zendesk.py::test_a_search_that_cannot_be_bounded_is_not_sent",
+  "tests/test_zendesk.py::test_only_a_ticket_id_reaches_a_path",
+  "tests/test_zendesk.py::test_an_approved_change_is_one_private_guarded_update",
+  "tests/test_zendesk.py::test_a_public_comment_does_not_count_as_the_note",
+  "tests/test_zendesk.py::test_the_server_refuses_a_scope_file_naming_what_zendesk_lacks",
+]

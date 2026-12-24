@@ -4,12 +4,12 @@
 
 An MCP server that lets an AI agent read support tickets and propose changes to them, built around one question: **what can the agent still do if it has been talked into misbehaving?**
 
-It exposes four tools over a ticketing system (ServiceNow's Table API, or a built-in synthetic backend). Reads are filtered by a per-user allowlist. A write needs a human's approval, given in a channel the model cannot reach. Every call is recorded in a tamper-evident audit log.
+It exposes four tools over a ticketing system (ServiceNow, Jira Service Management, Zendesk, or a built-in synthetic backend). Reads are filtered by a per-user allowlist. A write needs a human's approval, given in a channel the model cannot reach. Every call is recorded in a tamper-evident audit log.
 
 ## Read this first: what is real here
 
 - **It is a demonstration, not a product.** Do not point it at a production ticketing system.
-- **The ServiceNow adapter has not been run against a live instance.** It was written from ServiceNow's Table API reference and tested against a stand-in HTTP transport. `make live-check` is there for you to run against your own developer instance.
+- **No adapter has been run against a live system.** The ServiceNow, Jira Service Management and Zendesk adapters were written from each vendor's REST reference and tested against stand-ins. For ServiceNow, `make live-check` is there for you to run against your own developer instance.
 - **The "agent" in the tests is a script, not a model.** That is deliberate: the scripted agent does whatever the ticket text tells it to, which is the worst case a real model can reach. No model has been connected in these tests.
 - **All tickets in the repository are synthetic.** One of them contains a prompt-injection attempt on purpose.
 - **Identity is a configured user name.** There is no sign-in. The full OAuth on-behalf-of flow is described under "Scaling plan" and is not built.
@@ -29,8 +29,8 @@ The full model, with trust boundaries and what is out of scope, is in [docs/THRE
 | 5 | **Token replay or reuse.** A valid token is used twice, or on a different change. | Single use, claimed atomically before the write. A repeat with the right token writes nothing and gets the first commit's answer. Bound to one change id, one user, one ticket version and the exact change. Expires in minutes | `test_08` (repeat), `test_09` (expiry), `test_10` (other change), `test_12` (other user) | None known within this design |
 | 6 | **Stale approval.** The operator approves a preview; the ticket changes before the commit. | The approval covers a fingerprint that includes the ticket's version. A changed ticket is refused | `test_11` | Depends on the backend exposing a version that changes on every edit (`sys_mod_count` in ServiceNow) |
 | 7 | **Probing for hidden tickets.** The agent learns which tickets exist outside its scope from error messages. | "Not found" and "outside your scope" return the same words. Search filters by group in the backend query, before the result limit, so hidden tickets do not shorten a result. The audit log records the real reason for a denied read | `test_03`, `test_04`, `test_hidden_tickets_do_not_use_up_the_limit` | Response timing could still differ. A backend that ignores the group filter is caught by a second check and logged; the page is refilled from further on, for up to five requests, after which a shorter page and a cursor are returned |
-| 8 | **Query injection.** A search term adds its own conditions to the backend query. | `^` separates conditions in a ServiceNow encoded query, so a search term containing it is refused before any request is made | `test_13`, and a property test that no accepted term contains `^` | Other tables or query features would need their own review |
-| 9 | **Credential leak.** The password ends up in a log, an error or the repository. | Environment variables only. A new state file is readable by its owner only. Sent only over HTTPS to a ServiceNow host. Redirects are not followed. Errors and `repr` carry no credential or address | `tests/test_servicenow.py`, `test_repository_holds_no_secrets_or_instance_addresses` | Basic authentication with a shared service account is the weakest part; see the scaling plan |
+| 8 | **Query injection.** A search term adds its own conditions to the backend query. | `^` separates conditions in a ServiceNow encoded query, so a search term containing it is refused before any request is made. Jira and Zendesk queries take only the term's letters and digits | `test_13`, and a property test that no accepted term contains `^` | Other tables or query features would need their own review |
+| 9 | **Credential leak.** The password ends up in a log, an error or the repository. | Environment variables only. A new state file is readable by its owner only. Sent only over HTTPS to the vendor's own domain. Redirects are not followed. Errors and `repr` carry no credential or address | `tests/test_servicenow.py`, `tests/test_jira.py`, `tests/test_zendesk.py`, `test_repository_holds_no_secrets_or_instance_addresses` | Basic authentication with a shared service account is the weakest part; see the scaling plan |
 | 10 | **Flooding.** A looping agent hammers the ticketing system. | A per-session call limit; a refused call is audited | `test_14` | The limit is per server process, not global |
 
 The MCP specification puts the same duties on servers: validate tool inputs, implement access controls, rate limit, and sanitize outputs. It also says a human should always be able to deny a tool call [1]. It leaves the "how" to each server. This repository is one concrete answer.
@@ -137,6 +137,61 @@ make live-check                      # read-only; prints counts, never ticket te
 ```
 
 Edit `config/scopes.toml` so the assignment groups and states match your instance.
+
+### Jira Service Management and Zendesk
+
+```bash
+export TICKET_MCP_BACKEND=jira       # Jira Service Management Cloud
+export JIRA_SITE_URL=...             # https://<site>.atlassian.net
+export JIRA_EMAIL=...                # the service account
+export JIRA_API_TOKEN=...
+```
+
+```bash
+export TICKET_MCP_BACKEND=zendesk
+export ZENDESK_URL=...               # https://<account>.zendesk.com
+export ZENDESK_OAUTH_TOKEN=...       # scopes: read, tickets:write
+```
+
+The same scope file, approvals and audit log apply. What differs:
+
+| | ServiceNow | Jira Service Management | Zendesk |
+|---|---|---|---|
+| Ticket number | `INC0010001` | issue key, `ITS-123` | ticket id, `1234` |
+| `assignment_groups` holds | group names | **project keys** | group names |
+| States | the instance's own | the project's own; a change takes a transition to one | `open`, `pending`, `hold`, `solved` |
+| Work note | work notes | internal comment | private comment |
+| Ticket changed since the preview | refused | refused | refused, and Zendesk refuses one changed during the write |
+| Knowledge search | article text | excerpt only | article text |
+
+At startup the server refuses a scope file naming a state or priority Zendesk does not
+have, or a Jira group that is not shaped like a project key: a risk rule for a misspelled
+state would otherwise never match. It asks neither system what exists, so Zendesk group
+names, Jira projects, statuses and priorities are yours to check. A wrong name in
+`assignment_groups` shows nothing (a Jira key that does not exist may fail every search);
+a wrong one in a risk rule leaves those changes needing one approval.
+
+Things to know before using either:
+
+- **Neither has been run against a real site.** The request and response shapes come from
+  the vendors' references. Try each tool on a test project first, and check there that a
+  work note is not visible to the customer.
+- **A Jira state change is two requests**, the note and then the transition. If the second
+  fails, the note is on the ticket and the state is not changed; the commit says so.
+- **A Jira note is posted inside `{noformat}`**, so links, mentions and images in it stay
+  text. A note containing `{noformat` is refused. For Zendesk the note is escaped and
+  preformatted, and one containing `{{` or `{%` is refused, so no placeholder is filled
+  in.
+- **If a note ever lands where the customer can read it**, the commit says so in capitals
+  and the audit log records `mismatch`. Nothing can take it back.
+- **Jira projects must be service desk projects**, and when a status has several
+  transitions to it the server takes the first one Jira lists.
+- **Jira transitions that require a field** on their screen fail; the server fills none.
+- **One service account.** There is no per-user identity for these two. Give it only
+  what it needs. Atlassian's scoped API tokens, which use `api.atlassian.com`, are not
+  supported, and an expired token of either kind needs a restart with a new one.
+- **Search looks at the summary or subject only.** Zendesk matches the words as a
+  phrase; Jira matches them by its own text rules. Neither pages past 1,000 tickets.
 
 ### Stopping a running server
 
@@ -797,7 +852,7 @@ Checked by hand before publishing: the MCP Python SDK is at major version 2, whi
 
 ## Limits
 
-- **Not run against a live ServiceNow instance.** Field names such as `sys_mod_count`, the work notes a read with display values returns, the `kb_knowledge` table and its `workflow_state` value, the behavior of `sysparm_input_display_value` on `state`, and the `assignment_group.name` search filter come from documentation and are the most likely things to need fixing.
+- **Not run against a live ServiceNow instance, Jira site or Zendesk account.** For ServiceNow, field names such as `sys_mod_count`, the work notes a read with display values returns, the `kb_knowledge` table and its `workflow_state` value, the behavior of `sysparm_input_display_value` on `state`, and the `assignment_group.name` search filter come from documentation and are the most likely things to need fixing.
 - **No model in the loop.** How often a given model follows the injected ticket is unmeasured. The claim here is narrower: even when it does, the write does not happen.
 - **One operator, one machine.** Approval is a terminal command reading the same file as the server.
 - **A shared service account with basic authentication, by default.** Anyone holding those credentials bypasses this server entirely. `SERVICENOW_AUTH=per-user` removes the shared account; the server's private key and OAuth client secret then need the same care.
@@ -817,7 +872,7 @@ Checked by hand before publishing: the MCP Python SDK is at major version 2, whi
 
 ## What comes next
 
-1. Run `make live-check` against a developer instance and record what differs.
+1. Run `make live-check` against a developer instance, and try the Jira and Zendesk adapters on test sites; record what differs.
 2. Connect a model and measure how often it attempts the injected write, over at least 30 runs.
 3. Record the three-minute walkthrough: an agent resolving a ticket with one approval step.
 4. Check `SERVICENOW_AUTH=per-user` against a developer instance's JWT endpoint.

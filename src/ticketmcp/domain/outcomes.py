@@ -25,7 +25,9 @@ def discrepancy(change: Change, after: AfterWrite | None) -> str | None:
     if after is None:
         return "the ticket can no longer be found"
     differences = []
-    if not after.note_found:
+    if after.exposed:
+        differences.append("THE WORK NOTE WAS POSTED WHERE THE CUSTOMER CAN READ IT")
+    elif not after.note_found:
         differences.append("its work notes do not include this change")
     if change.state is not None and after.ticket.state.casefold() != change.state.casefold():
         differences.append(
@@ -36,7 +38,7 @@ def discrepancy(change: Change, after: AfterWrite | None) -> str | None:
 
 def landed(after: AfterWrite | None) -> bool:
     """Whether the re-read shows any trace of this change: its work note."""
-    return after is not None and after.note_found
+    return after is not None and (after.note_found or after.exposed)
 
 
 def kept_result(result: dict[str, Any]) -> str:
