@@ -398,7 +398,7 @@ function reviewRow(row) {
       ? `${n(row.quick)} of ${n(timed)} quicker than skimming · median ${duration(row.median_seconds)}, skim ${duration(row.median_reading)}`
       : "No timed approvals",
   ];
-  if (row.untimed) lines.push(`${n(row.untimed)} from Slack, not timed`);
+  if (row.untimed) lines.push(`${n(row.untimed)} from Slack or push, not timed`);
   return h(
     "li",
     { class: "review" + (row.flagged ? " flagged" : "") },
@@ -431,7 +431,7 @@ function reviews(data) {
     `flagged after at least ${r.rule.min_timed} timed approvals when they approved ` +
     `${Math.round(r.rule.approve_share * 100)}% or more of the changes shown to them and ` +
     `${Math.round(r.rule.quick_share * 100)}% or more came that quickly. ` +
-    "Approvals from Slack cannot be timed. A flag is a reason to talk, not a block.";
+    "Approvals from Slack or a push cannot be timed. A flag is a reason to talk, not a block.";
   const empty = r.operators.length === 0;
   $("reviews-empty").hidden = !empty;
   $("reviews-empty").textContent = empty ? `No one approved a change in the last ${plural(r.window_days, "day", "days")}.` : "";

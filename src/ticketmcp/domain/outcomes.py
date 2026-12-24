@@ -44,9 +44,21 @@ def kept_result(result: dict[str, Any]) -> str:
     return json.dumps({"result": result}, sort_keys=True, separators=(",", ":"))
 
 
+# What a commit is told of a change an operator rejected on their own device.
+REJECTED = (
+    "an operator rejected this change on their device. Nothing was written. Do not propose "
+    "it again unless the user asks"
+)
+
+
 def kept_refusal(message: str) -> str:
     """A commit's refusal, as kept for a repeat."""
     return json.dumps({"refusal": message}, sort_keys=True, separators=(",", ":"))
+
+
+def was_rejected(outcome: str | None) -> bool:
+    """Whether a change's kept outcome is an operator's rejection."""
+    return outcome == kept_refusal(REJECTED)
 
 
 def read_kept(text: str) -> tuple[dict[str, Any] | None, str | None]:

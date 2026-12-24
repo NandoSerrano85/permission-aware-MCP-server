@@ -42,6 +42,10 @@ search_cursor_minutes = 10
 # subject = "00u-carol-5b1e"
 # slack_user = "U0123ABCD"
 # may_approve = true
+# # Also ask her on her own device when a change waits (remote mode, CIBA). The login
+# # hint is her issuer and subject unless your provider wants an email or a user name.
+# push_approvals = true
+# push_login_hint = "carol@example.com"
 
 # A program that signs in with its own client credentials (remote mode). It approves
 # nothing, and every change it proposes waits for a person.

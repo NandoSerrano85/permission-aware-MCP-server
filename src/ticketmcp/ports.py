@@ -76,6 +76,18 @@ class ApprovalNotifier(Protocol):
         ...
 
 
+class PushApprover(Protocol):
+    """Asks operators on their own devices, and releases what they approve there."""
+
+    def send(self, pending: PendingChange) -> int:
+        """Ask about a stored change. Returns how many operators were asked."""
+        ...
+
+    def release_token(self, change_id: str) -> str:
+        """The token a change released by push is committed with, by the server."""
+        ...
+
+
 class StateStore(Protocol):
     """Pending changes and the audit log, shared by the server and the approval command."""
 

@@ -153,11 +153,14 @@ def record_approval(
     clock: Callable[[], float],
     shown: PendingChange | None = None,
     channel: str = "terminal",
+    release: str | None = None,
 ) -> ApprovalProgress:
     """Record one operator's approval, in a span that holds the progress and never the
     operator's name. See ``_record_approval``. ``channel`` names where it was given."""
     with telemetry.span("ticketmcp approve"):
-        progress = _record_approval(state, change_id, approver, limits, clock, shown, channel)
+        progress = _record_approval(
+            state, change_id, approver, limits, clock, shown, channel, release
+        )
         telemetry.annotate(
             {
                 "ticketmcp.change_id": change_id,
@@ -231,8 +234,13 @@ def _record_approval(
     clock: Callable[[], float],
     shown: PendingChange | None,
     channel: str,
+    release: str | None,
 ) -> ApprovalProgress:
     """Record one operator's approval. The token is minted when the last one needed is in.
+
+    ``release`` is used as the token instead, where no operator can be shown one: the
+    server derived it, and commits the change for the person it was proposed for (see
+    ``ticketmcp.push``).
 
     ``shown`` is the change as the operator was shown it. If the stored change differs
     from it, or no longer matches its own fingerprint, nothing is approved: what the
@@ -292,7 +300,7 @@ def _record_approval(
             f"{where}: approval {len(approvers)} of {pending.approvals_needed}",
         )
         return ApprovalProgress(tuple(approvers), pending.approvals_needed, None)
-    token = secrets.token_urlsafe(18)
+    token = release or secrets.token_urlsafe(18)
     if not state.approve(
         change_id,
         hash_token(token, pending.fingerprint),
@@ -315,6 +323,7 @@ def approve_as_shown(
     *,
     channel: str,
     session: str,
+    release: str | None = None,
 ) -> ApprovalProgress:
     """Record an approval given away from the terminal, of the change shown as
     ``fingerprint``: on the approval page, or by a button in Slack.
@@ -343,7 +352,7 @@ def approve_as_shown(
         )
         raise ApprovalError("this change differs from the one you were shown; nothing was approved")
     return record_approval(
-        state, change_id, approver, limits, clock, shown=pending, channel=channel
+        state, change_id, approver, limits, clock, shown=pending, channel=channel, release=release
     )
 
 

@@ -43,6 +43,10 @@ class UserScope:
     # A program, not a person: it signs in with its own credentials (client
     # credentials). It can never approve, and nothing it proposes is approved unseen.
     service: bool = False
+    # Ask this operator on their own device (CIBA), and the login hint their identity
+    # provider knows them by, when it is not their issuer and subject.
+    push_approvals: bool = False
+    push_login_hint: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -190,6 +194,18 @@ def parse_policy(raw: Mapping[str, Any]) -> ScopePolicy:
                 f"users.{name} is a service, which approves nothing: remove may_approve "
                 "and slack_user"
             )
+        push = section.get("push_approvals", False)
+        if not isinstance(push, bool):
+            raise ScopeConfigError(f"users.{name}.push_approvals must be true or false")
+        if push and (not may_approve or subject is None):
+            raise ScopeConfigError(f"users.{name}.push_approvals needs may_approve and a subject")
+        hint = section.get("push_login_hint")
+        if hint is not None and (
+            not isinstance(hint, str) or not hint.strip() or not hint.isprintable() or not push
+        ):
+            raise ScopeConfigError(
+                f"users.{name}.push_login_hint must be a non-empty string, with push_approvals"
+            )
         users[name] = UserScope(
             frozenset(tools),
             frozenset(groups),
@@ -200,6 +216,8 @@ def parse_policy(raw: Mapping[str, Any]) -> ScopePolicy:
             may_approve,
             slack_user,
             service,
+            push,
+            hint,
         )
     limits_raw = dict(raw.get("limits", {}))
     for key, value in limits_raw.items():

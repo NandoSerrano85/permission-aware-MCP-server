@@ -23,6 +23,7 @@ from ticketmcp.domain.approvals import (
     attribution,
     commit_refusal,
     fingerprint,
+    hash_token,
     is_repeat,
 )
 from ticketmcp.domain.audit import hash_arguments
@@ -35,7 +36,15 @@ from ticketmcp.domain.models import (
     SearchCursor,
     Ticket,
 )
-from ticketmcp.domain.outcomes import discrepancy, kept_refusal, kept_result, landed, read_kept
+from ticketmcp.domain.outcomes import (
+    REJECTED,
+    discrepancy,
+    kept_refusal,
+    kept_result,
+    landed,
+    read_kept,
+    was_rejected,
+)
 from ticketmcp.domain.policy import PolicyEngine
 from ticketmcp.domain.risk import HIGH, LOW, approvals_needed, classify
 from ticketmcp.domain.sanitize import HANDLING, InvalidInput, clean_text
@@ -44,6 +53,7 @@ from ticketmcp.operator import AUTO_APPROVER, auto_approval_on, auto_approve
 from ticketmcp.ports import (
     ApprovalNotifier,
     BackendError,
+    PushApprover,
     RateLimitedError,
     StateStore,
     TicketBackend,
@@ -121,6 +131,7 @@ class TicketService:
         account: str = "shared",
         notifier: ApprovalNotifier | None = None,
         engine: PolicyEngine | None = None,
+        push: PushApprover | None = None,
     ) -> None:
         """``account`` names the ticketing-system account this user's calls are made with:
         "shared" for the integration account, or the user's own in per-user mode. When the
@@ -138,6 +149,9 @@ class TicketService:
         self._account = account
         # Tells operators a change awaits them (Slack); None to leave it to the user.
         self._notifier = notifier
+        # Asks operators on their own devices; a change approved there is committed
+        # without a token. None where CIBA is not set up.
+        self._push = push
         # Set when the server starts. They can narrow the scope file, never widen it.
         self._enabled_tools = enabled_tools
         self._read_only = read_only
@@ -298,6 +312,11 @@ class TicketService:
     def record_refusal(self, tool: str, reason: str) -> None:
         """Audit a call refused before its body was read, such as a step-up challenge."""
         self._audit(_tool_name(tool), {}, "denied", reason)
+
+    @property
+    def releases_by_push(self) -> bool:
+        """Whether a commit may come without a token, for a change approved by push."""
+        return self._push is not None
 
     def may_use(self, tool: str) -> bool:
         """Whether to offer a tool to this user. Every call is still checked and audited.
@@ -548,6 +567,14 @@ class TicketService:
             "up. The approval token is shown to the operator only. Ask the user for it; do "
             "not guess it."
         )
+        sent = self._send_push(pending)
+        if sent:
+            result["push_sent"] = sent
+            result["next_step"] += (
+                f" {sent} operator(s) were also asked on their own device. If their approval "
+                "there completes it, no token is issued: commit with the change_id alone "
+                "once the user says it is approved."
+            )
         if self._notifier is not None:
             try:
                 self._notifier.awaiting_approval(pending)
@@ -555,22 +582,44 @@ class TicketService:
                 log.exception("could not tell operators about %s", pending.change_id)
         return result
 
+    def _send_push(self, pending: PendingChange) -> int:
+        if self._push is None:
+            return 0
+        try:
+            return self._push.send(pending)
+        except Exception:  # a push must never cost the preview
+            log.exception("could not push %s to operators", pending.change_id)
+            return 0
+
     def commit_change(self, change_id: str, approval_token: str) -> dict[str, Any]:
-        """Apply a previewed change, if an operator approved exactly that change."""
+        """Apply a previewed change, if an operator approved exactly that change.
+
+        An empty token is accepted only where push approvals are set up, and matches only
+        a change whose approval a push completed."""
         # The token is deliberately left out of the audited arguments.
         arguments = {"mode": "commit", "change_id": change_id}
         self._enter("update_ticket", arguments)
+        released = not approval_token and self._push is not None
+        if released:
+            assert self._push is not None
+            approval_token = self._push.release_token(change_id)
         now = self._clock()
         pending = self._state.get_pending(change_id)
         if pending is not None:
             # Only an id the server issued: the caller's text never reaches a span.
             telemetry.annotate({"ticketmcp.change_id": pending.change_id})
+        self._refuse_rejected(arguments, pending)
         if pending is not None and is_repeat(pending, self._user, approval_token):
             return self._repeat(arguments, pending)
         refusal = commit_refusal(pending, self._user, approval_token, now)
         if refusal:
+            message = self._why_not_released(pending, now) if released else None
             raise self._deny(
-                "update_ticket", arguments, f"refused: {refusal[0]}", refusal[1], "refused"
+                "update_ticket",
+                arguments,
+                f"refused: {message or refusal[0]}",
+                refusal[1],
+                "refused",
             )
         assert pending is not None
         ticket = self._scoped_ticket("update_ticket", arguments, pending.ticket_number)
@@ -703,6 +752,36 @@ class TicketService:
             )
             detail = f"{where}; the write reported an error ({write_error}), the re-read shows it"
         return self._settle_result(arguments, change_id, result, detail)
+
+    def _refuse_rejected(self, arguments: Mapping[str, Any], pending: PendingChange | None) -> None:
+        """Say that an operator rejected this user's change."""
+        if pending is None or pending.user != self._user or not was_rejected(pending.outcome):
+            return
+        raise self._deny(
+            "update_ticket",
+            arguments,
+            f"refused: {REJECTED}",
+            f"{pending.change_id} was rejected by an operator",
+            "refused",
+        )
+
+    def _why_not_released(self, pending: PendingChange | None, now: float) -> str | None:
+        """What to tell a commit without a token about the user's own open change."""
+        if (
+            self._push is None
+            or pending is None
+            or pending.user != self._user
+            or pending.used_at is not None
+            or now >= pending.expires_at
+        ):
+            return None
+        if pending.token_hash is None:
+            return "no operator has approved this change yet; commit again once one has"
+        if pending.token_expires_at is not None and now >= pending.token_expires_at:
+            expected = hash_token(self._push.release_token(pending.change_id), pending.fingerprint)
+            if pending.token_hash == expected:
+                return "the approval has expired; request a new preview"
+        return "this change was not released by push; commit with the operator's token"
 
     def _settle_result(
         self, arguments: Mapping[str, Any], change_id: str, result: dict[str, Any], detail: str

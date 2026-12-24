@@ -375,6 +375,9 @@ class PostgresState:
 
     def add_approval(self, change_id: str, approver: str, at: float) -> tuple[bool, list[str]]:
         with self._transaction() as conn:
+            # One approval of a change at a time: two at once would each count only
+            # their own, and a change that needs both would never be approved.
+            conn.execute("SELECT 1 FROM pending WHERE change_id = %s FOR UPDATE", (change_id,))
             added = conn.execute(
                 "INSERT INTO approvals VALUES (%s, %s, %s) ON CONFLICT DO NOTHING",
                 (change_id, approver, at),

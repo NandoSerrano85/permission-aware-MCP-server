@@ -68,6 +68,7 @@ from ticketmcp.domain.models import WRITE_TOOL
 from ticketmcp.domain.policy import PolicyEngine
 from ticketmcp.domain.scopes import ScopePolicy
 from ticketmcp.ports import ApprovalNotifier, StateStore, TicketBackend
+from ticketmcp.push import PushApprovals
 from ticketmcp.server import build_server
 from ticketmcp.service import TicketService
 from ticketmcp.slack_actions import SlackActions
@@ -358,6 +359,7 @@ class ServiceDirectory:
         read_only: bool = False,
         notifier: ApprovalNotifier | None = None,
         engine: PolicyEngine | None = None,
+        push: PushApprovals | None = None,
     ) -> None:
         """``backend`` is one shared connection, or ``PerUserServiceNow`` to call the
         ticketing system as each user. ``notifier`` tells operators about each change
@@ -369,6 +371,7 @@ class ServiceDirectory:
         self._enabled_tools = enabled_tools
         self._read_only = read_only
         self._notifier = notifier
+        self._push = push
         self._services: dict[str, TicketService] = {}
         self._lock = threading.Lock()
 
@@ -407,9 +410,14 @@ class ServiceDirectory:
                     account=f"user:{user}" if per_user else "shared",
                     notifier=self._notifier,
                     engine=self._engine,
+                    push=self._push,
                 )
                 self._services[user] = service
             return service
+
+    @property
+    def push(self) -> PushApprovals | None:
+        return self._push
 
     @property
     def policy(self) -> ScopePolicy:
@@ -531,6 +539,7 @@ def build_http_app(
             directory.policy,
             directory.state,
             verifier.verify_now,
+            released=directory.push.released if directory.push else None,
         )
         app.router.routes.extend(page.routes())
     if slack is not None:

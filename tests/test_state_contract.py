@@ -272,6 +272,30 @@ def test_risk_and_approvals_are_kept_and_each_operator_counts_once(store: StateS
     assert store.approvals("chg_1") == ["bob", "carol"]
 
 
+def test_two_operators_approving_at_once_are_counted_together(store: StateStore) -> None:
+    for n in range(40):
+        change_id = f"chg_{n}"
+        store.add_pending(replace(_pending(change_id), risk="high", approvals_needed=2))
+        seen: list[int] = []
+        barrier = threading.Barrier(2)
+
+        def approve_as(
+            name: str,
+            change_id: str = change_id,
+            seen: list[int] = seen,
+            barrier: threading.Barrier = barrier,
+        ) -> None:
+            barrier.wait()
+            seen.append(len(store.add_approval(change_id, name, 1_001.0)[1]))
+
+        threads = [threading.Thread(target=approve_as, args=(who,)) for who in ("bob", "carol")]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+        assert max(seen) == 2, "someone must see that the change now has both approvals"
+
+
 def test_approvals_go_with_their_expired_change(store: StateStore) -> None:
     store.add_pending(_pending("chg_old", expires_at=1_500.0))
     store.add_pending(_pending("chg_new", expires_at=5_000.0))
