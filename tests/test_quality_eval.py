@@ -39,18 +39,20 @@ def test_generated_data_is_repeatable_and_has_every_kind_of_ticket() -> None:
 
 
 def test_the_quick_benchmark_passes_its_correctness_limits() -> None:
-    """Every limit except time. Time is gated by the `quality` CI job, which runs the
-    benchmark on its own. Here it runs under coverage, beside three other test jobs on a
-    shared runner, where SQLite writers waiting on one lock can back off for 100 ms at a
-    time; one such run measured a 130 ms median and failed an unrelated change."""
+    """Every limit except those on time, including the growth ratio between two times.
+    The `quality` CI job gates them, running the benchmark on its own. Here it runs under
+    coverage, beside three other test jobs on a shared runner, where SQLite writers
+    waiting on one lock can back off for 100 ms at a time; one such run measured a 130 ms
+    median, and another a ratio of 5.42 against a limit of 5. Both failed unrelated
+    changes."""
     report = quality.run_quality("quick")
+    timed = {c.name for c in report.checks if c.name.endswith("_ms") or "_growth_" in c.name}
     failing = [
-        (c.name, c.value, c.limit)
-        for c in report.checks
-        if not c.passed and not c.name.endswith("_ms")
+        (c.name, c.value, c.limit) for c in report.checks if not c.passed and c.name not in timed
     ]
     assert not failing
-    assert any(c.name.endswith("_ms") for c in report.checks), "time is still measured"
+    assert any(name.endswith("_ms") for name in timed), "time is still measured"
+    assert any("_growth_" in name for name in timed), "growth is still measured"
     assert report.results["accuracy"]["out_of_scope_leaks"] == 0
     assert report.results["scale"]["audit_complete_under_load"]
 
@@ -112,8 +114,11 @@ def test_sessions_under_load_all_finish_and_are_all_logged(tmp_path: Path) -> No
 
 
 def test_the_quality_command(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
-    out = tmp_path / "q.json"
-    assert main(["quality", "--out", str(out), "--summary", str(tmp_path / "q.md")]) == 0
+    """The command's wiring, against a limit that does not depend on the runner's speed."""
+    out, limits = tmp_path / "q.json", tmp_path / "limits.toml"
+    limits.write_text('[max]\n"accuracy.out_of_scope_leaks" = 0\n', encoding="utf-8")
+    args = ["quality", "--limits", str(limits), "--out", str(out)]
+    assert main([*args, "--summary", str(tmp_path / "q.md")]) == 0
     saved = json.loads(out.read_text(encoding="utf-8"))
     assert saved["passed"]
     assert {"speed", "chunking", "scale", "accuracy"} <= set(saved["results"])
