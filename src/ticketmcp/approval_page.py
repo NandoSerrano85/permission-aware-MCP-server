@@ -39,6 +39,7 @@ from starlette.routing import Route
 from ticketmcp.dashboard import RangeError, overview
 from ticketmcp.domain.audit import hash_arguments
 from ticketmcp.domain.models import PendingChange
+from ticketmcp.domain.outcomes import was_rejected
 from ticketmcp.domain.sanitize import visible
 from ticketmcp.domain.scopes import ScopePolicy
 from ticketmcp.operator import (
@@ -116,7 +117,10 @@ class ApprovalPage:
         state: StateStore,
         verify: Verify,
         clock: Callable[[], float] = time.time,
+        released: Callable[[PendingChange], bool] | None = None,
     ) -> None:
+        """``released`` says whether a push completed a change's approval."""
+        self._released = released
         self._config = config
         self._policy = policy
         self._state = state
@@ -242,7 +246,9 @@ class ApprovalPage:
         approvers = self._state.approvals(pending.change_id)
         now = self._clock()
         status = (
-            "committed"
+            "rejected"
+            if was_rejected(pending.outcome)
+            else "committed"
             if pending.used_at is not None
             else "approved"
             if pending.token_hash is not None
@@ -258,6 +264,7 @@ class ApprovalPage:
             "approvals_needed": pending.approvals_needed,
             "approved_by": [visible(name) for name in approvers],
             "status": status,
+            "by_push": self._released is not None and self._released(pending),
             "expires_in_seconds": max(0, int(pending.expires_at - now)),
             # The same screen the terminal shows, escaped the same way.
             "screen": describe(pending, approvers),

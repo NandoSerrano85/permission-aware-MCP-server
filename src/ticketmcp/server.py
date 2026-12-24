@@ -296,11 +296,11 @@ def build_server(service: TicketService | Callable[[], TicketService], **options
                     "a dry run needs a ticket number",
                 )
             return run(lambda: current().preview_change(number, work_note, state))
-        if change_id is None or approval_token is None:
+        if change_id is None or (approval_token is None and not current().releases_by_push):
             refuse(
                 {"mode": mode, "change_id": change_id},
                 "a commit needs change_id and approval_token",
             )
-        return run(lambda: current().commit_change(change_id, approval_token))
+        return run(lambda: current().commit_change(change_id, approval_token or ""))
 
     return server

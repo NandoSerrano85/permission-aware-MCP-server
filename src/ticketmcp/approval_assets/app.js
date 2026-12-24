@@ -256,6 +256,7 @@ const STATUS_WORDS = {
   "awaiting approval": "Awaiting approval",
   approved: "Approved, not yet written",
   committed: "Written to the ticket",
+  rejected: "Rejected on an operator's device",
   expired: "Expired",
 };
 
@@ -263,19 +264,24 @@ function stations(change) {
   const list = [{ name: "Proposed", sub: "for " + change.requested_by, state: "locked" }];
   const written = change.status === "committed";
   const issued = written || change.status === "approved";
-  const expired = change.status === "expired";
+  const rejected = change.status === "rejected";
+  const expired = change.status === "expired" || rejected;
   for (let i = 0; i < change.approvals_needed; i += 1) {
     const who = change.approved_by[i];
     const name = change.approvals_needed > 1 ? "Approval " + (i + 1) + " of " + change.approvals_needed : "Approval";
     list.push({ name, sub: who || "waiting", state: who || issued ? "locked" : "" });
   }
-  list.push({ name: "Token issued", sub: issued ? "to the last approver" : "after the last approval", state: issued ? "locked" : "" });
-  list.push({ name: "Written", sub: written ? "to " + change.ticket : "when the token is used", state: written ? "locked" : "" });
+  const released = change.by_push
+    ? { name: "Released", sub: "to " + change.requested_by + ", by push" }
+    : { name: "Token issued", sub: issued ? "to the last approver" : "after the last approval" };
+  list.push({ ...released, state: issued ? "locked" : "" });
+  const awaited = change.by_push ? "when " + change.requested_by + " has it written" : "when the token is used";
+  list.push({ name: "Written", sub: written ? "to " + change.ticket : awaited, state: written ? "locked" : "" });
   const next = list.findIndex((station) => station.state !== "locked");
   if (next >= 0) {
     if (expired) {
       list[next].state = "halted";
-      list[next].sub = "expired";
+      list[next].sub = rejected ? "rejected" : "expired";
     } else {
       list[next].state = "next";
       if (list[next].sub === "waiting") list[next].sub = "waiting for an operator";
@@ -351,7 +357,11 @@ function renderChange(change) {
         ? "This change expired before enough operators approved it. Nothing was written. The agent can propose it again."
         : change.status === "committed"
           ? "This change has been written to the ticket. There is nothing left to approve."
-          : "Enough operators approved this change. It is written when the person who asked uses the one-time token.";
+          : change.status === "rejected"
+            ? "An operator rejected this change on their device. Nothing was written."
+            : change.by_push
+              ? "Approved by push. It is written when the person who asked has their agent commit it; no token is needed."
+              : "Enough operators approved this change. It is written when the person who asked uses the one-time token.";
   } else if (yours) {
     help = `You approved this change. ${left} more operator${left === 1 ? "" : "s"} must approve it.`;
   } else if (asked) {

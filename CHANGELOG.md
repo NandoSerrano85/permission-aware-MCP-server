@@ -7,6 +7,13 @@ change what tools return.
 
 ### Added
 
+- Approval by push through your identity provider (OpenID Connect CIBA, poll mode), in
+  remote mode: `TICKET_MCP_CIBA_CLIENT_ID`, `TICKET_MCP_CIBA_CLIENT_SECRET` and
+  `push_approvals = true` on an operator. A change approved this way has no one-time
+  token: the requester's agent commits it by its `change_id`. Only a change a phone can
+  show whole is pushed. Tested against a stand-in provider, not a vendor's. The audit log
+  has three new outcomes: `push-sent`, `push-failed` and `push-expired`.
+
 - The MCP authorization extensions. Client credentials: mark a program `service = true`
   in the scope file; it approves nothing, and every change it proposes waits for a person.
   Enterprise-managed authorization needs no setting. Both are tested with the SDK's client

@@ -58,6 +58,16 @@ Slack approvals (remote mode only; set all four or none):
     TICKET_MCP_SLACK_CHANNEL   the channel id changes are posted to, such as C0123ABCD
     TICKET_MCP_SLACK_TEAM_ID   the Slack workspace id presses must come from, such as T0123ABCD
 
+Push approvals through your identity provider, OpenID Connect CIBA (remote mode only;
+set both, and push_approvals on an operator in the scope file):
+
+    TICKET_MCP_CIBA_CLIENT_ID      a confidential client of the issuer with the CIBA grant,
+                             not the approval page's
+    TICKET_MCP_CIBA_CLIENT_SECRET  its secret
+    TICKET_MCP_CIBA_SHOWS_DETAILS  set to 1 only if the operators' authentication app
+                             shows authorization_details; without it, only a state
+                             change that fits in the binding message is pushed
+
 Signed audit checkpoints (`ticket-mcp audit checkpoint`):
 
     TICKET_MCP_AUDIT_SIGNING_KEY  the Ed25519 private key file (chmod 600), made with
@@ -97,11 +107,13 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import cast
 
+import httpx
 import uvicorn
 from starlette.applications import Starlette
 
 from ticketmcp import checkpoints, telemetry
 from ticketmcp.adapters.cedar import CedarEngine, CedarPolicyError, LogOnly, validate
+from ticketmcp.adapters.ciba import CibaClient, CibaError, CibaSettings
 from ticketmcp.adapters.fake_backend import FakeBackend
 from ticketmcp.adapters.servicenow import ServiceNowBackend
 from ticketmcp.adapters.servicenow_auth import PerUserServiceNow, load_signing_key
@@ -137,6 +149,7 @@ from ticketmcp.operator import (
     show_to,
 )
 from ticketmcp.ports import BackendError, StateStore, TicketBackend
+from ticketmcp.push import PushApprovals
 from ticketmcp.remote import (
     JwtVerifier,
     RemoteConfig,
@@ -452,6 +465,49 @@ def slack_settings(env: Mapping[str, str] | None = None) -> SlackSettings | None
     )
 
 
+def ciba_settings(env: Mapping[str, str] | None = None) -> CibaSettings | None:
+    """Push approvals' settings, from the environment; None when none are set."""
+    env = _environment(env)
+    client_id = env.get("TICKET_MCP_CIBA_CLIENT_ID", "").strip()
+    secret = env.get("TICKET_MCP_CIBA_CLIENT_SECRET", "").strip()
+    shows = env.get("TICKET_MCP_CIBA_SHOWS_DETAILS", "").strip().lower()
+    if not client_id and not secret and not shows:
+        return None
+    if not client_id or not secret:
+        raise CliError(
+            "push approvals need TICKET_MCP_CIBA_CLIENT_ID and TICKET_MCP_CIBA_CLIENT_SECRET"
+        )
+    if shows not in ("", "0", "false", "no", "1", "true", "yes"):
+        raise CliError("TICKET_MCP_CIBA_SHOWS_DETAILS must be 1 or 0")
+    return CibaSettings(client_id, secret, shows in ("1", "true", "yes"))
+
+
+def _push_approvals(
+    settings: CibaSettings,
+    config: RemoteConfig,
+    policy: ScopePolicy,
+    state: StateStore,
+    cleanup: ExitStack,
+) -> PushApprovals:
+    http = httpx.Client(timeout=5)  # a preview waits for the push to be sent
+    cleanup.callback(http.close)
+    try:
+        client = CibaClient(settings, config.issuer, config.resource, http)
+    except CibaError as exc:
+        raise CliError(f"push approvals: {exc}") from None
+    # An ID token is for the client that asked for it, not for this server's API.
+    id_tokens = JwtVerifier(
+        issuer=config.issuer,
+        audience=settings.client_id,
+        key_source=jwks_key_source(config.jwks_url),
+        algorithms=config.algorithms,
+        leeway_seconds=config.leeway_seconds,
+    )
+    push = PushApprovals(settings, client, policy, state, config.issuer, id_tokens.verify_now)
+    cleanup.callback(push.close)
+    return push
+
+
 def _cmd_serve(args: argparse.Namespace) -> int:
     try:
         stop_tracing = telemetry.setup_from_environment()
@@ -473,6 +529,8 @@ def _serve_stdio() -> int:
         raise CliError(
             "Slack approvals need remote mode (serve --http), where Slack can reach the server"
         )
+    if ciba_settings() is not None:
+        raise CliError("push approvals need remote mode (serve --http), with its identity provider")
     user = os.environ.get("TICKET_MCP_USER", "")
     policy = _policy()
     if user not in policy.users:
@@ -527,8 +585,14 @@ def _http_app(
             "Slack approvals are set up but no user in the scope file has both slack_user "
             "and may_approve, so no press could be accepted"
         )
+    ciba = ciba_settings(env)
+    if ciba is not None and not any(s.push_approvals for s in policy.users.values()):
+        raise CliError("push approvals are set up but no user in the scope file has push_approvals")
+    if ciba is not None and ciba.client_id == config.approval_client_id:
+        raise CliError("push approvals need a client of their own, not the approval page's")
     enabled, read_only = _enabled_tools(env), _read_only(env)
     state = open_state()
+    push = _push_approvals(ciba, config, policy, state, cleanup) if ciba is not None else None
     client = SlackClient(slack.bot_token) if slack is not None else None
     if client is not None:
         cleanup.callback(client.close)
@@ -544,6 +608,7 @@ def _http_app(
             else None
         ),
         engine=engine,
+        push=push,
     )
     actions = (
         SlackActions(slack, policy, state, client)
@@ -707,7 +772,7 @@ def _cmd_reviews(args: argparse.Namespace) -> int:
             f"{row.quick} of {timed} quick",
         ]
         if row.untimed:
-            parts.append(f"{row.untimed} not timed (Slack)")
+            parts.append(f"{row.untimed} not timed (Slack or push)")
         flag = "  POSSIBLE RUBBER-STAMPING" if row.flagged else ""
         print(f"{visible(row.operator):<{width}}  {' · '.join(parts)}{flag}")
     if any(row.flagged for row in rows):

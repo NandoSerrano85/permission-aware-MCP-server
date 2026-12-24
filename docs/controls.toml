@@ -465,3 +465,26 @@ evidence = [
   "tests/test_machine_clients.py::test_a_program_the_scope_file_takes_for_a_person_can_do_nothing",
   "tests/test_machine_clients.py::test_a_service_cannot_be_made_an_operator",
 ]
+
+[[controls]]
+id = "C31"
+threat = "Approval on a phone is turned against the operator: pushes repeated until one is accepted, a short message that hides part of the change, or someone else's approval taken for theirs."
+control = "Only a change the phone can show whole is pushed. Pushes are limited per operator and per requester and stop after a rejection, which closes the change. An approval needs an ID token from the issuer naming the operator asked. A change approved this way is released to its requester alone, bound to its fingerprint and a secret the state store does not hold."
+owasp_mcp = ["MCP02", "MCP07"]
+owasp_asi = ["ASI03", "ASI09"]
+cosai = ["T2"]
+evidence = [
+  "tests/test_push_approvals.py::test_an_approved_push_releases_the_change_to_the_person_it_was_for",
+  "tests/test_push_approvals.py::test_nobody_else_can_commit_a_released_change",
+  "tests/test_push_approvals.py::test_a_released_change_altered_in_the_store_is_not_written",
+  "tests/test_push_approvals.py::test_only_a_valid_id_token_for_the_person_asked_approves",
+  "tests/test_push_approvals.py::test_a_note_is_not_pushed_unless_the_app_shows_details",
+  "tests/test_push_approvals.py::test_nothing_is_cut_to_fit_the_binding_message",
+  "tests/test_push_approvals.py::test_one_unanswered_push_per_operator",
+  "tests/test_push_approvals.py::test_a_few_pushes_a_minute_per_operator",
+  "tests/test_push_approvals.py::test_a_few_pushes_a_minute_for_one_requester",
+  "tests/test_push_approvals.py::test_a_rejection_closes_the_change_and_pauses_pushes",
+  "tests/test_push_approvals.py::test_the_token_is_still_needed_without_push_approvals",
+  "tests/test_push_approvals.py::test_each_release_token_needs_the_secret_and_is_for_one_change",
+  "tests/test_push_approvals.py::test_a_rejection_wins_over_an_approval_given_while_it_was_on_its_way",
+]

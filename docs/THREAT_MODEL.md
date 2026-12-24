@@ -112,6 +112,18 @@ disappears.
 | I | The approval token is seen by the channel | It is sent as an ephemeral message to the operator who completed the approval; the channel's copy never holds it. It does pass through Slack's servers (C23) |
 | I | A press makes the server call an address of the attacker's choosing | Answers go only to `https://hooks.slack.com` response URLs (C23) |
 
+**5c. Server → identity provider → operator's phone (CIBA, remote mode).** The agent decides what is proposed, and so what a phone is asked.
+
+| | Threat | Answer |
+|---|---|---|
+| E | An agent sends push after push until someone presses yes | One unanswered push per operator in each process, a few a minute per operator and per requester across them, and ten minutes without any after a rejection (C31) |
+| T | The operator approves a short message that hides part of the change | Only a change that fits in the binding message is pushed, never shortened; more only where the deployment says the app shows `authorization_details` (C31) |
+| S | An approval from someone other than the operator asked | The ID token must be signed by the issuer, for the push client, with that operator's `sub` (C31) |
+| T | The change is altered while the phone is asking | The approval is of the fingerprint sent; a different stored change is refused (C31, C04) |
+| T | Someone who can write the state store alters a change a push released | The stored token is derived from the client secret, which is not stored; a changed change no longer matches it (C31) |
+| E | A change released by push is committed without the person wanting it yet | Accepted: the operator approved that exact change, and only the requester's session can commit it, once, before it expires. The agent can do so as soon as it is approved |
+| I | The auth request id or ID token leaks | Both stay in memory and are never logged or audited (C31) |
+
 **6. Server ↔ shared PostgreSQL state (`TICKET_MCP_STATE_URL`).** Every replica, and the operator's `approve`.
 
 | | Threat | Answer |

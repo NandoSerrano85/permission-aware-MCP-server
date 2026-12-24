@@ -33,9 +33,18 @@ _OTHER_ACTIVITY = (99, "Other")
 
 # OCSF status_id, by outcome. "committing" (a write starting) and "alert" are neither.
 _SUCCESS = frozenset(
-    {"allowed", "previewed", "committed", "repeated", "approved", "approval-recorded", "changed"}
+    {
+        "allowed",
+        "previewed",
+        "committed",
+        "repeated",
+        "approved",
+        "approval-recorded",
+        "changed",
+        "push-sent",
+    }
 )
-_FAILURE = frozenset({"denied", "refused", "error"})
+_FAILURE = frozenset({"denied", "refused", "error", "push-failed"})
 
 # OCSF severity_id, by outcome: refusals and alerts are worth a look, errors more so.
 _SEVERITY: Mapping[str, tuple[int, str]] = {
