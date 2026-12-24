@@ -1,10 +1,12 @@
 // The dashboard: what is waiting, what happened over a range, and how close each user is
-// to the rate limit. It only reads; every value comes from /approve/api/overview and is
+// to the rate limit. It only reads; every value comes from the page's api/overview and is
 // put on the page as text.
 "use strict";
 
 import { h, s, icon, n, stackedColumns, hideTooltip } from "./charts.js";
 
+// Where this script was served from: /approve, or /t/<tenant>/approve.
+const PAGE = new URL(".", import.meta.url).pathname.replace(/\/$/, "");
 const $ = (id) => document.getElementById(id);
 const RISK_ORDER = { high: 0, normal: 1, low: 2 };
 const RISK_ICON = { high: "alert", normal: "ring", low: "dot" };
@@ -103,7 +105,7 @@ function queue(data, openChange) {
         "a",
         {
           class: "plate" + (row.risk === "high" ? " high" : ""),
-          href: "/approve?change=" + encodeURIComponent(row.change_id),
+          href: PAGE + "?change=" + encodeURIComponent(row.change_id),
         },
         h("span", { class: "lever", "aria-hidden": "true", text: index + 1 }),
         h(

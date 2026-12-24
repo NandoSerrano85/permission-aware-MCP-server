@@ -9,10 +9,12 @@
 import { h, icon } from "./charts.js";
 import { clock, duration, miniRoute, renderOverview, riskWords } from "./dashboard.js";
 
-const PAGE = "/approve";
-const API = "/approve/api/changes/";
-const OVERVIEW = "/approve/api/overview";
-const KEEP = "ticketmcp.approval.";
+// Where this script was served from: /approve, or /t/<tenant>/approve.
+const PAGE = new URL(".", import.meta.url).pathname.replace(/\/$/, "");
+const API = PAGE + "/api/changes/";
+const OVERVIEW = PAGE + "/api/overview";
+// Per page, so that tenants sharing an origin do not read each other's sign-in state.
+const KEEP = "ticketmcp.approval." + PAGE + ".";
 const REFRESH_MS = 30000;
 
 let config = null;

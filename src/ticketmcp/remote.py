@@ -21,6 +21,11 @@ Reading needs the `tickets:read` scope. Calling the write tool also needs
 challenge, so the client can ask the user for more access (step-up), and the service
 refuses the call again on its own in case a client reaches it without that header.
 
+One server can serve several tenants. Each is an app of its own, as above, at
+``/t/<tenant>/``: its own authorization server, scope file, ticketing system and state.
+The tenant comes from the URL and is proven by the token, whose issuer and audience must
+be that tenant's, so a token for one tenant is refused at every other.
+
 The client's token is never sent on to the ticketing system: that keeps its own
 credential, as in local mode.
 """
@@ -30,7 +35,8 @@ from __future__ import annotations
 import ipaddress
 import logging
 import threading
-from collections.abc import Callable, Iterable, Sequence
+from collections.abc import AsyncIterator, Callable, Iterable, Sequence
+from contextlib import AsyncExitStack, asynccontextmanager
 from dataclasses import dataclass, field
 from typing import Any
 from urllib.parse import urlsplit
@@ -47,7 +53,7 @@ from opentelemetry.trace import SpanKind
 from pydantic import AnyHttpUrl
 from starlette.applications import Starlette
 from starlette.datastructures import Headers
-from starlette.routing import Route
+from starlette.routing import BaseRoute, Mount, Route
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from ticketmcp import telemetry
@@ -110,13 +116,19 @@ class RemoteConfig:
     # Origins the approval page may call besides the issuer's (a token endpoint on
     # another host).
     approval_connect_origins: tuple[str, ...] = ()
+    # The tenant this is the server for, when one process serves several.
+    tenant: str | None = None
 
     def __post_init__(self) -> None:
         url = urlsplit(self.public_url)
         if url.scheme not in ("http", "https") or not url.hostname:
             raise RemoteConfigError("the public URL must be an http or https URL")
-        if url.path.rstrip("/") != MCP_PATH:
-            raise RemoteConfigError(f"the public URL must end in {MCP_PATH}")
+        expected = f"{self.path_prefix}{MCP_PATH}"
+        if self.tenant is None:
+            if url.path.rstrip("/") != MCP_PATH:
+                raise RemoteConfigError(f"the public URL must end in {MCP_PATH}")
+        elif url.path.rstrip("/") != expected:
+            raise RemoteConfigError(f"tenant {self.tenant}'s public URL must end in {expected}")
         if url.query or url.fragment:
             raise RemoteConfigError("the public URL must not have a query or fragment")
         if url.scheme != "https" and not _is_loopback(url.hostname):
@@ -156,6 +168,11 @@ class RemoteConfig:
                     f"approval page origin {origin!r} must be https and a host only, such as "
                     "https://login.example.com"
                 )
+
+    @property
+    def path_prefix(self) -> str:
+        """Where this server's paths start: nowhere in particular, or under its tenant."""
+        return f"/t/{self.tenant}" if self.tenant else ""
 
     @property
     def resource(self) -> str:
@@ -490,6 +507,31 @@ def build_http_app(
     return app
 
 
+def build_tenants_app(tenants: Sequence[tuple[RemoteConfig, Starlette]]) -> Starlette:
+    """Each tenant's app under ``/t/<tenant>/``, and its Protected Resource Metadata at
+    the well-known path clients derive from its URL (RFC 9728)."""
+    routes: list[BaseRoute] = []
+    for config, app in tenants:
+        if config.tenant is None:
+            raise RemoteConfigError("every app served together needs its tenant")
+        metadata = urlsplit(str(build_resource_metadata_url(AnyHttpUrl(config.resource)))).path
+        found = [r for r in app.routes if isinstance(r, Route) and r.path == metadata]
+        if not found:  # pragma: no cover - the SDK always adds the route
+            raise RuntimeError("the protected resource metadata route is missing")
+        routes.extend(found)
+        routes.append(Mount(config.path_prefix, app=app))
+
+    @asynccontextmanager
+    async def lifespan(_: Starlette) -> AsyncIterator[None]:
+        # A mounted app's lifespan is not run by itself, and the MCP transport needs it.
+        async with AsyncExitStack() as running:
+            for _config, app in tenants:
+                await running.enter_async_context(app.router.lifespan_context(app))
+            yield
+
+    return Starlette(routes=routes, lifespan=lifespan)
+
+
 _METHODS = frozenset({"GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"})
 
 
@@ -507,7 +549,10 @@ class TracedHTTP:
             await self._app(scope, receive, send)
             return
         method = scope["method"] if scope["method"] in _METHODS else "_OTHER"
-        route = scope["path"] if scope["path"] in self._routes else None
+        # Under a tenant's mount the path still starts with the mount's.
+        root = scope.get("root_path", "")
+        own = scope["path"].removeprefix(root)
+        route = f"{root}{own}" if own in self._routes else None
         carrier = {
             key.decode("latin-1"): value.decode("latin-1")
             for key, value in scope["headers"]

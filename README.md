@@ -257,6 +257,49 @@ may_approve = true
 - Posting is in the background: if Slack is down, previews, the terminal and the
   approval page carry on.
 
+### Several tenants
+
+One server can serve several customers and keep them apart. It needs PostgreSQL state,
+and a database role for the server that is neither a superuser nor `BYPASSRLS`.
+
+```bash
+# Once, as the schema's owner (TICKET_MCP_STATE_OWNER_URL).
+ticket-mcp state migrate --grant-to ticketmcp_server
+ticket-mcp state add-tenant acme
+ticket-mcp state add-tenant globex
+
+# The server. Each tenant's settings are the usual variables behind its own prefix.
+export TICKET_MCP_TENANTS=acme,globex
+export TICKET_MCP_STATE_URL=postgresql://ticketmcp_server@db.example.com/ticketmcp
+export TENANT_ACME__TICKET_MCP_SCOPES=/etc/ticketmcp/acme.toml
+export TENANT_ACME__TICKET_MCP_BACKEND=servicenow
+export TENANT_ACME__TICKET_MCP_PUBLIC_URL=https://tickets-mcp.example.com/t/acme/mcp
+export TENANT_ACME__TICKET_MCP_ISSUER=https://acme.login.example.com
+export TENANT_ACME__TICKET_MCP_JWKS_URL=https://acme.login.example.com/.well-known/jwks.json
+# ...SERVICENOW_*, Slack, approval page and policy engine, each as TENANT_ACME__...
+ticket-mcp serve --http --host 0.0.0.0 --port 8000
+```
+
+- Each tenant is served under `/t/<name>/`: `mcp`, `approve` and `slack/actions`. Its
+  public URL is its tokens' audience, so a token for one tenant is refused at every
+  other, even from the same authorization server.
+- Each has its own scope file, identity provider, ticketing credentials, Cedar policies,
+  operating mode, rate limits and audit chain. A setting left unprefixed stops the server
+  from starting, so no tenant can fall back to another's. `TICKET_MCP_READ_ONLY=1`
+  unprefixed stops writes for all of them.
+- Every row in the database carries its tenant, and forced row-level security returns
+  only the current tenant's, even to a query that forgets to filter. This guards against
+  mistakes in this server's code. It does not guard against someone who controls the
+  server process or holds the schema owner's password: the server names the tenant.
+- Commands act on one tenant at a time, with that tenant's settings:
+  `TICKET_MCP_TENANT=acme ticket-mcp approve chg_...`, and the same for `mode`,
+  `reviews` and `audit`.
+- State from before tenants is the tenant `default`; list it in `TICKET_MCP_TENANTS` to
+  keep serving it.
+- The tenants share one process and, in a browser, one origin. Each has its own database
+  connections and rate limits, but they share threads and memory. Where that is too close,
+  run a server per tenant.
+
 ### Who the ticket's history names
 
 Every write adds a work note naming who asked and who approved, which the dry run and
@@ -672,6 +715,9 @@ Checked by hand before publishing: the MCP Python SDK is at major version 2, whi
 - **A shared service account with basic authentication, by default.** Anyone holding those credentials bypasses this server entirely. `SERVICENOW_AUTH=per-user` removes the shared account; the server's private key and OAuth client secret then need the same care.
 - **The scope file is the security policy and is plain TOML.** Whoever can edit it, or the Cedar policy file when one is set, can grant themselves anything. Protect both as you would the credentials.
 - **The audit log detects tampering; it does not prevent deletion.** Detecting a consistent rewrite needs a head kept outside the state file.
+- **Tenants are kept apart by this server and the database, not by separate machines.**
+  A flaw that lets someone run code in the server reaches every tenant's data and
+  credentials.
 - **Rate limits count fixed one-minute windows.** A burst across the turn of a minute can
   reach twice a limit. ServiceNow's own rules count per hour; set this server's limits
   below them so its refusals come first.
