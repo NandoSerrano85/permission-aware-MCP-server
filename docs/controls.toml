@@ -432,3 +432,20 @@ evidence = [
   "tests/test_cedar.py::test_serve_refuses_to_start_on_policies_that_do_not_check",
   "tests/test_cedar.py::test_log_only_keeps_the_scope_file_in_charge_and_reports_each_difference",
 ]
+
+[[control]]
+id = "C29"
+threat = "On a server shared by several customers, one mistake lets one customer's user or operator read, approve or change what belongs to another, or a missing setting leaves a tenant running on another's credentials or rules."
+control = "Each tenant is its own resource at /t/<tenant>/, with its own authorization server, audience, scope file, ticketing credentials, policy engine, approval page and state, so a token for one tenant is refused at the others. Every stored row carries its tenant and keys begin with it; PostgreSQL row-level security, forced on the tables' owner too, returns and accepts only the tenant named in the transaction, and none when none is named. The server refuses to serve tenants with a role that bypasses row-level security, or a tenant that was never added. A setting for tenants that is left unprefixed is refused, and a tenant must name its own scope file and backend. Each tenant has its own audit hash chain and checkpoint log name."
+owasp_mcp = ["MCP02", "MCP07", "MCP10"]
+owasp_asi = ["ASI03"]
+cosai = ["T2"]
+evidence = [
+  "tests/test_tenancy.py::test_nothing_one_tenant_keeps_is_seen_or_changed_by_another",
+  "tests/test_tenancy.py::test_row_level_security_holds_for_a_query_that_forgets_the_tenant",
+  "tests/test_tenancy.py::test_every_table_of_tenant_data_has_forced_row_level_security",
+  "tests/test_tenancy.py::test_a_role_above_row_level_security_cannot_serve_tenants",
+  "tests/test_tenancy.py::test_a_token_opens_its_own_tenant_only",
+  "tests/test_tenancy.py::test_one_tenant_cannot_read_approve_or_commit_anothers_change",
+  "tests/test_tenancy.py::test_a_setting_left_unprefixed_is_refused_not_shared",
+]

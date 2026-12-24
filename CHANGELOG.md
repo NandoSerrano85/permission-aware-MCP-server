@@ -7,6 +7,14 @@ change what tools return.
 
 ### Added
 
+- Several tenants on one server. `TICKET_MCP_TENANTS` names them, each configured by the
+  usual variables behind its own prefix (`TENANT_ACME__...`) and served under
+  `/t/<tenant>/`, with its own authorization server, scope file, ticketing credentials,
+  policies, approval page, rate limits and audit chain. In PostgreSQL every row carries
+  its tenant and forced row-level security keeps them apart; the server refuses a role
+  that bypasses it. `ticket-mcp state add-tenant NAME` sets one up, and
+  `TICKET_MCP_TENANT` picks the one a command acts on.
+
 - Cedar as the policy engine (`pip install 'ticketmcp[cedar]'`).
   `TICKET_MCP_POLICY_ENGINE=cedar` compiles the scope file to Cedar, which decides exactly
   as the scope file does, and adds your own policies from `TICKET_MCP_CEDAR_POLICIES`.
@@ -74,6 +82,10 @@ change what tools return.
 
 ### Changed
 
+- PostgreSQL state is now at version 7, which adds a tenant to every row. To upgrade,
+  stop every server, run `ticket-mcp state migrate` as the schema's owner, then start the
+  new version: a server of either version refuses, or fails on, the other's schema.
+  Existing rows belong to the tenant `default`, and the server role needs no new grant.
 - A change is now checked against the user's scope after its ticket is read, not before,
   so a rule can depend on the ticket. A change to a missing or hidden ticket is answered
   as missing, as before; a change the scope refuses on a ticket the user can read is

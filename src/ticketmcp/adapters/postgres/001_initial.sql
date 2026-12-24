@@ -65,7 +65,8 @@ CREATE TABLE IF NOT EXISTS {schema}.audit_head (
     seq bigint NOT NULL,
     entry_hash text NOT NULL
 );
-INSERT INTO {schema}.audit_head VALUES (1, 0, repeat('0', 64)) ON CONFLICT (id) DO NOTHING;
+-- No conflict target: version 7 moves the key to the tenant.
+INSERT INTO {schema}.audit_head VALUES (1, 0, repeat('0', 64)) ON CONFLICT DO NOTHING;
 
 -- Audit entries are never changed or removed, by anyone, while this trigger exists. The
 -- server's role has no UPDATE or DELETE grant either; the trigger also stops the owner,

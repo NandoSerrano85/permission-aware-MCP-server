@@ -81,6 +81,9 @@ disappears.
 | E | A read-only token writes | `tickets:write` is required: a 403 step-up challenge, and the service refuses again on its own (C17) |
 | E | A web page in the user's browser reaches the server (DNS rebinding) | Host and Origin are checked on every request; headers that disagree with the body are refused (C17) |
 | R | A request refused at the HTTP layer leaves no trace | The step-up refusal is audited; a token that fails its checks is logged by the server without the token (C09, C15) |
+| S | A token from one tenant's authorization server, or for one tenant's URL, used at another | Each tenant checks its own issuer, keys and audience (C29) |
+| I | One tenant's user or operator reads, approves or commits another's change, or a query misses its tenant filter | Every row carries its tenant; forced row-level security returns only the transaction's tenant; the server refuses a role that bypasses it (C29) |
+| E | A tenant with a setting missing runs on another's credentials, identity provider or rules | Settings are per tenant; an unprefixed one stops the server from starting (C29) |
 
 **5a. Operator's browser → approval page (`/approve`, remote mode).** Anyone who can reach the port, and any site the operator visits.
 
@@ -135,6 +138,11 @@ disappears.
 
 ## Out of scope, and why
 
+- **A compromised server shared by tenants.** Row-level security keeps a query that
+  forgets to filter from crossing tenants. The server names the tenant itself, so someone
+  who can run code in it, or who holds the schema owner's password, reaches them all.
+  Tenants also share one browser origin, threads and memory. A server per tenant removes
+  this.
 - **A compromised host or state file owner.** Someone who can run code as the server's
   user can read the credentials and rewrite everything. The hash chain shows edits and
   deletions; it does not stop them. Signed checkpoints kept off the host (C27) show a

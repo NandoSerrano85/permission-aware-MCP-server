@@ -523,9 +523,9 @@ def test_a_version_1_schema_is_refused_until_migrated_and_keeps_its_rows() -> No
                 "ticket_sys_id, ticket_version, fingerprint, created_at, expires_at) "
                 "VALUES ('chg_old', 'alice', 'INC1', 's', '1', 'f', 1, 2)"
             )
-        with pytest.raises(StateUnavailableError, match="version 1; this server needs 6"):
+        with pytest.raises(StateUnavailableError, match="version 1; this server needs 7"):
             PostgresState(PG_URL, schema, timeout_seconds=5)
-        assert migrate(PG_URL, schema) == SCHEMA_VERSION == 6
+        assert migrate(PG_URL, schema) == SCHEMA_VERSION == 7
         assert migrate(PG_URL, schema) == SCHEMA_VERSION, "migrating again changes nothing"
         with PostgresState(PG_URL, schema) as upgraded:
             old = upgraded.get_pending("chg_old")
@@ -573,7 +573,7 @@ def test_the_commands_use_postgres_when_configured(
     monkeypatch.setenv("TICKET_MCP_STATE_SCHEMA", schema)
     try:
         assert main(["state", "migrate"]) == 0
-        assert "version 6" in capsys.readouterr().out
+        assert "version 7" in capsys.readouterr().out
         assert main(["mode", "read-only"]) == 0
         assert main(["mode"]) == 0
         assert "read-only" in capsys.readouterr().out

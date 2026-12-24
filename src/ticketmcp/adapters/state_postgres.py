@@ -13,6 +13,9 @@ and the audit log is one hash chain.
 - Triggers in the schema refuse any change to an audit entry and any move of the head
   other than one entry forward, whoever asks. The server's role has no UPDATE or DELETE
   grant on the log either (see ``postgres/roles.sql``).
+- Every row belongs to a tenant. A store serves one, named in each of its transactions,
+  and row-level security keeps the others' rows from it. A single-tenant server is the
+  ``default`` tenant.
 
 The schema is created by ``ticket-mcp state migrate`` as its owner; the server connects
 as a role that cannot change it, and refuses to start on a schema it does not know.
@@ -37,8 +40,9 @@ from ticketmcp.domain.models import (
     Review,
     SearchCursor,
 )
+from ticketmcp.domain.tenants import DEFAULT_TENANT, check_tenant_name
 
-SCHEMA_VERSION = 6
+SCHEMA_VERSION = 7
 # Applied in order; each is safe to apply again.
 _MIGRATIONS = (
     "001_initial.sql",
@@ -47,8 +51,11 @@ _MIGRATIONS = (
     "004_approval_levels.sql",
     "005_audit_by_time.sql",
     "006_reviews.sql",
+    "007_tenants.sql",
 )
 _SCHEMA_NAME = re.compile(r"[a-z_][a-z0-9_]{0,62}")
+# Local to the transaction, so it cannot outlive it, even behind a transaction pooler.
+_SET_TENANT = "SELECT set_config('ticketmcp.tenant', %s, true)"
 
 
 class StateUnavailableError(RuntimeError):
@@ -105,6 +112,7 @@ def migrate(url: str, schema: str = "public", grant_to: str | None = None) -> in
             conn.execute(sql.SQL("CREATE SCHEMA IF NOT EXISTS {}").format(sql.Identifier(schema)))
             # Two migrations at once would race on CREATE TABLE IF NOT EXISTS.
             conn.execute("SELECT pg_advisory_xact_lock(hashtext('ticketmcp-migrate'))")
+            conn.execute(_SET_TENANT, (DEFAULT_TENANT,))
             for name in _MIGRATIONS:
                 conn.execute(_script(name, schema=quoted))
             if grant_to:
@@ -114,6 +122,29 @@ def migrate(url: str, schema: str = "public", grant_to: str | None = None) -> in
     except psycopg.Error as exc:
         raise StateUnavailableError(f"migration failed: {_describe(exc)}") from None
     return SCHEMA_VERSION
+
+
+def add_tenant(url: str, tenant: str, schema: str = "public") -> bool:
+    """Set up a tenant in a migrated schema, as its owner: the head of its audit log.
+    False if it was already set up. Never touches an existing tenant."""
+    psycopg = _psycopg()
+    from psycopg import sql
+
+    check_schema_name(schema)
+    check_tenant_name(tenant)
+    try:
+        with psycopg.connect(url, autocommit=False) as conn:
+            conn.execute(sql.SQL("SET search_path TO {}").format(sql.Identifier(schema)))
+            conn.execute(_SET_TENANT, (tenant,))
+            added = conn.execute(
+                "INSERT INTO audit_head (id, seq, entry_hash, tenant) "
+                "VALUES (1, 0, repeat('0', 64), %s) ON CONFLICT (tenant) DO NOTHING",
+                (tenant,),
+            ).rowcount
+            conn.commit()
+    except psycopg.Error as exc:
+        raise StateUnavailableError(f"cannot add the tenant: {_describe(exc)}") from None
+    return bool(added == 1)
 
 
 def _pending(row: Any) -> PendingChange:
@@ -145,6 +176,7 @@ class PostgresState:
         url: str,
         schema: str = "public",
         *,
+        tenant: str = DEFAULT_TENANT,
         min_connections: int = 1,
         max_connections: int = 10,
         timeout_seconds: float = 10.0,
@@ -155,6 +187,7 @@ class PostgresState:
 
         self._errors = psycopg.Error
         self._schema = check_schema_name(schema)
+        self._tenant = check_tenant_name(tenant)
         search_path = sql.SQL("SET search_path TO {}").format(sql.Identifier(schema))
 
         def configure(conn: Any) -> None:
@@ -185,6 +218,35 @@ class PostgresState:
                 f"schema '{schema}' is at version {version}; this server needs "
                 f"{SCHEMA_VERSION}. Run `ticket-mcp state migrate` as the schema's owner"
             )
+        try:
+            self._check_tenant()
+        except Exception:
+            self._pool.close()
+            raise
+
+    def _check_tenant(self) -> None:
+        """Refuse a tenant that was never set up, and a role that row-level security does
+        not apply to once there is more than the default tenant to keep apart."""
+        try:
+            with self._transaction() as conn:
+                bypasses = conn.execute(
+                    "SELECT rolsuper OR rolbypassrls FROM pg_roles WHERE rolname = current_user"
+                ).fetchone()[0]
+                # A role that bypasses row-level security counts every tenant's head;
+                # any other counts only this tenant's.
+                heads = conn.execute("SELECT count(*) FROM audit_head").fetchone()[0]
+        except self._errors as exc:
+            raise StateUnavailableError(f"cannot read the schema: {_describe(exc)}") from None
+        if bypasses and (self._tenant != DEFAULT_TENANT or heads > 1):
+            raise StateUnavailableError(
+                "this database role bypasses row-level security, which is what keeps one "
+                "tenant's data from another; connect as a role without SUPERUSER or BYPASSRLS"
+            )
+        if self._tenant != DEFAULT_TENANT and heads == 0:
+            raise StateUnavailableError(
+                f"tenant '{self._tenant}' is not set up in this database; run "
+                f"`ticket-mcp state add-tenant {self._tenant}` as the schema's owner"
+            )
 
     def _version(self) -> int:
         try:
@@ -201,7 +263,10 @@ class PostgresState:
 
     @contextmanager
     def _transaction(self) -> Iterator[Any]:
+        """A transaction that sees this store's tenant and no other. Every read and write
+        of tenant data goes through here."""
         with self._pool.connection() as conn, conn.transaction():
+            conn.execute(_SET_TENANT, (self._tenant,))
             yield conn
 
     def close(self) -> None:
@@ -216,7 +281,7 @@ class PostgresState:
     # --- mode ---------------------------------------------------------------------
 
     def get_mode(self) -> str:
-        with self._pool.connection() as conn:
+        with self._transaction() as conn:
             row = conn.execute("SELECT value FROM settings WHERE key = 'mode'").fetchone()
         return str(row[0]) if row else "normal"
 
@@ -227,7 +292,7 @@ class PostgresState:
             ).fetchone()
             conn.execute(
                 "INSERT INTO settings VALUES ('mode', %s) "
-                "ON CONFLICT (key) DO UPDATE SET value = excluded.value",
+                "ON CONFLICT (tenant, key) DO UPDATE SET value = excluded.value",
                 (mode,),
             )
         return str(row[0]) if row else "normal"
@@ -235,7 +300,7 @@ class PostgresState:
     # --- pending changes ------------------------------------------------------------
 
     def add_pending(self, pending: PendingChange) -> None:
-        with self._pool.connection() as conn:
+        with self._transaction() as conn:
             conn.execute(
                 'INSERT INTO pending (change_id, "user", ticket_number, ticket_sys_id, '
                 "ticket_version, work_note, state, fingerprint, created_at, expires_at, risk, "
@@ -257,7 +322,7 @@ class PostgresState:
             )
 
     def get_pending(self, change_id: str) -> PendingChange | None:
-        with self._pool.connection() as conn:
+        with self._transaction() as conn:
             row = conn.execute(
                 'SELECT change_id, "user", ticket_number, ticket_sys_id, ticket_version, '
                 "work_note, state, fingerprint, created_at, expires_at, token_hash, "
@@ -270,7 +335,7 @@ class PostgresState:
         return _pending(row)
 
     def purge_pending(self, expired_before: float) -> int:
-        with self._pool.connection() as conn:
+        with self._transaction() as conn:
             return int(
                 conn.execute(
                     "DELETE FROM pending WHERE expires_at < %s", (expired_before,)
@@ -281,7 +346,7 @@ class PostgresState:
         self, change_id: str, token_hash: str, token_expires_at: float, approved_by: str
     ) -> bool:
         """Attach an approval. False if the change is unknown, used or already approved."""
-        with self._pool.connection() as conn:
+        with self._transaction() as conn:
             cursor = conn.execute(
                 "UPDATE pending SET token_hash = %s, token_expires_at = %s, approved_by = %s "
                 "WHERE change_id = %s AND used_at IS NULL AND token_hash IS NULL",
@@ -291,7 +356,7 @@ class PostgresState:
 
     def mark_used(self, change_id: str, at: float) -> bool:
         """Claim the change for one commit. Of concurrent claims, exactly one succeeds."""
-        with self._pool.connection() as conn:
+        with self._transaction() as conn:
             cursor = conn.execute(
                 "UPDATE pending SET used_at = %s WHERE change_id = %s AND used_at IS NULL",
                 (at, change_id),
@@ -300,7 +365,7 @@ class PostgresState:
 
     def record_outcome(self, change_id: str, outcome: str) -> bool:
         """Keep a claimed change's outcome. Set once, by the commit that claimed it."""
-        with self._pool.connection() as conn:
+        with self._transaction() as conn:
             cursor = conn.execute(
                 "UPDATE pending SET outcome = %s "
                 "WHERE change_id = %s AND used_at IS NOT NULL AND outcome IS NULL",
@@ -321,7 +386,7 @@ class PostgresState:
         return added == 1, [str(row[0]) for row in rows]
 
     def approvals(self, change_id: str) -> list[str]:
-        with self._pool.connection() as conn:
+        with self._transaction() as conn:
             rows = conn.execute(
                 "SELECT approver FROM approvals WHERE change_id = %s ORDER BY at, approver",
                 (change_id,),
@@ -331,7 +396,7 @@ class PostgresState:
     def note_shown(
         self, change_id: str, operator: str, channel: str, risk: str, words: int, at: float
     ) -> None:
-        with self._pool.connection() as conn:
+        with self._transaction() as conn:
             conn.execute(
                 "INSERT INTO reviews VALUES (%s, %s, %s, %s, %s, %s, %s, NULL) "
                 "ON CONFLICT DO NOTHING",
@@ -341,17 +406,17 @@ class PostgresState:
     def note_decided(
         self, change_id: str, operator: str, channel: str, risk: str, words: int, at: float
     ) -> None:
-        with self._pool.connection() as conn:
+        with self._transaction() as conn:
             conn.execute(
                 "INSERT INTO reviews VALUES (%s, %s, %s, %s, %s, %s, NULL, %s) "
-                "ON CONFLICT (change_id, operator) DO UPDATE SET "
+                "ON CONFLICT (tenant, change_id, operator) DO UPDATE SET "
                 "decided_at = excluded.decided_at, channel = excluded.channel "
                 "WHERE reviews.decided_at IS NULL",
                 (change_id, operator, channel, risk, words, at, at),
             )
 
     def reviews(self, since: float, operator: str | None = None) -> list[Review]:
-        with self._pool.connection() as conn:
+        with self._transaction() as conn:
             rows = conn.execute(
                 "SELECT change_id, operator, channel, risk, words, seen_at, shown_at, "
                 "decided_at FROM reviews WHERE seen_at >= %s "
@@ -362,11 +427,11 @@ class PostgresState:
         return [Review(*row) for row in rows]
 
     def purge_reviews(self, before: float) -> int:
-        with self._pool.connection() as conn:
+        with self._transaction() as conn:
             return int(conn.execute("DELETE FROM reviews WHERE seen_at < %s", (before,)).rowcount)
 
     def get_setting(self, key: str) -> str | None:
-        with self._pool.connection() as conn:
+        with self._transaction() as conn:
             row = conn.execute("SELECT value FROM settings WHERE key = %s", (key,)).fetchone()
         return str(row[0]) if row else None
 
@@ -377,7 +442,7 @@ class PostgresState:
             ).fetchone()
             conn.execute(
                 "INSERT INTO settings VALUES (%s, %s) "
-                "ON CONFLICT (key) DO UPDATE SET value = excluded.value",
+                "ON CONFLICT (tenant, key) DO UPDATE SET value = excluded.value",
                 (key, value),
             )
         return str(row[0]) if row else None
@@ -393,7 +458,7 @@ class PostgresState:
             for key, limit in keys:
                 row = conn.execute(
                     "INSERT INTO rate_windows VALUES (%s, %s, 1) "
-                    "ON CONFLICT (key, window_start) DO UPDATE "
+                    "ON CONFLICT (tenant, key, window_start) DO UPDATE "
                     "SET calls = rate_windows.calls + 1 RETURNING calls",
                     (key, window_start),
                 ).fetchone()
@@ -405,20 +470,20 @@ class PostgresState:
         return counts
 
     def hold(self, key: str, until: float) -> None:
-        with self._pool.connection() as conn:
+        with self._transaction() as conn:
             conn.execute(
-                "INSERT INTO holds VALUES (%s, %s) ON CONFLICT (key) DO UPDATE "
+                "INSERT INTO holds VALUES (%s, %s) ON CONFLICT (tenant, key) DO UPDATE "
                 "SET until = greatest(holds.until, excluded.until)",
                 (key, until),
             )
 
     def held_until(self, key: str) -> float | None:
-        with self._pool.connection() as conn:
+        with self._transaction() as conn:
             row = conn.execute("SELECT until FROM holds WHERE key = %s", (key,)).fetchone()
         return float(row[0]) if row else None
 
     def call_counts(self, window_start: float) -> dict[str, int]:
-        with self._pool.connection() as conn:
+        with self._transaction() as conn:
             rows = conn.execute(
                 "SELECT key, calls FROM rate_windows WHERE window_start = %s", (window_start,)
             ).fetchall()
@@ -427,7 +492,7 @@ class PostgresState:
     # --- the operators' view -----------------------------------------------------------
 
     def open_changes(self, now: float) -> list[PendingChange]:
-        with self._pool.connection() as conn:
+        with self._transaction() as conn:
             rows = conn.execute(
                 'SELECT change_id, "user", ticket_number, ticket_sys_id, ticket_version, '
                 "work_note, state, fingerprint, created_at, expires_at, token_hash, "
@@ -438,7 +503,7 @@ class PostgresState:
         return [_pending(row) for row in rows]
 
     def audit_counts(self, since: float, bucket_seconds: int) -> list[tuple[float, str, str, int]]:
-        with self._pool.connection() as conn:
+        with self._transaction() as conn:
             rows = conn.execute(
                 "SELECT %s + floor((at - %s) / %s) * %s AS bucket, tool, outcome, count(*) "
                 "FROM audit WHERE at >= %s "
@@ -450,7 +515,7 @@ class PostgresState:
     # --- search cursors ---------------------------------------------------------------
 
     def add_cursor(self, cursor: SearchCursor) -> None:
-        with self._pool.connection() as conn:
+        with self._transaction() as conn:
             conn.execute(
                 "INSERT INTO cursors VALUES (%s, %s, %s, %s, %s, %s)",
                 (
@@ -464,7 +529,7 @@ class PostgresState:
             )
 
     def get_cursor(self, key: str) -> SearchCursor | None:
-        with self._pool.connection() as conn:
+        with self._transaction() as conn:
             row = conn.execute(
                 'SELECT key, "user", binding, position, created_at, expires_at '
                 "FROM cursors WHERE key = %s",
@@ -473,7 +538,7 @@ class PostgresState:
         return SearchCursor(*row) if row else None
 
     def purge_cursors(self, expired_before: float) -> int:
-        with self._pool.connection() as conn:
+        with self._transaction() as conn:
             return int(
                 conn.execute(
                     "DELETE FROM cursors WHERE expires_at < %s", (expired_before,)
@@ -498,7 +563,8 @@ class PostgresState:
         try:
             with self._transaction() as conn:
                 head = conn.execute(
-                    "SELECT seq, entry_hash FROM audit_head WHERE id = 1 FOR UPDATE"
+                    "SELECT seq, entry_hash FROM audit_head WHERE tenant = %s FOR UPDATE",
+                    (self._tenant,),
                 ).fetchone()
                 if head is None:
                     raise AuditIntegrityError("the audit log's head is missing")
@@ -522,8 +588,8 @@ class PostgresState:
                     ),
                 )
                 conn.execute(
-                    "UPDATE audit_head SET seq = %s, entry_hash = %s WHERE id = 1",
-                    (seq, entry_hash),
+                    "UPDATE audit_head SET seq = %s, entry_hash = %s WHERE tenant = %s",
+                    (seq, entry_hash, self._tenant),
                 )
         except self._errors as exc:
             raise AuditIntegrityError(f"the audit entry was refused: {_describe(exc)}") from None
@@ -536,7 +602,7 @@ class PostgresState:
     )
 
     def audit_entries(self, session: str | None = None) -> list[AuditEntry]:
-        with self._pool.connection() as conn:
+        with self._transaction() as conn:
             return self._entries(conn, session)
 
     def _entries(self, conn: Any, session: str | None = None) -> list[AuditEntry]:
@@ -555,8 +621,11 @@ class PostgresState:
             conn.autocommit = False
             try:
                 conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+                conn.execute(_SET_TENANT, (self._tenant,))
                 entries = self._entries(conn)
-                row = conn.execute("SELECT seq, entry_hash FROM audit_head WHERE id = 1").fetchone()
+                row = conn.execute(
+                    "SELECT seq, entry_hash FROM audit_head WHERE tenant = %s", (self._tenant,)
+                ).fetchone()
                 conn.rollback()
             finally:
                 conn.autocommit = True
