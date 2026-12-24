@@ -449,3 +449,19 @@ evidence = [
   "tests/test_tenancy.py::test_one_tenant_cannot_read_approve_or_commit_anothers_change",
   "tests/test_tenancy.py::test_a_setting_left_unprefixed_is_refused_not_shared",
 ]
+
+[[controls]]
+id = "C30"
+threat = "A sign-in with no person at it is taken for a person's: an agent's client gets a token for an operator without anyone seeing it and approves its own change, or a program's low-risk change is approved automatically with nobody watching."
+control = "The approval endpoints accept only a token issued to the approval page's own client, and refuse one that says it is a program's. A scope-file entry marked service can hold no approval right and is never approved automatically. A token issued to a program for itself is refused for a user not marked service, as far as the token says what it is."
+owasp_mcp = ["MCP02", "MCP07"]
+owasp_asi = ["ASI03"]
+cosai = ["T2"]
+evidence = [
+  "tests/test_machine_clients.py::test_an_enterprise_sign_in_uses_the_tools_but_cannot_approve",
+  "tests/test_machine_clients.py::test_only_the_approval_pages_own_sign_in_approves",
+  "tests/test_machine_clients.py::test_a_program_cannot_approve_in_an_operators_name",
+  "tests/test_machine_clients.py::test_a_program_signs_in_with_its_own_credentials_and_waits_for_a_person",
+  "tests/test_machine_clients.py::test_a_program_the_scope_file_takes_for_a_person_can_do_nothing",
+  "tests/test_machine_clients.py::test_a_service_cannot_be_made_an_operator",
+]

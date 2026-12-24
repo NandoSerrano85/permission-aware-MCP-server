@@ -43,6 +43,16 @@ search_cursor_minutes = 10
 # slack_user = "U0123ABCD"
 # may_approve = true
 
+# A program that signs in with its own client credentials (remote mode). It approves
+# nothing, and every change it proposes waits for a person.
+# [users.nightly-triage]
+# subject = "nightly-triage"
+# service = true
+# tools = ["search_tickets", "get_ticket", "update_ticket"]
+# assignment_groups = ["Service Desk"]
+# may_add_work_notes = true
+# may_set_states = []
+
 # Approval levels by risk. Without this section every change needs one operator.
 # [approvals]
 # # High risk: needs high_risk_approvers different operators (2 to 5), none of them the

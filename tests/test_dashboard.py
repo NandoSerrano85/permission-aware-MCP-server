@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from test_approval_page import APPROVE, CAROL, DANA, Page
+from test_approval_page import APPROVE, CAROL, CLIENT, DANA, Page
 from test_remote import ALICE, BOB, token
 
 from ticketmcp.adapters.state_sqlite import SqliteState
@@ -30,7 +30,7 @@ def page(tmp_path: Path) -> Iterator[Page]:
 def _get(page: Page, query: str = "", sub: str = CAROL, scope: str = APPROVE) -> Any:
     return page.client.get(
         "/approve/api/overview" + query,
-        headers={"authorization": f"Bearer {token(sub, scope)}"},
+        headers={"authorization": f"Bearer {token(sub, scope, client=CLIENT)}"},
     )
 
 

@@ -40,6 +40,9 @@ class UserScope:
     # in Slack as this user's Slack member id.
     may_approve: bool = False
     slack_user: str | None = None
+    # A program, not a person: it signs in with its own credentials (client
+    # credentials). It can never approve, and nothing it proposes is approved unseen.
+    service: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -61,6 +64,10 @@ class ScopePolicy:
     users: Mapping[str, UserScope]
     limits: Limits = Limits()
     approvals: RiskRules = field(default_factory=RiskRules)
+
+    def is_service(self, user: str) -> bool:
+        scope = self.users.get(user)
+        return scope is not None and scope.service
 
     def user_for_slack(self, member: str) -> str | None:
         """The user whose `slack_user` is this Slack member id, if any."""
@@ -175,6 +182,14 @@ def parse_policy(raw: Mapping[str, Any]) -> ScopePolicy:
             )
         if slack_user is not None and any(o.slack_user == slack_user for o in users.values()):
             raise ScopeConfigError(f"users.{name}.slack_user is already another user's")
+        service = section.get("service", False)
+        if not isinstance(service, bool):
+            raise ScopeConfigError(f"users.{name}.service must be true or false")
+        if service and (may_approve or slack_user is not None):
+            raise ScopeConfigError(
+                f"users.{name} is a service, which approves nothing: remove may_approve "
+                "and slack_user"
+            )
         users[name] = UserScope(
             frozenset(tools),
             frozenset(groups),
@@ -184,6 +199,7 @@ def parse_policy(raw: Mapping[str, Any]) -> ScopePolicy:
             servicenow_user,
             may_approve,
             slack_user,
+            service,
         )
     limits_raw = dict(raw.get("limits", {}))
     for key, value in limits_raw.items():

@@ -27,6 +27,7 @@ from ticketmcp.service import TicketService
 
 CAROL, DANA, ERIN = "00u-carol-5b1e", "00u-dana-c4d0", "00u-erin-0a9f"
 APPROVE = "tickets:approve"
+CLIENT = "approval-page"
 WRITE = "tickets:read tickets:write"
 
 
@@ -79,7 +80,7 @@ class Page:
     def show(self, change_id: str, sub: str = CAROL, scope: str = APPROVE) -> Any:
         return self.client.get(
             f"/approve/api/changes/{change_id}",
-            headers={"authorization": f"Bearer {token(sub, scope)}"},
+            headers={"authorization": f"Bearer {token(sub, scope, client=CLIENT)}"},
         )
 
     def approve(self, change_id: str, sub: str = CAROL, fingerprint: str | None = None) -> Any:
@@ -88,7 +89,7 @@ class Page:
         return self.client.post(
             f"/approve/api/changes/{change_id}",
             json={"fingerprint": fingerprint},
-            headers={"authorization": f"Bearer {token(sub, APPROVE)}"},
+            headers={"authorization": f"Bearer {token(sub, APPROVE, client=CLIENT)}"},
         )
 
     def audit(self) -> list[tuple[str, str, str, str]]:
@@ -264,7 +265,7 @@ def test_a_malformed_approval_is_refused(page: Page, body: bytes) -> None:
     response = page.client.post(
         f"/approve/api/changes/{change_id}",
         content=body,
-        headers={"authorization": f"Bearer {token(CAROL, APPROVE)}"},
+        headers={"authorization": f"Bearer {token(CAROL, APPROVE, client=CLIENT)}"},
     )
     assert response.status_code == 400
     assert page.state.approvals(change_id) == []
@@ -275,7 +276,7 @@ def test_an_oversized_approval_is_refused(page: Page) -> None:
     response = page.client.post(
         f"/approve/api/changes/{change_id}",
         content=b'{"fingerprint": "' + b"a" * 5000 + b'"}',
-        headers={"authorization": f"Bearer {token(CAROL, APPROVE)}"},
+        headers={"authorization": f"Bearer {token(CAROL, APPROVE, client=CLIENT)}"},
     )
     assert response.status_code == 413
 

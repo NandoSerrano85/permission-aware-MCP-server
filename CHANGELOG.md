@@ -7,6 +7,11 @@ change what tools return.
 
 ### Added
 
+- The MCP authorization extensions. Client credentials: mark a program `service = true`
+  in the scope file; it approves nothing, and every change it proposes waits for a person.
+  Enterprise-managed authorization needs no setting. Both are tested with the SDK's client
+  against a stand-in authorization server, not a vendor's.
+
 - Several tenants on one server. `TICKET_MCP_TENANTS` names them, each configured by the
   usual variables behind its own prefix (`TENANT_ACME__...`) and served under
   `/t/<tenant>/`, with its own authorization server, scope file, ticketing credentials,
@@ -82,6 +87,12 @@ change what tools return.
 
 ### Changed
 
+- The approval page's endpoints accept only a token issued to
+  `TICKET_MCP_APPROVAL_CLIENT_ID`, read from `client_id`, `azp`, `cid` or `appid`. An
+  authorization server that names no client in its tokens can no longer be used to
+  approve there.
+- A token that says it was issued to a program is refused unless its scope-file user has
+  `service = true`.
 - PostgreSQL state is now at version 7, which adds a tenant to every row. To upgrade,
   stop every server, run `ticket-mcp state migrate` as the schema's owner, then start the
   new version: a server of either version refuses, or fails on, the other's schema.

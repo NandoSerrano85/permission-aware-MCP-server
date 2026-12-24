@@ -10,6 +10,11 @@ them; this module checks each one and maps it to a user in the scope file:
 - the `sub` claim, which must be a user's `subject` in the scope file. Nothing else
   names the user: not the client, not a header, not an argument.
 
+A token issued to a program for itself (the client credentials extension) is accepted
+only for a user the scope file marks `service = true`. Enterprise-managed authorization
+needs nothing here: the authorization server takes the identity provider's assertion and
+issues an ordinary token.
+
 Every request carries its own token, so one process serves many users. Each user has
 their own ``TicketService``, built on first use. Rate limits are counted in the state
 store, so every replica shares them. Pending changes
@@ -278,16 +283,38 @@ class JwtVerifier:
         if not isinstance(subject, str) or not subject:
             log.warning("token refused: no subject")
             return None
+        client = _client(claims)
         return AccessToken(
             token=token,
-            client_id=str(claims.get("client_id") or claims.get("azp") or "unknown"),
+            client_id=client or "unknown",
             scopes=_scopes(claims),
             expires_at=int(claims["exp"]),
             # Checked against the audience above; reported so the SDK checks it again.
             resource=self._audience,
             subject=subject,
-            claims={"iss": claims["iss"]},
+            claims={"iss": claims["iss"], "machine": _is_machine(claims, subject, client)},
         )
+
+
+def _client(claims: dict[str, Any]) -> str | None:
+    """The client the token was issued to: `client_id` (RFC 9068), `azp` (Auth0, Entra,
+    Keycloak), `cid` (Okta) or `appid` (Entra's older tokens)."""
+    for name in ("client_id", "azp", "cid", "appid"):
+        value = claims.get(name)
+        if isinstance(value, str) and value:
+            return value
+    return None
+
+
+def _is_machine(claims: dict[str, Any], subject: str, client: str | None) -> bool:
+    """Whether the token says it was issued to a program for itself, with no person:
+    its subject is the client (RFC 9068), or Entra's `idtyp` or Auth0's `gty` says so.
+    Not every authorization server says, so this is a backstop to `service = true`."""
+    return (
+        subject == client
+        or claims.get("idtyp") == "app"
+        or claims.get("gty") == "client-credentials"
+    )
 
 
 def _scopes(claims: dict[str, Any]) -> list[str]:
@@ -349,7 +376,15 @@ class ServiceDirectory:
         subject = token.subject if token is not None else None
         if not subject:
             return unmapped_user("")
-        return self._policy.user_for_subject(subject) or unmapped_user(subject)
+        user = self._policy.user_for_subject(subject)
+        if user is None:
+            return unmapped_user(subject)
+        machine = token is not None and bool((token.claims or {}).get("machine"))
+        if machine and not self._policy.is_service(user):
+            log.warning("token refused: issued to a program, and %r is not a service", user)
+            # No such user, so every check refuses it and the refusal says why.
+            return f"unmarked-service:{user}"
+        return user
 
     def service_for(self, user: str) -> TicketService:
         with self._lock:

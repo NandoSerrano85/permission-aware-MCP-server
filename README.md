@@ -220,6 +220,45 @@ token or a fingerprint. Light and dark follow the operating system. The colours 
 stacks are set in one block at the top of `approval_assets/app.css`; a self-hosted brand
 typeface also needs `font-src 'self'` added to the page's Content Security Policy.
 
+Only the page's own sign-in approves: the token's `client_id`, `azp`, `cid` or `appid`
+must be `TICKET_MCP_APPROVAL_CLIENT_ID`. An agent's client can get a token for the same
+person, and with enterprise sign-in (below) nobody sees it happen. The client id of a
+single-page client is not a secret, so this rests on the authorization server: give that
+client the authorization code grant only, with the redirect URI above, and grant
+`tickets:approve` to it alone.
+
+#### Enterprise sign-in and programs
+
+The server supports both MCP
+[authorization extensions](https://github.com/modelcontextprotocol/ext-auth), which are
+mostly your authorization server's work.
+
+**Enterprise-managed authorization.** The MCP client exchanges the identity provider's
+assertion for a token at your authorization server, with no consent screen. The server
+needs no setting: the token is checked like any other, and the person it names gets their
+usual scope. It cannot approve (above).
+
+**Client credentials**, for a program with no person behind it, such as a nightly job.
+Register it as a confidential client, and give it its own entry in the scope file, with
+the `sub` your authorization server actually puts in its tokens (often its client id):
+
+```toml
+[users.nightly-triage]
+subject = "nightly-triage"
+service = true
+tools = ["search_tickets", "get_ticket", "update_ticket"]
+assignment_groups = ["Service Desk"]
+may_add_work_notes = true
+may_set_states = []
+```
+
+A service approves nothing (`may_approve` and `slack_user` are refused), and every change
+it proposes waits for a person, even a low-risk one while automatic approval is on. A
+token that says it was issued to a program (`sub` equal to the client, `idtyp: app`, or
+`gty: client-credentials`) is refused for a user not marked `service`. Not every
+authorization server says so (with Entra, add the `idtyp` optional claim), so the mark in
+the scope file is what counts.
+
 #### Approving in Slack
 
 In remote mode the server can post each change that awaits approval to a Slack channel,

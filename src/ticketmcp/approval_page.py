@@ -8,6 +8,9 @@ server: it keeps no session and sets no cookie, so another site cannot make an
 operator's browser approve anything.
 
 An operator is a user in the scope file with ``may_approve = true`` and a ``subject``.
+The token must also have been issued to this page's own client. An agent's client can get
+a token for the same person, with no one present to see it (enterprise-managed
+authorization), and it must not be able to approve with it.
 That puts operators and requesters in one namespace, so a high-risk change is refused to
 the person who asked for it here as at the terminal.
 
@@ -208,9 +211,18 @@ class ApprovalPage:
                 f'Bearer error="insufficient_scope", scope="{APPROVE_SCOPE}"',
             )
         user = self._policy.user_for_subject(token.subject)
+        name = user or f"unmapped:{token.subject[:64]}"
+        machine = bool((token.claims or {}).get("machine"))
+        if machine or token.client_id != self._config.client_id:
+            client = visible(token.client_id[:64])
+            await anyio.to_thread.run_sync(
+                self._refusal,
+                name,
+                f"the token is a program's, or was issued to another client ({client})",
+            )
+            raise _RefusedError(403, "this sign-in was not made by the approval page")
         scope = self._policy.users.get(user) if user else None
         if user is None or scope is None or not scope.may_approve:
-            name = user or f"unmapped:{token.subject[:64]}"
             await anyio.to_thread.run_sync(self._refusal, name, "not an operator")
             raise _RefusedError(403, "you are not an operator on this server")
         return user

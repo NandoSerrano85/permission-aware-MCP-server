@@ -524,7 +524,9 @@ class TicketService:
             },
             "expires_in_minutes": self._policy.limits.pending_change_minutes,
         }
-        if risk == LOW and auto_approval_on(self._state):
+        # A program has nobody watching it, so its changes always wait for a person.
+        unseen = risk == LOW and not self._policy.is_service(self._user)
+        if unseen and auto_approval_on(self._state):
             token = auto_approve(self._state, pending.change_id, self._policy.limits, self._clock)
             telemetry.annotate({"ticketmcp.auto_approved": True})
             result["preview"]["attribution_to_add"] = attribution(pending, AUTO_APPROVER)
