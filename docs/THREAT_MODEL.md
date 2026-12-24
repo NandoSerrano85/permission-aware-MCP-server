@@ -10,8 +10,9 @@ disappears.
 - **Tickets and articles** in the ticketing system: confidential to the groups that own them.
 - **The ability to change a ticket**: a work note or a state change written under the
   server's service account, or, with `SERVICENOW_AUTH=per-user`, as the user themself.
-- **The ServiceNow credentials** the server holds: the shared account's password, or the
-  JWT signing key and OAuth client secret in per-user mode.
+- **The ticketing credentials** the server holds: the ServiceNow shared account's password
+  (or the JWT signing key and OAuth client secret in per-user mode), the Jira API token or
+  the Zendesk OAuth token.
 - **The audit log**: the record of who asked for what, and who approved it.
 
 ## Actors
@@ -70,6 +71,20 @@ disappears.
 | I | The signing key or client secret leaks | Environment and a key file readable by its owner only; never in errors, logs or `repr`; a token endpoint's reply is not repeated (C10, C19) |
 | T | ServiceNow answers a write with success but the ticket does not show it (a business rule or data policy undid it), or with an error after it landed | The ticket is read again after every write; only a re-read that shows the change is reported as confirmed, and a difference is an error logged as `mismatch` (C20) |
 | R | A client retries a commit whose answer was lost; a refusal reads as a failure and the agent proposes the change again | A repeat with the right token writes nothing and returns the first answer, logged as `repeated` (C20) |
+
+**4a. Server → Jira Service Management or Zendesk (HTTPS).** The same duties as above,
+over an API with different ways to get them wrong. Both use one integration account.
+
+| | Threat | Answer |
+|---|---|---|
+| I | Credentials sent to the wrong host | HTTPS to `atlassian.net` or `zendesk.com` only, no redirects, never in errors, logs or spans (C10, C32) |
+| I | Ticket numbers, search words or the site's address in the server's log | The HTTP library's request logging is turned down, for every system including ServiceNow (C32) |
+| E | A search term adds clauses, or an empty group list searches everything | Only the term's letters and digits reach the query; without a group to name, nothing is sent (C32) |
+| E | A ticket number walks to another API path | It must be an issue key or a ticket id (C32) |
+| I | An internal note is shown to the customer | Jira: `public: false`, and only an internal comment counts on re-read. Zendesk: `public: false` sent with every comment, and only a private one counts. A note found where the customer can read it is reported as such and logged as `mismatch`, after the fact: nothing can unsend it (C32) |
+| T | Markup in an approved note becomes a link, mention or image the operator did not see | Jira: posted inside `{noformat}`, and a note holding that tag is refused. Zendesk: sent as escaped, preformatted HTML, and a note holding a placeholder is refused (C32) |
+| T | A risk rule names a state or priority the system does not have, and never applies | Refused at startup where the names are fixed (Zendesk). Jira's are per site and are not checked (C32) |
+| T | A Jira change stops between its note and its transition | The note goes first; the re-read reports the state as not changed (C20) |
 
 **5. Client → server over HTTP (remote mode, `serve --http`).** Anyone who can reach the port.
 

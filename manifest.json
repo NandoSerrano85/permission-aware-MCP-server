@@ -4,7 +4,7 @@
   "display_name": "Permission-aware ticket server",
   "version": "0.3.0",
   "description": "Scoped ticket reads, human-approved writes and a tamper-evident audit log for ServiceNow.",
-  "long_description": "Reads are limited to the assignment groups in a per-user scope file. A change needs a one-time token that an operator mints at a terminal, outside the conversation, for that exact change. Every call is written to a hash-chained audit log. Runs on sample data until a ServiceNow instance is configured.",
+  "long_description": "Reads are limited to the assignment groups in a per-user scope file. A change needs a one-time token that an operator mints at a terminal, outside the conversation, for that exact change. Every call is written to a hash-chained audit log. Runs on sample data until ServiceNow, Jira Service Management or Zendesk is configured.",
   "author": { "name": "Fernando Serrano" },
   "repository": { "type": "git", "url": "https://github.com/NandoSerrano85/permission-aware-MCP-server" },
   "homepage": "https://github.com/NandoSerrano85/permission-aware-MCP-server",
@@ -24,7 +24,12 @@
         "TICKET_MCP_READ_ONLY": "${user_config.read_only}",
         "SERVICENOW_INSTANCE_URL": "${user_config.servicenow_instance_url}",
         "SERVICENOW_USER": "${user_config.servicenow_user}",
-        "SERVICENOW_PASSWORD": "${user_config.servicenow_password}"
+        "SERVICENOW_PASSWORD": "${user_config.servicenow_password}",
+        "JIRA_SITE_URL": "${user_config.jira_site_url}",
+        "JIRA_EMAIL": "${user_config.jira_email}",
+        "JIRA_API_TOKEN": "${user_config.jira_api_token}",
+        "ZENDESK_URL": "${user_config.zendesk_url}",
+        "ZENDESK_OAUTH_TOKEN": "${user_config.zendesk_oauth_token}"
       }
     }
   },
@@ -37,11 +42,16 @@
   "user_config": {
     "user": { "type": "string", "title": "User", "description": "The user the agent acts for; must be in the scope file", "required": true, "default": "alice" },
     "scopes_file": { "type": "file", "title": "Scope file", "description": "Leave empty to use the sample scopes with sample data", "required": false, "default": "" },
-    "backend": { "type": "string", "title": "Backend", "description": "fake (sample data) or servicenow", "required": false, "default": "fake" },
+    "backend": { "type": "string", "title": "Backend", "description": "fake (sample data), servicenow, jira or zendesk", "required": false, "default": "fake" },
     "read_only": { "type": "boolean", "title": "Read only", "description": "Refuse every write", "required": false, "default": false },
     "servicenow_instance_url": { "type": "string", "title": "ServiceNow address", "required": false, "default": "" },
     "servicenow_user": { "type": "string", "title": "ServiceNow user", "required": false, "default": "" },
-    "servicenow_password": { "type": "string", "title": "ServiceNow password", "sensitive": true, "required": false, "default": "" }
+    "servicenow_password": { "type": "string", "title": "ServiceNow password", "sensitive": true, "required": false, "default": "" },
+    "jira_site_url": { "type": "string", "title": "Jira site address", "required": false, "default": "" },
+    "jira_email": { "type": "string", "title": "Jira email", "required": false, "default": "" },
+    "jira_api_token": { "type": "string", "title": "Jira API token", "sensitive": true, "required": false, "default": "" },
+    "zendesk_url": { "type": "string", "title": "Zendesk address", "required": false, "default": "" },
+    "zendesk_oauth_token": { "type": "string", "title": "Zendesk OAuth token", "sensitive": true, "required": false, "default": "" }
   },
   "compatibility": { "platforms": ["darwin", "win32", "linux"], "runtimes": { "python": ">=3.11" } }
 }

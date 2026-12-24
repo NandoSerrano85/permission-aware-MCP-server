@@ -17,7 +17,8 @@ import pytest
 from conftest import ROOT, World
 
 from ticketmcp.adapters.fake_backend import FakeBackend
-from ticketmcp.adapters.servicenow import DEFAULT_RETRY_AFTER, ServiceNowBackend, retry_after
+from ticketmcp.adapters.http import DEFAULT_RETRY_AFTER, retry_after
+from ticketmcp.adapters.servicenow import ServiceNowBackend
 from ticketmcp.domain.models import AfterWrite, Change, Ticket
 from ticketmcp.domain.scopes import parse_policy
 from ticketmcp.operator import approve

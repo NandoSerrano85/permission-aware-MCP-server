@@ -79,10 +79,14 @@ class PendingChange:
 
 @dataclass(frozen=True, slots=True)
 class AfterWrite:
-    """A ticket as re-read after a write, and whether its work notes hold the change's id."""
+    """A ticket as re-read after a write, and whether its work notes hold the change's id.
+
+    ``exposed`` means the note was found where the customer can read it.
+    """
 
     ticket: Ticket
     note_found: bool
+    exposed: bool = False
 
 
 @dataclass(frozen=True, slots=True)

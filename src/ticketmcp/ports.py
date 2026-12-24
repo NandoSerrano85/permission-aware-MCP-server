@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from collections.abc import Sequence
 from math import ceil
 from typing import Protocol
@@ -37,8 +38,36 @@ class RateLimitedError(BackendError):
         )
 
 
+class HalfWrittenError(BackendError):
+    """Part of a change was written, then the system turned the rest away for coming too
+    fast. The message says which part, and ``retry_after`` how long to hold off."""
+
+    def __init__(self, message: str, retry_after: float) -> None:
+        self.retry_after = retry_after
+        super().__init__(message)
+
+
 class TicketBackend(Protocol):
-    """A ticketing system. Implementations raise ``BackendError`` on failure."""
+    """A ticketing system. Implementations raise ``BackendError`` on failure.
+
+    The four attributes say what the system understands, so that a scope file naming
+    something it does not is refused at startup rather than never matching. ``None``
+    means each site defines its own.
+    """
+
+    states: frozenset[str] | None  # every state a ticket can be in
+    settable_states: frozenset[str] | None  # those a change may set
+    priorities: frozenset[str] | None
+    group_format: re.Pattern[str] | None  # what an assignment group's name looks like
+
+    def ticket_number(self, text: str) -> str:
+        """A ticket number as this system writes it. It goes into a request's path or
+        query, so anything else raises ``InvalidInput``."""
+        ...
+
+    def check_note(self, note: str) -> None:
+        """Raise ``InvalidInput`` for a note this system cannot store as it reads."""
+        ...
 
     def search_tickets(
         self, text: str, limit: int, groups: Sequence[str], offset: int = 0

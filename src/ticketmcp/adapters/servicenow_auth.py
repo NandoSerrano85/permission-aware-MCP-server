@@ -17,6 +17,7 @@ message and no ``repr``.
 from __future__ import annotations
 
 import os
+import re
 import secrets
 import stat
 import threading
@@ -31,6 +32,7 @@ from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric.rsa import RSAPrivateKey
 
 from ticketmcp.adapters.servicenow import ServiceNowBackend, instance_base
+from ticketmcp.domain import sanitize
 from ticketmcp.ports import BackendError
 
 GRANT_TYPE = "urn:ietf:params:oauth:grant-type:jwt-bearer"
@@ -223,6 +225,17 @@ class PerUserServiceNow:
 
 class NoIdentityBackend:
     """Refuses every call, for a user who has no ServiceNow account configured."""
+
+    states: frozenset[str] | None = None
+    settable_states: frozenset[str] | None = None
+    priorities: frozenset[str] | None = None
+    group_format: re.Pattern[str] | None = None
+
+    def ticket_number(self, text: str) -> str:
+        return sanitize.ticket_number(text)
+
+    def check_note(self, note: str) -> None:
+        """Nothing is stored, so there is nothing to check."""
 
     def _refuse(self, *_: Any, **__: Any) -> Any:
         raise BackendError("no ServiceNow account is configured for this user")

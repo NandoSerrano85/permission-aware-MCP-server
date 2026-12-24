@@ -127,6 +127,45 @@ class ScopePolicy:
         return None
 
 
+def unfit(
+    policy: ScopePolicy,
+    *,
+    states: frozenset[str] | None,
+    settable_states: frozenset[str] | None,
+    priorities: frozenset[str] | None,
+    group_format: re.Pattern[str] | None,
+) -> list[str]:
+    """What the scope file names that the ticketing system does not have, one line each.
+
+    ``None`` means each site defines its own, so there is nothing to check against. A
+    misspelled state or priority in a risk rule would otherwise never match, and the
+    changes it was written for would need one approval.
+    """
+    problems = []
+    for name, scope in sorted(policy.users.items()):
+        if group_format is not None:
+            groups = sorted(g for g in scope.assignment_groups if not group_format.fullmatch(g))
+            if groups:
+                problems.append(f"users.{name}.assignment_groups: not project keys: {groups}")
+        if settable_states is not None:
+            other = sorted(scope.may_set_states - settable_states)
+            if other:
+                allowed = ", ".join(sorted(settable_states))
+                problems.append(f"users.{name}.may_set_states: {other} (use {allowed})")
+    rules = policy.approvals
+    for label, values, known in (
+        ("high_risk_states", rules.high_risk_states, states),
+        ("high_risk_priorities", rules.high_risk_priorities, priorities),
+        ("low_risk_priorities", rules.low_risk_priorities, priorities),
+    ):
+        if known is None:
+            continue
+        other = sorted(value for value in values if value.casefold() not in known)
+        if other:
+            problems.append(f"approvals.{label}: {other} (there are {', '.join(sorted(known))})")
+    return problems
+
+
 def parse_policy(raw: Mapping[str, Any]) -> ScopePolicy:
     """Build a policy from parsed TOML.
 

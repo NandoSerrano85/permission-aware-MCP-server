@@ -11,16 +11,16 @@ appear in no log line, no error message and no ``repr``.
 
 from __future__ import annotations
 
-import time
+import re
 from collections.abc import Sequence
-from email.utils import parsedate_to_datetime
 from typing import Any
-from urllib.parse import urlsplit
 
 import httpx
 from opentelemetry.trace import SpanKind
 
 from ticketmcp import telemetry
+from ticketmcp.adapters.http import retry_after, site_base
+from ticketmcp.domain import sanitize
 from ticketmcp.domain.models import AfterWrite, Article, Change, Ticket
 from ticketmcp.ports import BackendError, RateLimitedError
 
@@ -28,30 +28,6 @@ _SUMMARY_FIELDS = "number,sys_id,short_description,state,assignment_group,priori
 _TICKET_FIELDS = f"{_SUMMARY_FIELDS},description"
 _ARTICLE_FIELDS = "number,short_description,text"
 _ALLOWED_HOST_SUFFIXES = (".service-now.com", ".servicenow.com")
-# Seconds to wait after a 429 that names no time. ServiceNow's rate-limit rules send
-# Retry-After; a 429 from a full request queue may not.
-DEFAULT_RETRY_AFTER = 10.0
-
-
-def retry_after(value: str | None, now: float | None = None) -> float:
-    """Seconds a ``Retry-After`` header asks for: a number of seconds, or an HTTP date.
-
-    Anything else, or nothing, is ``DEFAULT_RETRY_AFTER``. Never below zero.
-    """
-    if not value:
-        return DEFAULT_RETRY_AFTER
-    text = value.strip()
-    try:
-        seconds = float(text)
-    except ValueError:
-        try:
-            when = parsedate_to_datetime(text).timestamp()
-        except (TypeError, ValueError, IndexError, OverflowError):
-            return DEFAULT_RETRY_AFTER
-        seconds = when - (time.time() if now is None else now)
-    if seconds != seconds:  # NaN
-        return DEFAULT_RETRY_AFTER
-    return max(seconds, 0.0)
 
 
 def instance_base(instance_url: str) -> str:
@@ -61,11 +37,11 @@ def instance_base(instance_url: str) -> str:
         BackendError: if it is not an https ServiceNow address. Credentials and tokens go
             to no other host.
     """
-    parts = urlsplit(instance_url)
-    host = parts.hostname or ""
-    if parts.scheme != "https" or not host.endswith(_ALLOWED_HOST_SUFFIXES):
-        raise BackendError("SERVICENOW_INSTANCE_URL must be an https ServiceNow address")
-    return f"https://{host}"
+    return site_base(
+        instance_url,
+        _ALLOWED_HOST_SUFFIXES,
+        "SERVICENOW_INSTANCE_URL must be an https ServiceNow address",
+    )
 
 
 def _text(value: Any) -> str:
@@ -77,6 +53,18 @@ def _text(value: Any) -> str:
 
 class ServiceNowBackend:
     """Read incidents and knowledge articles, and apply one approved change."""
+
+    # An instance defines its own states and priorities.
+    states: frozenset[str] | None = None
+    settable_states: frozenset[str] | None = None
+    priorities: frozenset[str] | None = None
+    group_format: re.Pattern[str] | None = None
+
+    def ticket_number(self, text: str) -> str:
+        return sanitize.ticket_number(text)
+
+    def check_note(self, note: str) -> None:
+        """A journal field stores any note as it reads."""
 
     def __init__(
         self,

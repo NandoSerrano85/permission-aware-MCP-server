@@ -21,12 +21,17 @@
         { "name": "TICKET_MCP_USER", "description": "The user the agent acts for; must be in the scope file", "isRequired": true },
         { "name": "TICKET_MCP_SCOPES", "description": "Path to the scope file", "isRequired": false },
         { "name": "TICKET_MCP_STATE", "description": "Path to the state file (pending changes and audit log)", "isRequired": false },
-        { "name": "TICKET_MCP_BACKEND", "description": "fake (sample data) or servicenow", "isRequired": false, "default": "fake" },
+        { "name": "TICKET_MCP_BACKEND", "description": "fake (sample data), servicenow, jira or zendesk", "isRequired": false, "default": "fake" },
         { "name": "TICKET_MCP_READ_ONLY", "description": "1 refuses every write", "isRequired": false },
         { "name": "TICKET_MCP_TOOLS", "description": "Comma-separated tools to offer; the rest are turned off", "isRequired": false },
         { "name": "SERVICENOW_INSTANCE_URL", "description": "https address of the ServiceNow instance", "isRequired": false },
         { "name": "SERVICENOW_USER", "description": "ServiceNow service account", "isRequired": false },
-        { "name": "SERVICENOW_PASSWORD", "description": "ServiceNow service account password", "isRequired": false, "isSecret": true }
+        { "name": "SERVICENOW_PASSWORD", "description": "ServiceNow service account password", "isRequired": false, "isSecret": true },
+        { "name": "JIRA_SITE_URL", "description": "https address of the Jira site, on atlassian.net", "isRequired": false },
+        { "name": "JIRA_EMAIL", "description": "Jira service account's email", "isRequired": false },
+        { "name": "JIRA_API_TOKEN", "description": "Jira API token", "isRequired": false, "isSecret": true },
+        { "name": "ZENDESK_URL", "description": "https address of the Zendesk account, on zendesk.com", "isRequired": false },
+        { "name": "ZENDESK_OAUTH_TOKEN", "description": "Zendesk OAuth access token", "isRequired": false, "isSecret": true }
       ]
     }
   ]

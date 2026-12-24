@@ -3,7 +3,9 @@
 Configuration comes from environment variables only:
 
     TICKET_MCP_USER      who the agent acts for (must be in the scope file)
-    TICKET_MCP_BACKEND   "fake" (default) or "servicenow"
+    TICKET_MCP_BACKEND   "fake" (default), "servicenow", "jira" or "zendesk". A scope
+                         file naming a state, priority or group the system does not have
+                         is refused at startup
     TICKET_MCP_SCOPES    scope file (default config/scopes.toml; with the fake backend and
                          no such file, the sample scopes shipped with the package)
     TICKET_MCP_STATE     state file (default state/ticketmcp.sqlite in a checkout, else
@@ -22,6 +24,13 @@ Configuration comes from environment variables only:
     SERVICENOW_CLIENT_ID, SERVICENOW_CLIENT_SECRET  the OAuth client, for per-user
     SERVICENOW_JWT_KEY_FILE  the server's RSA private key (chmod 600), for per-user
     SERVICENOW_JWT_KEY_ID    the key id ServiceNow's verifier map has for it
+    JIRA_SITE_URL        Jira Service Management Cloud, https://<site>.atlassian.net. An
+                         assignment group is a project key
+    JIRA_EMAIL           the Jira service account
+    JIRA_API_TOKEN       its API token
+    ZENDESK_URL          Zendesk, https://<account>.zendesk.com. An assignment group is
+                         a group's name
+    ZENDESK_OAUTH_TOKEN  its OAuth access token
 
 Policy engine (Cedar needs pip install 'ticketmcp[cedar]'; see `ticket-mcp policy`):
 
@@ -115,6 +124,7 @@ from ticketmcp import checkpoints, telemetry
 from ticketmcp.adapters.cedar import CedarEngine, CedarPolicyError, LogOnly, validate
 from ticketmcp.adapters.ciba import CibaClient, CibaError, CibaSettings
 from ticketmcp.adapters.fake_backend import FakeBackend
+from ticketmcp.adapters.jira import JiraBackend
 from ticketmcp.adapters.servicenow import ServiceNowBackend
 from ticketmcp.adapters.servicenow_auth import PerUserServiceNow, load_signing_key
 from ticketmcp.adapters.slack import SlackClient, SlackNotifier, SlackSettings
@@ -125,13 +135,14 @@ from ticketmcp.adapters.state_postgres import (
     migrate,
 )
 from ticketmcp.adapters.state_sqlite import PerThreadState, SqliteState
+from ticketmcp.adapters.zendesk import ZendeskBackend
 from ticketmcp.domain import oversight
 from ticketmcp.domain.audit import GENESIS, first_broken_link, first_problem
 from ticketmcp.domain.audit_export import ExportError, read_lines, to_line, to_ocsf
 from ticketmcp.domain.models import MODES, TOOLS, AuditEntry, AuditHead
 from ticketmcp.domain.policy import SCHEMA, PolicyEngine, compile_scopes
 from ticketmcp.domain.sanitize import visible
-from ticketmcp.domain.scopes import ScopeConfigError, ScopePolicy, parse_policy
+from ticketmcp.domain.scopes import ScopeConfigError, ScopePolicy, parse_policy, unfit
 from ticketmcp.domain.tenants import (
     TenantConfigError,
     check_tenant_name,
@@ -384,6 +395,34 @@ def _per_user_servicenow(
         raise CliError(str(exc)) from exc
 
 
+def _shared_account(kind: str, policy: ScopePolicy, env: Mapping[str, str]) -> TicketBackend:
+    """Jira or Zendesk through one integration account, refusing to start if the scope
+    file names something the system does not have."""
+    backend: JiraBackend | ZendeskBackend
+    try:
+        if kind == "jira":
+            backend = JiraBackend(
+                env.get("JIRA_SITE_URL", ""),
+                env.get("JIRA_EMAIL", ""),
+                env.get("JIRA_API_TOKEN", ""),
+            )
+        else:
+            backend = ZendeskBackend(env.get("ZENDESK_URL", ""), env.get("ZENDESK_OAUTH_TOKEN", ""))
+    except BackendError as exc:
+        raise CliError(str(exc)) from exc
+    problems = unfit(
+        policy,
+        states=backend.states,
+        settable_states=backend.settable_states,
+        priorities=backend.priorities,
+        group_format=backend.group_format,
+    )
+    if problems:
+        backend.close()
+        raise CliError(f"the scope file does not fit {backend.system}:\n  " + "\n  ".join(problems))
+    return backend
+
+
 def _backend(
     policy: ScopePolicy, users: Iterable[str], env: Mapping[str, str] | None = None
 ) -> TicketBackend | PerUserServiceNow:
@@ -393,8 +432,10 @@ def _backend(
     kind = _backend_kind(env)
     if kind == "fake":
         return FakeBackend.from_file(FIXTURES)
+    if kind in ("jira", "zendesk"):
+        return _shared_account(kind, policy, env)
     if kind != "servicenow":
-        raise CliError("TICKET_MCP_BACKEND must be 'fake' or 'servicenow'")
+        raise CliError("TICKET_MCP_BACKEND must be 'fake', 'servicenow', 'jira' or 'zendesk'")
     auth = env.get("SERVICENOW_AUTH") or "shared"
     if auth == "per-user":
         return _per_user_servicenow(policy, users, env)
