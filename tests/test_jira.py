@@ -17,7 +17,7 @@ import pytest
 from conftest import Clock
 
 from ticketmcp import cli
-from ticketmcp.adapters.jira import JiraBackend
+from ticketmcp.adapters.jira import JiraBackend, parse_transitions
 from ticketmcp.adapters.state_sqlite import SqliteState
 from ticketmcp.domain.sanitize import InvalidInput
 from ticketmcp.domain.scopes import parse_policy
@@ -51,6 +51,9 @@ class Jira:
         self.issues = {i["key"]: i for i in [issue("ITS-1"), issue("ITS-2"), issue("SEC-9")]}
         self.comments: dict[str, list[dict[str, Any]]] = {}
         self.moves = {"In Progress": "21", "Waiting": "31"}
+        self.more_moves: list[dict[str, Any]] = []
+        self.projects = {"ITS": "service_desk", "DEV": "software"}
+        self.renamed: dict[str, str] = {}  # old key -> new
         self.requests: list[httpx.Request] = []
         self.forces_public = False  # a site that ignores `public: false`
         self.fails: dict[str, int] = {}  # "POST transitions" -> status
@@ -68,6 +71,17 @@ class Jira:
         if status:
             return httpx.Response(status, headers={"Retry-After": "7"})
         params = dict(request.url.params)
+        if parts[3:4] == ["project"]:
+            key = self.renamed.get(parts[4], parts[4])
+            if key not in self.projects:
+                return httpx.Response(404)
+            if leaf == "statuses":
+                names = ["Open", *self.moves, "Done"]
+                listed = [{"name": "Task", "statuses": [{"name": name} for name in names]}]
+                return httpx.Response(200, json=listed)
+            return httpx.Response(200, json={"key": key, "projectTypeKey": self.projects[key]})
+        if leaf == "priority":
+            return httpx.Response(200, json=[{"name": "Highest"}, {"name": "Medium"}])
         if parts[-2:] == ["search", "jql"]:
             start = int(params.get("nextPageToken") or 0)
             rows = [i for i in self.issues.values() if i["key"].startswith("ITS")]
@@ -100,10 +114,15 @@ class Jira:
         if leaf == "transitions":
             found = next(i for i in self.issues.values() if i["id"] == parts[-2])
             if request.method == "GET":
-                rows = [{"id": i, "to": {"name": name}} for name, i in self.moves.items()]
+                rows = [
+                    {"id": i, "name": f"Move to {name}", "to": {"name": name}}
+                    for name, i in self.moves.items()
+                ] + self.more_moves
                 return httpx.Response(200, json={"transitions": rows})
             wanted = json.loads(request.content)["transition"]["id"]
-            name = next(n for n, i in self.moves.items() if i == wanted)
+            targets = {i: n for n, i in self.moves.items()}
+            targets |= {row["id"]: row["to"]["name"] for row in self.more_moves}
+            name = targets[wanted]
             found["fields"]["status"] = {"name": name}
             return httpx.Response(204)
         found = self.issues.get(leaf)
@@ -369,9 +388,172 @@ def test_the_server_starts_only_with_project_keys_as_groups() -> None:
         "JIRA_EMAIL": "bot@example.com",
         "JIRA_API_TOKEN": "not-a-token",
     }
-    assert isinstance(cli._backend(parse_policy(POLICY), [], env), JiraBackend)
+    site = httpx.MockTransport(Jira().handle)
+    assert isinstance(cli._backend(parse_policy(POLICY), [], env, site), JiraBackend)
     wrong = {"users": {"bob": {"assignment_groups": ["Service Desk"]}}}
     with pytest.raises(cli.CliError, match="not project keys"):
-        cli._backend(parse_policy(wrong), [], env)
+        cli._backend(parse_policy(wrong), [], env, site)
     with pytest.raises(cli.CliError, match="JIRA_API_TOKEN"):
         cli._backend(parse_policy(POLICY), [], {**env, "JIRA_API_TOKEN": ""})
+
+
+ENV = {
+    "TICKET_MCP_BACKEND": "jira",
+    "JIRA_SITE_URL": SITE,
+    "JIRA_EMAIL": "bot@example.com",
+    "JIRA_API_TOKEN": "not-a-token",
+}
+
+
+def start(jira: Jira, policy: dict[str, Any], **env: str) -> Any:
+    transport = httpx.MockTransport(jira.handle)
+    return cli._backend(parse_policy(policy), [], {**ENV, **env}, transport)
+
+
+def test_the_server_asks_jira_about_what_the_scope_file_names(jira: Jira) -> None:
+    jira.projects["NEW"] = "service_desk"
+    jira.renamed["OLD"] = "NEW"
+    wrong = {
+        "users": {
+            "bob": {
+                "assignment_groups": ["ITS", "DEV", "GONE", "OLD"],
+                "may_set_states": ["in progress", "Escalated"],
+            }
+        },
+        "approvals": {
+            "high_risk_states": ["done", "Cancelled"],
+            "high_risk_priorities": ["highest", "Critical"],
+        },
+    }
+    with pytest.raises(cli.CliError) as refused:
+        start(jira, wrong, JIRA_TRANSITIONS="Waiting=Hold; Parked=Park")
+    message = str(refused.value)
+    assert "'DEV' is not a service desk project" in message
+    assert "'GONE' is not a project, or the account cannot see it" in message
+    assert "'OLD' is now the project NEW" in message
+    assert "'ITS'" not in message
+    assert "users.bob.may_set_states: ['Escalated']" in message
+    assert "approvals.high_risk_states: ['Cancelled']" in message
+    assert "approvals.high_risk_priorities: ['Critical']" in message
+    assert "JIRA_TRANSITIONS: ['parked']" in message
+    assert not jira.writes()
+
+
+def test_priorities_are_only_asked_for_when_a_rule_names_one(jira: Jira) -> None:
+    start(jira, POLICY)
+    assert not [r for r in jira.requests if r.url.path.endswith("/priority")]
+
+
+@pytest.mark.parametrize("status", [401, 429, 503])
+def test_a_site_that_cannot_be_asked_stops_the_server(jira: Jira, status: int) -> None:
+    jira.fails["GET ITS"] = status
+    with pytest.raises(cli.CliError, match="could not check the scope file against Jira"):
+        start(jira, POLICY)
+
+
+def required_field(default: bool = False) -> dict[str, Any]:
+    return {"resolution": {"name": "Resolution", "required": True, "hasDefaultValue": default}}
+
+
+def done(identity: str, name: str, **more: Any) -> dict[str, Any]:
+    return {"id": identity, "name": name, "to": {"name": "Done"}, **more}
+
+
+def test_a_transition_that_needs_fields_is_refused_before_anyone_is_asked(
+    jira: Jira, state: SqliteState
+) -> None:
+    jira.more_moves = [done("41", "Resolve", fields=required_field())]
+    with pytest.raises(Denied, match="needs fields this server does not fill: Resolution"):
+        service(jira, state).preview_change("ITS-1", NOTE, "Done")
+    assert not jira.writes()
+    asked = [r for r in jira.requests if r.url.path.endswith("/transitions")]
+    assert asked[0].url.params["expand"] == "transitions.fields"
+
+
+def test_a_required_field_with_a_default_is_not_in_the_way(jira: Jira, state: SqliteState) -> None:
+    jira.more_moves = [done("41", "Resolve", fields=required_field(default=True))]
+    assert commit(jira, state, new_state="Done")["confirmed"] is True
+
+
+def test_a_transition_needing_fields_still_counts_as_a_choice(
+    jira: Jira, state: SqliteState
+) -> None:
+    # Taking the other one without saying so could cancel what was meant to be resolved.
+    jira.more_moves = [done("41", "Resolve", fields=required_field()), done("51", "Cancel")]
+    with pytest.raises(Denied, match=r"several transitions lead to 'Done' \(Cancel, Resolve\)"):
+        service(jira, state).preview_change("ITS-1", NOTE, "Done")
+    assert not jira.writes()
+
+
+def test_an_empty_list_of_statuses_still_checks_the_states(jira: Jira) -> None:
+    def handle(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/statuses"):
+            return httpx.Response(200, json=[])
+        return jira.handle(request)
+
+    with pytest.raises(cli.CliError, match="may_set_states"):
+        cli._backend(parse_policy(POLICY), [], ENV, httpx.MockTransport(handle))
+
+
+def test_several_transitions_to_one_status_need_one_to_be_named(
+    jira: Jira, state: SqliteState
+) -> None:
+    jira.more_moves = [done("41", "Resolve"), done("51", "Cancel request")]
+    with pytest.raises(Denied, match=r"Cancel request, Resolve.*JIRA_TRANSITIONS"):
+        service(jira, state).preview_change("ITS-1", NOTE, "Done")
+    named = JiraBackend(
+        SITE,
+        "bot@example.com",
+        "not-a-token",
+        httpx.MockTransport(jira.handle),
+        transitions={"done": "cancel request"},
+    )
+    agent = TicketService(named, parse_policy(POLICY), state, "alice", Clock())
+    change_id = agent.preview_change("ITS-1", NOTE, "Done")["change_id"]
+    token = approve(state, change_id, "operator", parse_policy(POLICY).limits, Clock())
+    assert agent.commit_change(change_id, token)["confirmed"] is True
+    assert json.loads(jira.writes()[-1].content) == {"transition": {"id": "51"}}
+
+
+def test_a_state_the_user_may_not_set_is_refused_without_asking_jira(
+    jira: Jira, state: SqliteState
+) -> None:
+    with pytest.raises(Denied, match="not permitted"):
+        service(jira, state).preview_change("ITS-1", None, "Cancelled")
+    assert not [r for r in jira.requests if r.url.path.endswith("/transitions")]
+
+
+def test_transitions_are_named_as_status_and_transition() -> None:
+    assert parse_transitions(" Done = Resolve ; Waiting=Hold;") == {
+        "done": "Resolve",
+        "waiting": "Hold",
+    }
+    for wrong in ("Done", "Done=", "=Resolve", "Done=a;done=b"):
+        with pytest.raises(BackendError, match="JIRA_TRANSITIONS"):
+            parse_transitions(wrong)
+
+
+def test_a_token_with_scopes_goes_to_atlassians_gateway() -> None:
+    seen: list[httpx.URL] = []
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        seen.append(request.url)
+        return httpx.Response(404)
+
+    cloud = "0c0ffee0-1111-2222-3333-444455556666"
+    gateway = JiraBackend(
+        "", "bot@example.com", "not-a-token", httpx.MockTransport(handle), cloud_id=cloud
+    )
+    assert gateway.get_ticket("ITS-1") is None
+    assert seen[0].host == "api.atlassian.com"
+    assert seen[0].path == f"/ex/jira/{cloud}/rest/api/2/issue/ITS-1"
+    for wrong in ("../..", "abc", f"{cloud}/x"):
+        with pytest.raises(BackendError, match="JIRA_CLOUD_ID"):
+            JiraBackend("", "bot@example.com", "not-a-token", cloud_id=wrong)
+
+
+def test_too_many_short_pages_is_an_error_not_a_short_result(jira: Jira) -> None:
+    jira.issues = {f"ITS-{n}": issue(f"ITS-{n}") for n in range(1, 31)}
+    jira.page_size = 1
+    with pytest.raises(BackendError, match="too many short pages"):
+        backend(jira).search_tickets("printer", 25, ["ITS"])

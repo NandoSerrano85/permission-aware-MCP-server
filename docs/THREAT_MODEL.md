@@ -11,8 +11,8 @@ disappears.
 - **The ability to change a ticket**: a work note or a state change written under the
   server's service account, or, with `SERVICENOW_AUTH=per-user`, as the user themself.
 - **The ticketing credentials** the server holds: the ServiceNow shared account's password
-  (or the JWT signing key and OAuth client secret in per-user mode), the Jira API token or
-  the Zendesk OAuth token.
+  (or the JWT signing key and OAuth client secret in per-user mode), the Jira API token,
+  or the Zendesk OAuth client secret or token.
 - **The audit log**: the record of who asked for what, and who approved it.
 
 ## Actors
@@ -83,7 +83,9 @@ over an API with different ways to get them wrong. Both use one integration acco
 | E | A ticket number walks to another API path | It must be an issue key or a ticket id (C32) |
 | I | An internal note is shown to the customer | Jira: `public: false`, and only an internal comment counts on re-read. Zendesk: `public: false` sent with every comment, and only a private one counts. A note found where the customer can read it is reported as such and logged as `mismatch`, after the fact: nothing can unsend it (C32) |
 | T | Markup in an approved note becomes a link, mention or image the operator did not see | Jira: posted inside `{noformat}`, and a note holding that tag is refused. Zendesk: sent as escaped, preformatted HTML, and a note holding a placeholder is refused (C32) |
-| T | A risk rule names a state or priority the system does not have, and never applies | Refused at startup where the names are fixed (Zendesk). Jira's are per site and are not checked (C32) |
+| T | The scope file names a project, group, state or priority the system does not have, and a risk rule never applies | The system is asked at startup, and the server does not start, or does not serve that tenant, if a name is missing or it cannot be asked. Later changes there are not noticed until a restart (C33) |
+| T | An approval is spent on a change Jira cannot make, or takes a different transition than intended | The preview refuses a status with no transition, one needing a field, or several unless one is named (C33) |
+| I | The Zendesk client secret or a token leaks | Environment only; sent only to the account's own `/oauth/tokens`, never in errors, logs or `repr`; a refusal's body is not repeated (C10, C33) |
 | T | A Jira change stops between its note and its transition | The note goes first; the re-read reports the state as not changed (C20) |
 
 **5. Client → server over HTTP (remote mode, `serve --http`).** Anyone who can reach the port.

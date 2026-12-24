@@ -28,9 +28,15 @@ Configuration comes from environment variables only:
                          assignment group is a project key
     JIRA_EMAIL           the Jira service account
     JIRA_API_TOKEN       its API token
+    JIRA_CLOUD_ID        for a token with scopes: the site's cloud id, used in place of
+                         JIRA_SITE_URL
+    JIRA_TRANSITIONS     which transition to take where several lead to one status, as
+                         "Status=Transition name; ..."
     ZENDESK_URL          Zendesk, https://<account>.zendesk.com. An assignment group is
                          a group's name
-    ZENDESK_OAUTH_TOKEN  its OAuth access token
+    ZENDESK_CLIENT_ID    an OAuth client, confidential; the server fetches its own tokens
+    ZENDESK_CLIENT_SECRET  its secret
+    ZENDESK_OAUTH_TOKEN  or, instead of the two above, an access token
 
 Policy engine (Cedar needs pip install 'ticketmcp[cedar]'; see `ticket-mcp policy`):
 
@@ -124,7 +130,7 @@ from ticketmcp import checkpoints, telemetry
 from ticketmcp.adapters.cedar import CedarEngine, CedarPolicyError, LogOnly, validate
 from ticketmcp.adapters.ciba import CibaClient, CibaError, CibaSettings
 from ticketmcp.adapters.fake_backend import FakeBackend
-from ticketmcp.adapters.jira import JiraBackend
+from ticketmcp.adapters.jira import JiraBackend, parse_transitions
 from ticketmcp.adapters.servicenow import ServiceNowBackend
 from ticketmcp.adapters.servicenow_auth import PerUserServiceNow, load_signing_key
 from ticketmcp.adapters.slack import SlackClient, SlackNotifier, SlackSettings
@@ -395,21 +401,18 @@ def _per_user_servicenow(
         raise CliError(str(exc)) from exc
 
 
-def _shared_account(kind: str, policy: ScopePolicy, env: Mapping[str, str]) -> TicketBackend:
-    """Jira or Zendesk through one integration account, refusing to start if the scope
-    file names something the system does not have."""
-    backend: JiraBackend | ZendeskBackend
-    try:
-        if kind == "jira":
-            backend = JiraBackend(
-                env.get("JIRA_SITE_URL", ""),
-                env.get("JIRA_EMAIL", ""),
-                env.get("JIRA_API_TOKEN", ""),
-            )
-        else:
-            backend = ZendeskBackend(env.get("ZENDESK_URL", ""), env.get("ZENDESK_OAUTH_TOKEN", ""))
-    except BackendError as exc:
-        raise CliError(str(exc)) from exc
+class SiteError(CliError):
+    """The ticketing system could not be asked about the scope file, or does not have
+    what it names."""
+
+
+def _misfits(
+    policy: ScopePolicy,
+    backend: JiraBackend | ZendeskBackend,
+    transitions: Mapping[str, str],
+) -> list[str]:
+    """What the scope file names that the system lacks: first by shape, without asking,
+    then by asking the site."""
     problems = unfit(
         policy,
         states=backend.states,
@@ -418,13 +421,77 @@ def _shared_account(kind: str, policy: ScopePolicy, env: Mapping[str, str]) -> T
         group_format=backend.group_format,
     )
     if problems:
+        return problems
+    rules = policy.approvals
+    site = backend.describe_site(
+        {group for scope in policy.users.values() for group in scope.assignment_groups},
+        priorities=bool(rules.high_risk_priorities or rules.low_risk_priorities),
+    )
+    problems = unfit(
+        policy,
+        states=site.states,
+        settable_states=site.states,
+        priorities=site.priorities,
+        group_format=None,
+        bad_groups=site.bad_groups,
+        any_case=True,
+    )
+    if site.states is not None:
+        other = sorted(state for state in transitions if state not in site.states)
+        if other:
+            problems.append(f"JIRA_TRANSITIONS: {other} are not statuses of these projects")
+    return problems
+
+
+def _shared_account(
+    kind: str,
+    policy: ScopePolicy,
+    env: Mapping[str, str],
+    transport: httpx.BaseTransport | None = None,
+) -> TicketBackend:
+    """Jira or Zendesk through one integration account, refusing to start if the scope
+    file names something the system does not have, or the system cannot be asked."""
+    backend: JiraBackend | ZendeskBackend
+    transitions: dict[str, str] = {}
+    try:
+        if kind == "jira":
+            transitions = parse_transitions(env.get("JIRA_TRANSITIONS", ""))
+            backend = JiraBackend(
+                env.get("JIRA_SITE_URL", ""),
+                env.get("JIRA_EMAIL", ""),
+                env.get("JIRA_API_TOKEN", ""),
+                transport=transport,
+                cloud_id=env.get("JIRA_CLOUD_ID", ""),
+                transitions=transitions,
+            )
+        else:
+            backend = ZendeskBackend(
+                env.get("ZENDESK_URL", ""),
+                env.get("ZENDESK_OAUTH_TOKEN", ""),
+                transport=transport,
+                client_id=env.get("ZENDESK_CLIENT_ID", ""),
+                client_secret=env.get("ZENDESK_CLIENT_SECRET", ""),
+            )
+    except BackendError as exc:
+        raise CliError(str(exc)) from exc
+    try:
+        problems = _misfits(policy, backend, transitions)
+    except BackendError as exc:
         backend.close()
-        raise CliError(f"the scope file does not fit {backend.system}:\n  " + "\n  ".join(problems))
+        raise SiteError(f"could not check the scope file against {backend.system}: {exc}") from exc
+    if problems:
+        backend.close()
+        raise SiteError(
+            f"the scope file does not fit {backend.system}:\n  " + "\n  ".join(problems)
+        )
     return backend
 
 
 def _backend(
-    policy: ScopePolicy, users: Iterable[str], env: Mapping[str, str] | None = None
+    policy: ScopePolicy,
+    users: Iterable[str],
+    env: Mapping[str, str] | None = None,
+    transport: httpx.BaseTransport | None = None,
 ) -> TicketBackend | PerUserServiceNow:
     """The ticketing system. With SERVICENOW_AUTH=per-user, a connection per person,
     and ``users`` are the ones who must each have a ServiceNow account."""
@@ -433,7 +500,7 @@ def _backend(
     if kind == "fake":
         return FakeBackend.from_file(FIXTURES)
     if kind in ("jira", "zendesk"):
-        return _shared_account(kind, policy, env)
+        return _shared_account(kind, policy, env, transport)
     if kind != "servicenow":
         raise CliError("TICKET_MCP_BACKEND must be 'fake', 'servicenow', 'jira' or 'zendesk'")
     auth = env.get("SERVICENOW_AUTH") or "shared"
@@ -712,8 +779,13 @@ def _tenants_app(args: argparse.Namespace, cleanup: ExitStack) -> Starlette:
         try:
             config = remote_config(args.host, args.port, env, tenant=name)
             tenants.append((config, _http_app(config, env, open_state, cleanup)))
+        except SiteError as exc:
+            # One tenant's ticketing system must not keep the others down.
+            print(f"tenant {name} is NOT being served: {exc}", file=sys.stderr)
         except CliError as exc:
             raise CliError(f"tenant {name}: {exc}") from None
+    if not tenants:
+        raise CliError("no tenant could be served")
     return build_tenants_app(tenants)
 
 

@@ -52,7 +52,12 @@ def test_every_variable_offered_is_one_the_server_reads() -> None:
     secrets = {
         v["name"] for v in SERVER["packages"][0]["environmentVariables"] if v.get("isSecret")
     }
-    assert secrets == {"SERVICENOW_PASSWORD", "JIRA_API_TOKEN", "ZENDESK_OAUTH_TOKEN"}
+    assert secrets == {
+        "SERVICENOW_PASSWORD",
+        "JIRA_API_TOKEN",
+        "ZENDESK_CLIENT_SECRET",
+        "ZENDESK_OAUTH_TOKEN",
+    }
     bundle_env = set(BUNDLE["server"]["mcp_config"]["env"])
     assert bundle_env <= documented
 
@@ -67,7 +72,12 @@ def test_the_bundle_manifest_is_complete() -> None:
     referenced = set(re.findall(r"\$\{user_config\.(\w+)\}", json.dumps(BUNDLE)))
     assert referenced == set(BUNDLE["user_config"])
     sensitive = {k for k, v in BUNDLE["user_config"].items() if v.get("sensitive")}
-    assert sensitive == {"servicenow_password", "jira_api_token", "zendesk_oauth_token"}
+    assert sensitive == {
+        "servicenow_password",
+        "jira_api_token",
+        "zendesk_client_secret",
+        "zendesk_oauth_token",
+    }
 
 
 def test_the_packaged_sample_scopes_match_the_checkout() -> None:

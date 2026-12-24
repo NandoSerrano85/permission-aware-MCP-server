@@ -13,6 +13,13 @@ change what tools return.
   scope file naming a group, state or priority the system cannot have. Built from the
   vendors' references and tested against stand-ins, not run against a real site.
 
+- For Jira and Zendesk: at startup the server asks the system whether the scope file's
+  projects, groups, states and priorities exist. The Jira preview refuses a status with
+  no transition, one needing a field, or several unless `JIRA_TRANSITIONS` names one.
+  Zendesk can sign in with an OAuth client (`ZENDESK_CLIENT_ID`,
+  `ZENDESK_CLIENT_SECRET`) and renew its expiring tokens. `JIRA_CLOUD_ID` takes an
+  Atlassian API token with scopes. `make live-check` now covers both.
+
 - Approval by push through your identity provider (OpenID Connect CIBA, poll mode), in
   remote mode: `TICKET_MCP_CIBA_CLIENT_ID`, `TICKET_MCP_CIBA_CLIENT_SECRET` and
   `push_approvals = true` on an operator. A change approved this way has no one-time

@@ -22,7 +22,7 @@ from ticketmcp.adapters.zendesk import ZendeskBackend, article_text
 from ticketmcp.domain.sanitize import InvalidInput
 from ticketmcp.domain.scopes import parse_policy, unfit
 from ticketmcp.operator import approve
-from ticketmcp.ports import BackendError
+from ticketmcp.ports import BackendError, RateLimitedError
 from ticketmcp.service import Denied, TicketService
 
 URL = "https://example.zendesk.com"
@@ -52,9 +52,12 @@ class Zendesk:
         self.before_update: Callable[[], None] = lambda: None
         self.page_size = 100
         self.status: int | None = None
+        self.issued: list[str] = []
+        self.accepted: set[str] | None = None  # None: any Authorization will do
+        self.token_answer: httpx.Response | None = None
 
     def writes(self) -> list[httpx.Request]:
-        return [r for r in self.requests if r.method != "GET"]
+        return [r for r in self.requests if r.method == "PUT"]
 
     def searches(self) -> list[httpx.Request]:
         return [r for r in self.requests if r.url.path == "/api/v2/search"]
@@ -71,6 +74,17 @@ class Zendesk:
         if self.status:
             return httpx.Response(self.status)
         path = request.url.path
+        if path == "/oauth/tokens":
+            if self.token_answer is not None:
+                return self.token_answer
+            self.issued.append(f"token-{len(self.issued) + 1}")
+            self.accepted = {self.issued[-1]}  # an older one has ended
+            answer = {"access_token": self.issued[-1], "expires_in": 3600}
+            # Unread, as a real transport hands it over.
+            return httpx.Response(201, stream=httpx.ByteStream(json.dumps(answer).encode()))
+        sent_token = request.headers.get("Authorization", "").removeprefix("Bearer ")
+        if self.accepted is not None and sent_token not in self.accepted:
+            return httpx.Response(401, json={"error": "invalid_token"})
         if path == "/api/v2/groups":
             rows = [{"id": i, "name": name} for i, name in self.groups.items()]
             return self._paged(request, "groups", rows)
@@ -297,7 +311,8 @@ def test_credentials_go_only_to_zendesk(url: str) -> None:
 
 def test_the_server_refuses_a_scope_file_naming_what_zendesk_lacks() -> None:
     env = {"TICKET_MCP_BACKEND": "zendesk", "ZENDESK_URL": URL, "ZENDESK_OAUTH_TOKEN": "x"}
-    assert isinstance(cli._backend(parse_policy(POLICY), [], env), ZendeskBackend)
+    site = httpx.MockTransport(Zendesk().handle)
+    assert isinstance(cli._backend(parse_policy(POLICY), [], env, site), ZendeskBackend)
     wrong = {
         "users": {"bob": {"may_set_states": ["In Progress", "closed"]}},
         "approvals": {
@@ -307,7 +322,7 @@ def test_the_server_refuses_a_scope_file_naming_what_zendesk_lacks() -> None:
         },
     }
     with pytest.raises(cli.CliError) as refused:
-        cli._backend(parse_policy(wrong), [], env)
+        cli._backend(parse_policy(wrong), [], env, site)
     message = str(refused.value)
     assert "users.bob.may_set_states: ['In Progress', 'closed']" in message
     assert "approvals.high_risk_states: ['Resolved']" in message
@@ -320,3 +335,114 @@ def test_the_server_refuses_a_scope_file_naming_what_zendesk_lacks() -> None:
 def test_a_system_that_defines_its_own_names_is_not_checked() -> None:
     policy = parse_policy({"users": {"bob": {"may_set_states": ["Anything"]}}})
     assert not unfit(policy, states=None, settable_states=None, priorities=None, group_format=None)
+
+
+ENV = {"TICKET_MCP_BACKEND": "zendesk", "ZENDESK_URL": URL}
+CLIENT = {"ZENDESK_CLIENT_ID": "ticket-mcp", "ZENDESK_CLIENT_SECRET": "not-a-secret"}
+
+
+def client_backend(zendesk: Zendesk, clock: Clock | None = None) -> ZendeskBackend:
+    return ZendeskBackend(
+        URL,
+        transport=httpx.MockTransport(zendesk.handle),
+        clock=clock or Clock(),
+        client_id="ticket-mcp",
+        client_secret="not-a-secret",
+    )
+
+
+def test_a_group_zendesk_does_not_have_stops_the_server(zendesk: Zendesk) -> None:
+    wrong = {"users": {"bob": {"assignment_groups": ["Network", "Netwrok"]}}}
+    transport = httpx.MockTransport(zendesk.handle)
+    with pytest.raises(cli.CliError, match="'Netwrok' is not a group") as refused:
+        cli._backend(parse_policy(wrong), [], {**ENV, **CLIENT}, transport)
+    assert "'Network'" not in str(refused.value)
+
+
+def test_the_server_fetches_its_own_token_and_keeps_it_until_it_is_nearly_over(
+    zendesk: Zendesk,
+) -> None:
+    clock = Clock()
+    client = client_backend(zendesk, clock)
+    client.get_ticket("1")
+    client.get_ticket("2")
+    assert zendesk.issued == ["token-1"]
+    asked = zendesk.requests[0]
+    assert (asked.method, str(asked.url)) == ("POST", f"{URL}/oauth/tokens")
+    assert json.loads(asked.content) == {
+        "grant_type": "client_credentials",
+        "client_id": "ticket-mcp",
+        "client_secret": "not-a-secret",
+        "scope": "read tickets:write",
+        "expires_in": 3600,
+    }
+    assert asked.extensions["timeout"]["read"] == 15.0
+    assert zendesk.requests[1].headers["Authorization"] == "Bearer token-1"
+    clock.now += 3600 - 60
+    client.get_ticket("1")
+    assert zendesk.issued == ["token-1", "token-2"]
+
+
+def test_a_token_zendesk_stops_accepting_is_fetched_again_once(zendesk: Zendesk) -> None:
+    client = client_backend(zendesk)
+    client.get_ticket("1")
+    zendesk.accepted = set()  # revoked
+    found = client.get_ticket("1")
+    assert found is not None
+    assert zendesk.issued == ["token-1", "token-2"]
+    zendesk.token_answer = httpx.Response(200, json={"access_token": "stale"})
+    zendesk.accepted = set()  # and so is whatever it hands out next
+    with pytest.raises(BackendError, match="refused the account"):
+        client.get_ticket("1")
+
+
+def test_an_approved_change_is_written_once_when_the_token_has_ended(
+    zendesk: Zendesk, state: SqliteState
+) -> None:
+    client = client_backend(zendesk)
+    agent = TicketService(client, parse_policy(POLICY), state, "alice", Clock())
+    change_id = agent.preview_change("1", NOTE, "solved")["change_id"]
+    token = approve(state, change_id, "operator", parse_policy(POLICY).limits, Clock())
+    zendesk.accepted = set()
+    assert agent.commit_change(change_id, token)["confirmed"] is True
+    assert len(zendesk.comments[1]) == 1
+
+
+@pytest.mark.parametrize(
+    ("answer", "failure"),
+    [
+        (httpx.Response(401, json={"error": "invalid_client"}), "gave no token"),
+        (httpx.Response(200, json={}), "unexpected"),
+        (httpx.Response(200, json={"access_token": ""}), "unexpected"),
+        (httpx.Response(200, content=b"<html>"), "unexpected"),
+    ],
+)
+def test_no_token_is_a_backend_error_that_names_no_secret(
+    zendesk: Zendesk, answer: httpx.Response, failure: str
+) -> None:
+    zendesk.token_answer = answer
+    client = client_backend(zendesk)
+    with pytest.raises(BackendError, match=failure) as failed:
+        client.get_ticket("1")
+    assert "not-a-secret" not in str(failed.value) + repr(client)
+
+
+def test_a_rate_limited_token_request_carries_its_retry_after(zendesk: Zendesk) -> None:
+    zendesk.token_answer = httpx.Response(429, headers={"Retry-After": "9"})
+    with pytest.raises(RateLimitedError) as limited:
+        client_backend(zendesk).get_ticket("1")
+    assert limited.value.retry_after == 9
+
+
+@pytest.mark.parametrize(
+    "credentials",
+    [
+        {},
+        {"ZENDESK_CLIENT_ID": "a"},
+        {"ZENDESK_CLIENT_SECRET": "b"},
+        {**CLIENT, "ZENDESK_OAUTH_TOKEN": "c"},
+    ],
+)
+def test_one_way_of_signing_in_is_configured(credentials: dict[str, str]) -> None:
+    with pytest.raises(cli.CliError, match="ZENDESK_CLIENT_ID and ZENDESK_CLIENT_SECRET"):
+        cli._backend(parse_policy(POLICY), [], {**ENV, **credentials})

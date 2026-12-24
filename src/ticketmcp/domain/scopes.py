@@ -134,12 +134,16 @@ def unfit(
     settable_states: frozenset[str] | None,
     priorities: frozenset[str] | None,
     group_format: re.Pattern[str] | None,
+    bad_groups: Mapping[str, str] | None = None,
+    any_case: bool = False,
 ) -> list[str]:
     """What the scope file names that the ticketing system does not have, one line each.
 
     ``None`` means each site defines its own, so there is nothing to check against. A
     misspelled state or priority in a risk rule would otherwise never match, and the
-    changes it was written for would need one approval.
+    changes it was written for would need one approval. ``bad_groups`` maps a group to
+    why the live system cannot use it, and ``any_case`` says it matches state names
+    whatever their case.
     """
     problems = []
     for name, scope in sorted(policy.users.items()):
@@ -147,8 +151,13 @@ def unfit(
             groups = sorted(g for g in scope.assignment_groups if not group_format.fullmatch(g))
             if groups:
                 problems.append(f"users.{name}.assignment_groups: not project keys: {groups}")
+        for group in sorted(g for g in scope.assignment_groups if g in (bad_groups or {})):
+            why = (bad_groups or {})[group]
+            problems.append(f"users.{name}.assignment_groups: {group!r} {why}")
         if settable_states is not None:
-            other = sorted(scope.may_set_states - settable_states)
+            fold = str.casefold if any_case else str
+            have = {fold(state) for state in settable_states}
+            other = sorted(s for s in scope.may_set_states if fold(s) not in have)
             if other:
                 allowed = ", ".join(sorted(settable_states))
                 problems.append(f"users.{name}.may_set_states: {other} (use {allowed})")

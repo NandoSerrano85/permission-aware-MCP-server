@@ -63,6 +63,9 @@ class ServiceNowBackend:
     def ticket_number(self, text: str) -> str:
         return sanitize.ticket_number(text)
 
+    def check_change(self, ticket: Ticket, change: Change) -> None:
+        """ServiceNow has no listed transitions to check."""
+
     def check_note(self, note: str) -> None:
         """A journal field stores any note as it reads."""
 

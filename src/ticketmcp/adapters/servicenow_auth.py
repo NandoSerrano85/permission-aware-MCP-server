@@ -33,6 +33,7 @@ from cryptography.hazmat.primitives.asymmetric.rsa import RSAPrivateKey
 
 from ticketmcp.adapters.servicenow import ServiceNowBackend, instance_base
 from ticketmcp.domain import sanitize
+from ticketmcp.domain.models import Change, Ticket
 from ticketmcp.ports import BackendError
 
 GRANT_TYPE = "urn:ietf:params:oauth:grant-type:jwt-bearer"
@@ -233,6 +234,9 @@ class NoIdentityBackend:
 
     def ticket_number(self, text: str) -> str:
         return sanitize.ticket_number(text)
+
+    def check_change(self, ticket: Ticket, change: Change) -> None:
+        """Nothing can be written, so there is nothing to check."""
 
     def check_note(self, note: str) -> None:
         """Nothing is stored, so there is nothing to check."""

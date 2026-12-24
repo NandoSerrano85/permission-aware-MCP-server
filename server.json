@@ -30,6 +30,10 @@
         { "name": "JIRA_SITE_URL", "description": "https address of the Jira site, on atlassian.net", "isRequired": false },
         { "name": "JIRA_EMAIL", "description": "Jira service account's email", "isRequired": false },
         { "name": "JIRA_API_TOKEN", "description": "Jira API token", "isRequired": false, "isSecret": true },
+        { "name": "JIRA_CLOUD_ID", "description": "The site's cloud id, for an API token with scopes", "isRequired": false },
+        { "name": "JIRA_TRANSITIONS", "description": "Status=Transition name pairs, where several transitions lead to one status", "isRequired": false },
+        { "name": "ZENDESK_CLIENT_ID", "description": "Zendesk OAuth client id", "isRequired": false },
+        { "name": "ZENDESK_CLIENT_SECRET", "description": "Zendesk OAuth client secret", "isRequired": false, "isSecret": true },
         { "name": "ZENDESK_URL", "description": "https address of the Zendesk account, on zendesk.com", "isRequired": false },
         { "name": "ZENDESK_OAUTH_TOKEN", "description": "Zendesk OAuth access token", "isRequired": false, "isSecret": true }
       ]
