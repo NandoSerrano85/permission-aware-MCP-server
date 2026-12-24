@@ -382,7 +382,7 @@ class Server:
         return result["isError"], "".join(block["text"] for block in result["content"])
 
     def page(self, tenant: str, path: str, sub: str, **kwargs: Any) -> Any:
-        bearer = _bearer(tenant, sub, "tickets:approve")
+        bearer = _bearer(tenant, sub, "tickets:approve", client=f"{tenant}-page")
         return self.client.request(
             kwargs.pop("method", "GET"),
             f"/t/{tenant}/approve{path}",
@@ -455,9 +455,10 @@ def test_one_tenant_cannot_read_approve_or_commit_anothers_change(
     queue = server.page("globex", "/api/overview", "globex-carol").json()["queue"]
     assert queue == []
     # acme's operator cannot use their token there either.
+    acme_page = _bearer("acme", "acme-carol", "tickets:approve", client="acme-page")
     wrong = server.client.get(
         f"/t/globex/approve/api/changes/{change_id}",
-        headers={"authorization": f"Bearer {_bearer('acme', 'acme-carol', 'tickets:approve')}"},
+        headers={"authorization": f"Bearer {acme_page}"},
     )
     assert wrong.status_code == 401
 

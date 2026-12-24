@@ -73,6 +73,7 @@ def token(
     alg: str = "RS256",
     kid: str = "k1",
     drop: tuple[str, ...] = (),
+    client: str = "test-client",
 ) -> str:
     now = int(time.time())
     claims: dict[str, Any] = {
@@ -82,7 +83,7 @@ def token(
         "iat": now,
         "exp": now + exp_in,
         "scope": scope,
-        "client_id": "test-client",
+        "client_id": client,
     }
     for name in drop:
         claims.pop(name)

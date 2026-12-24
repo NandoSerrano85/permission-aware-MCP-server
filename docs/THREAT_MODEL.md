@@ -84,12 +84,14 @@ disappears.
 | S | A token from one tenant's authorization server, or for one tenant's URL, used at another | Each tenant checks its own issuer, keys and audience (C29) |
 | I | One tenant's user or operator reads, approves or commits another's change, or a query misses its tenant filter | Every row carries its tenant; forced row-level security returns only the transaction's tenant; the server refuses a role that bypasses it (C29) |
 | E | A tenant with a setting missing runs on another's credentials, identity provider or rules | Settings are per tenant; an unprefixed one stops the server from starting (C29) |
+| E | A program signed in with its own credentials is treated as a person, and its low-risk change is approved with nobody watching | A scope-file entry marked `service` approves nothing and is never approved automatically; a token that says it is a program's is refused for anyone else (C30) |
 
 **5a. Operator's browser → approval page (`/approve`, remote mode).** Anyone who can reach the port, and any site the operator visits.
 
 | | Threat | Answer |
 |---|---|---|
 | S | Someone who is not an operator approves | A valid token for this server with `tickets:approve`, whose subject is a scope-file user with `may_approve`; refusals are audited (C22) |
+| E | The agent's client gets a token for an operator, with no one clicking anything, and approves its own change | Only a token issued to the approval page's client approves; a program's never does (C30). The authorization server must not let another grant use that client id |
 | T | The change is altered between the operator reading it and approving it | The page sends back the fingerprint it showed; a different stored change is refused and logged (C22, C04) |
 | E | Another site makes the operator's browser approve (CSRF) | No cookies or session: every call carries a bearer token the other site cannot read (C22) |
 | I | Script injected through a ticket note reads the token | Text is set with `textContent` only; CSP allows scripts from the server alone and no inline script; the access token stays in memory (C22, C06) |
