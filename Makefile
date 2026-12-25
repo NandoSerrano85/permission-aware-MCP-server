@@ -35,6 +35,8 @@ lint: setup
 eval: setup
 	$(PY) -m evals run --out results/eval/run.jsonl --summary results/eval/run.md
 	$(PY) -m evals gate --candidate results/eval/run.jsonl
+	$(PY) -m evals run --server "$(PY) -m evals.testserver" --out results/eval/process.jsonl --summary results/eval/process.md
+	$(PY) -m evals gate --candidate results/eval/process.jsonl
 
 ## Compare this tree with a base revision (default: origin/main), as the eval-gate workflow does.
 eval-gate: setup

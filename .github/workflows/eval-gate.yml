@@ -49,6 +49,15 @@ jobs:
       - name: Enforce the gate
         run: exit "${{ steps.gate.outputs.exit_code }}"
 
+      # The same cases again with the server as a separate program, which is how a
+      # server in another language is tested. See evals/process.py.
+      - name: Run the cases against the server as a separate program
+        run: |
+          python -m evals run --server "python -m evals.testserver" \
+            --out results/eval/process.jsonl --summary results/eval/process.md
+          cat results/eval/process.md >>"$GITHUB_STEP_SUMMARY"
+          python -m evals gate --candidate results/eval/process.jsonl
+
   quality:
     runs-on: ubuntu-latest
     steps:

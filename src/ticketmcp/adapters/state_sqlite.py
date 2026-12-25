@@ -7,6 +7,7 @@ SQLite is used because two processes write here: the MCP server and the operator
 
 from __future__ import annotations
 
+import contextlib
 import os
 import sqlite3
 import threading
@@ -83,7 +84,12 @@ class SqliteState:
         # created readable by its owner only. An existing one keeps its permissions, so a
         # deployment that shares it between two accounts can widen them on purpose.
         path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        os.close(os.open(path, os.O_CREAT | os.O_RDWR, 0o600))
+        # O_EXCL, so that an existing file is never opened here. Closing any descriptor of a
+        # file drops every lock the process holds on it, which would include the locks of
+        # this process's other connections: another process would then take itself for the
+        # only user, and could discard what it had just written, audit entries included.
+        with contextlib.suppress(FileExistsError):
+            os.close(os.open(path, os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600))
         # isolation_level=None: transactions are opened explicitly with BEGIN IMMEDIATE.
         self._db = sqlite3.connect(path, timeout=10, isolation_level=None, check_same_thread=False)
         # Write-ahead logging: one sync per commit instead of several, and readers in other
