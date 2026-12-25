@@ -438,7 +438,7 @@ evidence = [
 [[control]]
 id = "C29"
 threat = "On a server shared by several customers, one mistake lets one customer's user or operator read, approve or change what belongs to another, or a missing setting leaves a tenant running on another's credentials or rules."
-control = "Each tenant is its own resource at /t/<tenant>/, with its own authorization server, audience, scope file, ticketing credentials, policy engine, approval page and state, so a token for one tenant is refused at the others. Every stored row carries its tenant and keys begin with it; PostgreSQL row-level security, forced on the tables' owner too, returns and accepts only the tenant named in the transaction, and none when none is named. The server refuses to serve tenants with a role that bypasses row-level security, or a tenant that was never added. A setting for tenants that is left unprefixed is refused, and a tenant must name its own scope file and backend. Each tenant has its own audit hash chain and checkpoint log name."
+control = "Each tenant is its own resource at /t/<tenant>/, with its own authorization server, audience, scope file, ticketing credentials, policy engine, approval page and state, so a token for one tenant is refused at the others. Every stored row carries its tenant and keys begin with it; PostgreSQL row-level security, forced on the tables' owner too, returns and accepts only the tenant named in the transaction, and none when none is named. The server refuses to serve tenants with a role that bypasses row-level security, which it checks in every transaction, or a tenant that was never added. A setting for tenants that is left unprefixed is refused, and a tenant must name its own scope file and backend. Each tenant has its own audit hash chain and checkpoint log name."
 owasp_mcp = ["MCP02", "MCP07", "MCP10"]
 owasp_asi = ["ASI03"]
 cosai = ["T2"]
@@ -447,12 +447,13 @@ evidence = [
   "tests/test_tenancy.py::test_row_level_security_holds_for_a_query_that_forgets_the_tenant",
   "tests/test_tenancy.py::test_every_table_of_tenant_data_has_forced_row_level_security",
   "tests/test_tenancy.py::test_a_role_above_row_level_security_cannot_serve_tenants",
+  "tests/test_tenancy.py::test_a_tenant_added_while_the_server_runs_is_kept_apart",
   "tests/test_tenancy.py::test_a_token_opens_its_own_tenant_only",
   "tests/test_tenancy.py::test_one_tenant_cannot_read_approve_or_commit_anothers_change",
   "tests/test_tenancy.py::test_a_setting_left_unprefixed_is_refused_not_shared",
 ]
 
-[[controls]]
+[[control]]
 id = "C30"
 threat = "A sign-in with no person at it is taken for a person's: an agent's client gets a token for an operator without anyone seeing it and approves its own change, or a program's low-risk change is approved automatically with nobody watching."
 control = "The approval endpoints accept only a token issued to the approval page's own client, and refuse one that says it is a program's. A scope-file entry marked service can hold no approval right and is never approved automatically. A token issued to a program for itself is refused for a user not marked service, as far as the token says what it is."
@@ -468,7 +469,7 @@ evidence = [
   "tests/test_machine_clients.py::test_a_service_cannot_be_made_an_operator",
 ]
 
-[[controls]]
+[[control]]
 id = "C31"
 threat = "Approval on a phone is turned against the operator: pushes repeated until one is accepted, a short message that hides part of the change, or someone else's approval taken for theirs."
 control = "Only a change the phone can show whole is pushed. Pushes are limited per operator and per requester and stop after a rejection, which closes the change. An approval needs an ID token from the issuer naming the operator asked. A change approved this way is released to its requester alone, bound to its fingerprint and a secret the state store does not hold."
@@ -491,7 +492,7 @@ evidence = [
   "tests/test_push_approvals.py::test_a_rejection_wins_over_an_approval_given_while_it_was_on_its_way",
 ]
 
-[[controls]]
+[[control]]
 id = "C32"
 threat = "A second ticketing system widens what the agent can reach, shows a customer an internal note, or writes something other than what was approved."
 control = "A search names only the user's own groups and only the term's letters and digits, and is not sent without both. A ticket number must have the system's own shape before it reaches a path. A note is written as internal or private and read back as such, escaped or preformatted so its markup stays text. A scope file naming a group, state or priority the system cannot have stops the server."
@@ -516,7 +517,7 @@ evidence = [
   "tests/test_zendesk.py::test_the_server_refuses_a_scope_file_naming_what_zendesk_lacks",
 ]
 
-[[controls]]
+[[control]]
 id = "C33"
 threat = "A mistake in the scope file or in a system's workflow weakens a rule or spends an approval, and a renewable credential leaks."
 control = "Jira and Zendesk are asked at startup about every project, group, state and priority the scope file names, and the server does not start if one is missing or they cannot be asked. A Jira transition that needs a field or is one of several is refused before approval. The Zendesk client secret goes only to the account's token address and into no error."

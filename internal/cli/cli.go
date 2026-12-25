@@ -23,9 +23,11 @@ import (
 	"time"
 
 	"github.com/NandoSerrano85/permission-aware-MCP-server/internal/adapters/fake"
+	"github.com/NandoSerrano85/permission-aware-MCP-server/internal/adapters/postgres"
 	"github.com/NandoSerrano85/permission-aware-MCP-server/internal/adapters/sqlite"
 	"github.com/NandoSerrano85/permission-aware-MCP-server/internal/domain"
 	"github.com/NandoSerrano85/permission-aware-MCP-server/internal/mcpserver"
+	"github.com/NandoSerrano85/permission-aware-MCP-server/internal/ports"
 	"github.com/NandoSerrano85/permission-aware-MCP-server/internal/samples"
 	"github.com/NandoSerrano85/permission-aware-MCP-server/internal/service"
 )
@@ -40,6 +42,7 @@ const (
 // App is one run of the command line.
 type App struct {
 	Getenv         func(string) string
+	LookupEnv      func(string) (string, bool)
 	Stdin          io.Reader
 	Stdout, Stderr io.Writer
 
@@ -54,7 +57,7 @@ type App struct {
 // New is the release build's App: the real clock, and only listed users.
 func New() *App {
 	return &App{
-		Getenv: os.Getenv, Stdin: os.Stdin, Stdout: os.Stdout, Stderr: os.Stderr,
+		Getenv: os.Getenv, LookupEnv: os.LookupEnv, Stdin: os.Stdin, Stdout: os.Stdout, Stderr: os.Stderr,
 		Clock: func() float64 { return float64(time.Now().UnixMicro()) / 1e6 },
 	}
 }
@@ -68,17 +71,19 @@ func problem(format string, args ...any) error { return cliError(fmt.Sprintf(for
 
 var errBroken = errors.New("the audit chain is broken")
 
-const usage = `usage: ticket-mcp {serve,approve,mode,tools,audit} ...
+const usage = `usage: ticket-mcp {serve,approve,mode,state,tools,audit} ...
 
   serve                          run the MCP server on stdio
   approve CHANGE_ID [--yes]      review and approve one pending change
   mode [normal|read-only|paused] show or change what the server may do
+  state migrate                  create or update the PostgreSQL schema, as its owner
+        [--grant-to ROLE]        also grant this role what the server needs, and nothing more
   tools [--json]                 print the SHA-256 of the tool definitions
   audit {show,verify}            show or verify the audit log
         [--session NAME]         show: one session only
         [--expect-head SEQ:HASH] verify: also require this head, recorded earlier
 
-This is the Go port's first slice. Settings come from TICKET_MCP_* environment variables.
+This is the Go port, which is not complete. Settings come from TICKET_MCP_* environment variables.
 `
 
 // Run runs one command and returns its exit code.
@@ -162,6 +167,12 @@ func (a *App) run(args []string) error {
 			return err
 		}
 		return a.mode(p.positional)
+	case "state":
+		p, err := a.arguments(rest, 2, nil, []string{"--grant-to"})
+		if err != nil {
+			return err
+		}
+		return a.state(p)
 	case "tools":
 		p, err := a.arguments(rest, 0, []string{"--json"}, nil)
 		if err != nil {
@@ -176,7 +187,7 @@ func (a *App) run(args []string) error {
 		}
 		return a.audit(p)
 	}
-	return problem("unknown command %s; this build has serve, approve, mode, tools and audit", domain.Repr(command))
+	return problem("unknown command %s; this build has serve, approve, mode, state, tools and audit", domain.Repr(command))
 }
 
 func (a *App) arguments(args []string, positional int, flags, takesValue []string) (parsed, error) {
@@ -191,10 +202,8 @@ func (a *App) arguments(args []string, positional int, flags, takesValue []strin
 
 // refuseUnported stops a command whose settings ask for a part that is not ported yet.
 func (a *App) refuseUnported() error {
-	for _, name := range []string{"TICKET_MCP_TENANT", "TICKET_MCP_STATE_URL"} {
-		if a.Getenv(name) != "" {
-			return problem("%s is set, and the Go server does not have it yet: use the Python server", name)
-		}
+	if a.Getenv("TICKET_MCP_TENANT") != "" {
+		return problem("TICKET_MCP_TENANT is set, and the Go server does not have it yet: use the Python server")
 	}
 	return nil
 }
@@ -259,15 +268,41 @@ func (a *App) statePath() (string, error) {
 	return filepath.Join(home, ".ticketmcp", "ticketmcp.sqlite"), nil
 }
 
-func (a *App) openState() (*sqlite.State, error) {
+type stateStore interface {
+	ports.StateStore
+	io.Closer
+}
+
+// openState opens PostgreSQL when TICKET_MCP_STATE_URL is set, else the SQLite file.
+func (a *App) openState() (stateStore, error) {
 	if err := a.refuseUnported(); err != nil {
 		return nil, err
+	}
+	if url := a.Getenv("TICKET_MCP_STATE_URL"); url != "" {
+		state, err := postgres.Open(url, a.stateSchema(), postgres.Wait)
+		if err != nil {
+			return nil, err // not state: a nil *State would not be a nil stateStore
+		}
+		return state, nil
 	}
 	path, err := a.statePath()
 	if err != nil {
 		return nil, err
 	}
-	return sqlite.Open(path)
+	state, err := sqlite.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	return state, nil
+}
+
+// stateSchema is "public" unless set. Set and empty is a mistake, such as a deployment's
+// variable that was never filled in: it stays empty, and is refused as a schema name.
+func (a *App) stateSchema() string {
+	if schema, set := a.LookupEnv("TICKET_MCP_STATE_SCHEMA"); set {
+		return schema
+	}
+	return "public"
 }
 
 // operator is the account the command runs as, found as Python's getpass finds it.
@@ -503,6 +538,37 @@ func (a *App) mode(positional []string) error {
 		return err
 	}
 	fmt.Fprintf(a.Stdout, "mode: %s -> %s. Takes effect on the next call.\n", domain.Visible(before), positional[0])
+	return nil
+}
+
+// state creates or updates the PostgreSQL schema, as its owner.
+func (a *App) state(p parsed) error {
+	if len(p.positional) == 0 || (p.positional[0] != "migrate" && p.positional[0] != "add-tenant") {
+		return problem("state needs migrate")
+	}
+	if p.positional[0] == "add-tenant" {
+		return problem("the Go server does not have tenants yet: use the Python server for state add-tenant")
+	}
+	url := a.Getenv("TICKET_MCP_STATE_OWNER_URL")
+	if url == "" {
+		url = a.Getenv("TICKET_MCP_STATE_URL")
+	}
+	if url == "" {
+		return problem("set TICKET_MCP_STATE_OWNER_URL (or TICKET_MCP_STATE_URL) to migrate")
+	}
+	if len(p.positional) > 1 {
+		return problem("state migrate takes no tenant; it updates the schema for all of them")
+	}
+	role := p.options["--grant-to"]
+	version, err := postgres.Migrate(url, a.stateSchema(), role)
+	if err != nil {
+		return err
+	}
+	granted := ""
+	if role != "" {
+		granted = "; granted to role " + role
+	}
+	fmt.Fprintf(a.Stdout, "schema %s is at version %d%s\n", a.stateSchema(), version, granted)
 	return nil
 }
 

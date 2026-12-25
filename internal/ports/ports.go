@@ -60,6 +60,13 @@ type RateKey struct {
 	Limit int
 }
 
+// OutcomeCount is how many audited calls of one tool ended one way in one stretch of time.
+type OutcomeCount struct {
+	Start         float64
+	Tool, Outcome string
+	Calls         int
+}
+
 // StateStore holds pending changes and the audit log, shared by the server and the
 // operator's commands.
 type StateStore interface {
@@ -106,6 +113,14 @@ type StateStore interface {
 	// Hold keeps key held until the later of until and any time it is already held to.
 	Hold(key string, until float64) error
 	HeldUntil(key string) (until float64, held bool, err error)
+
+	// OpenChanges are those neither committed nor expired, oldest first.
+	OpenChanges(now float64) ([]domain.PendingChange, error)
+	// AuditCounts counts audit entries from since on, by stretches of bucketSeconds, tool
+	// and outcome, in that order.
+	AuditCounts(since float64, bucketSeconds int) ([]OutcomeCount, error)
+	// CallCounts is what CountCalls has counted under each key in one window.
+	CallCounts(windowStart float64) (map[string]int, error)
 
 	AppendAudit(at float64, session, user, tool, argsHash, outcome, detail string) (domain.AuditEntry, error)
 	// AuditEntries returns every entry, or one session's if session is not "".

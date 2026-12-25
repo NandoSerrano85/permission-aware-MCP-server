@@ -23,6 +23,7 @@ import shlex
 import shutil
 import sqlite3
 import subprocess
+from collections.abc import Mapping
 from contextlib import AsyncExitStack, closing
 from pathlib import Path
 
@@ -66,7 +67,9 @@ class ProcessSystem:
         folder: Path,
         stack: AsyncExitStack,
         start_time: float,
+        settings: Mapping[str, str] | None = None,
     ) -> None:
+        """``settings`` are environment variables beyond the usual ones, for a test."""
         self._command = command
         self._folder = folder
         self._stack = stack
@@ -83,6 +86,7 @@ class ProcessSystem:
             "TICKET_MCP_STATE": str(self._state),
             "TICKET_MCP_BACKEND": "fake",
             "TICKET_MCP_TEST_CLOCK_FILE": str(self._clock),
+            **(settings or {}),
         }
 
     def _write_clock(self) -> None:

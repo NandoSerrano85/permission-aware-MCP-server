@@ -308,29 +308,33 @@ func (s *State) AddPending(p domain.PendingChange) error {
 	return err
 }
 
-// Pending returns the change with this id, or nil.
-func (s *State) Pending(changeID string) (*domain.PendingChange, error) {
-	s.turn.Lock()
-	defer s.turn.Unlock()
-	var p domain.PendingChange
+// readPending reads one row of pendingColumns.
+func readPending(scan func(...any) error) (p domain.PendingChange, err error) {
 	var risk sql.NullString
 	var needed sql.NullInt64
-	err := s.db.QueryRow("SELECT "+pendingColumns+" FROM pending WHERE change_id = ?", changeID).Scan(
-		&p.ChangeID, &p.User, &p.TicketNumber, &p.TicketSysID, &p.TicketVersion,
+	err = scan(&p.ChangeID, &p.User, &p.TicketNumber, &p.TicketSysID, &p.TicketVersion,
 		&p.Change.WorkNote, &p.Change.State, &p.Fingerprint, &p.CreatedAt, &p.ExpiresAt,
 		&p.TokenHash, &p.TokenExpiresAt, &p.ApprovedBy, &p.UsedAt, &p.Outcome, &risk, &needed)
-	if errors.Is(err, sql.ErrNoRows) {
-		return nil, nil
-	}
-	if err != nil {
-		return nil, err
-	}
 	p.Risk, p.ApprovalsNeeded = domain.Normal, 1
 	if risk.String != "" {
 		p.Risk = risk.String
 	}
 	if needed.Int64 != 0 {
 		p.ApprovalsNeeded = int(needed.Int64)
+	}
+	return p, err
+}
+
+// Pending returns the change with this id, or nil.
+func (s *State) Pending(changeID string) (*domain.PendingChange, error) {
+	s.turn.Lock()
+	defer s.turn.Unlock()
+	p, err := readPending(s.db.QueryRow("SELECT "+pendingColumns+" FROM pending WHERE change_id = ?", changeID).Scan)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
 	}
 	return &p, nil
 }
@@ -594,6 +598,61 @@ func (s *State) HeldUntil(key string) (float64, bool, error) {
 		return 0, false, nil
 	}
 	return until, err == nil, err
+}
+
+// collect reads every row with read, and closes them.
+func collect[T any](rows *sql.Rows, err error, read func(scan func(...any) error) (T, error)) ([]T, error) {
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	var out []T
+	for rows.Next() {
+		one, err := read(rows.Scan)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, one)
+	}
+	return out, rows.Err()
+}
+
+// OpenChanges are those neither committed nor expired, oldest first.
+func (s *State) OpenChanges(now float64) ([]domain.PendingChange, error) {
+	s.turn.Lock()
+	defer s.turn.Unlock()
+	rows, err := s.db.Query("SELECT "+pendingColumns+
+		" FROM pending WHERE used_at IS NULL AND expires_at > ? ORDER BY created_at", now)
+	return collect(rows, err, readPending)
+}
+
+// AuditCounts counts audit entries by stretch of time, tool and outcome.
+func (s *State) AuditCounts(since float64, bucketSeconds int) ([]ports.OutcomeCount, error) {
+	s.turn.Lock()
+	defer s.turn.Unlock()
+	rows, err := s.db.Query("SELECT ? + CAST((at - ?) / ? AS INTEGER) * ? AS bucket, tool, outcome, count(*) "+
+		"FROM audit WHERE at >= ? GROUP BY bucket, tool, outcome ORDER BY bucket, tool, outcome",
+		since, since, bucketSeconds, bucketSeconds, since)
+	return collect(rows, err, func(scan func(...any) error) (c ports.OutcomeCount, err error) {
+		err = scan(&c.Start, &c.Tool, &c.Outcome, &c.Calls)
+		return c, err
+	})
+}
+
+// CallCounts is what has been counted under each key in one window.
+func (s *State) CallCounts(windowStart float64) (map[string]int, error) {
+	s.turn.Lock()
+	defer s.turn.Unlock()
+	rows, err := s.db.Query("SELECT key, calls FROM rate_windows WHERE window_start = ?", windowStart)
+	counts := map[string]int{}
+	_, err = collect(rows, err, func(scan func(...any) error) (struct{}, error) {
+		var key string
+		var calls int
+		err := scan(&key, &calls)
+		counts[key] = calls
+		return struct{}{}, err
+	})
+	return counts, err
 }
 
 // AppendAudit appends one entry, chained to the recorded head. Chaining to the head and

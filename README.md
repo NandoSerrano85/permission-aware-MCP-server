@@ -423,7 +423,9 @@ it, and the change waits for another way of approving.
 ### Several tenants
 
 One server can serve several customers and keep them apart. It needs PostgreSQL state,
-and a database role for the server that is neither a superuser nor `BYPASSRLS`.
+and a database role for the server that is neither a superuser nor `BYPASSRLS`. Change a
+single-tenant server to such a role before you add a tenant: with any other role it
+refuses every call as soon as there is a second one.
 
 ```bash
 # Once, as the schema's owner (TICKET_MCP_STATE_OWNER_URL).

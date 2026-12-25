@@ -69,7 +69,8 @@ go-build:
 	$(GO) build -o build/ticket-mcp ./cmd/ticket-mcp
 	$(GO) build -tags testserver -o $(GO_TEST_SERVER) ./internal/testserver
 
-## The Go port's gate: its tests, every eval case, and one state file shared with Python.
+## The Go port's gate: its tests, every eval case, and one state store shared with Python.
+## The PostgreSQL half runs only with TICKET_MCP_TEST_POSTGRES_URL set, as CI does.
 go-check: setup go-build
 	test -z "$$(gofmt -l cmd internal)"
 	$(GO) vet ./...

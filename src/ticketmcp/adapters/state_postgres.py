@@ -56,6 +56,13 @@ _MIGRATIONS = (
 _SCHEMA_NAME = re.compile(r"[a-z_][a-z0-9_]{0,62}")
 # Local to the transaction, so it cannot outlive it, even behind a transaction pooler.
 _SET_TENANT = "SELECT set_config('ticketmcp.tenant', %s, true)"
+# Names the tenant, and says whether that is enough to keep it apart: row-level security
+# holds this role back, or there is only the default tenant. A role above it counts every
+# tenant's head.
+_FENCE = (
+    "SELECT set_config('ticketmcp.tenant', %s, true), row_security_active('audit_head') "
+    "OR (%s AND (SELECT count(*) FROM audit_head) <= 1)"
+)
 
 
 class StateUnavailableError(RuntimeError):
@@ -225,23 +232,12 @@ class PostgresState:
             raise
 
     def _check_tenant(self) -> None:
-        """Refuse a tenant that was never set up, and a role that row-level security does
-        not apply to once there is more than the default tenant to keep apart."""
+        """Refuse a tenant that was never set up, and a role ``_fence`` refuses."""
         try:
             with self._transaction() as conn:
-                bypasses = conn.execute(
-                    "SELECT rolsuper OR rolbypassrls FROM pg_roles WHERE rolname = current_user"
-                ).fetchone()[0]
-                # A role that bypasses row-level security counts every tenant's head;
-                # any other counts only this tenant's.
                 heads = conn.execute("SELECT count(*) FROM audit_head").fetchone()[0]
         except self._errors as exc:
             raise StateUnavailableError(f"cannot read the schema: {_describe(exc)}") from None
-        if bypasses and (self._tenant != DEFAULT_TENANT or heads > 1):
-            raise StateUnavailableError(
-                "this database role bypasses row-level security, which is what keeps one "
-                "tenant's data from another; connect as a role without SUPERUSER or BYPASSRLS"
-            )
         if self._tenant != DEFAULT_TENANT and heads == 0:
             raise StateUnavailableError(
                 f"tenant '{self._tenant}' is not set up in this database; run "
@@ -266,8 +262,21 @@ class PostgresState:
         """A transaction that sees this store's tenant and no other. Every read and write
         of tenant data goes through here."""
         with self._pool.connection() as conn, conn.transaction():
-            conn.execute(_SET_TENANT, (self._tenant,))
+            self._fence(conn)
             yield conn
+
+    def _fence(self, conn: Any) -> None:
+        """Hold the transaction to this store's tenant, or refuse to go on.
+
+        Checked every time, not only at startup: a tenant may be added, or the role
+        changed, while the server runs.
+        """
+        row = conn.execute(_FENCE, (self._tenant, self._tenant == DEFAULT_TENANT)).fetchone()
+        if not row[1]:
+            raise StateUnavailableError(
+                "this database role bypasses row-level security, which is what keeps one "
+                "tenant's data from another; connect as a role without SUPERUSER or BYPASSRLS"
+            )
 
     def close(self) -> None:
         self._pool.close()
@@ -624,12 +633,12 @@ class PostgresState:
             conn.autocommit = False
             try:
                 conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
-                conn.execute(_SET_TENANT, (self._tenant,))
+                self._fence(conn)
                 entries = self._entries(conn)
                 row = conn.execute(
                     "SELECT seq, entry_hash FROM audit_head WHERE tenant = %s", (self._tenant,)
                 ).fetchone()
-                conn.rollback()
             finally:
+                conn.rollback()  # also after a refusal: autocommit cannot change inside one
                 conn.autocommit = True
         return entries, (AuditHead(int(row[0]), str(row[1])) if row else None)

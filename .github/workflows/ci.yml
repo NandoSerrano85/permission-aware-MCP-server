@@ -48,6 +48,19 @@ jobs:
   # The Go port, held to the same eval cases as the Python server. See `make go-check`.
   go:
     runs-on: ubuntu-latest
+    # A throwaway database, as in the check job above.
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_DB: ticketmcp_test
+          POSTGRES_HOST_AUTH_METHOD: trust
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U postgres" --health-interval 2s
+          --health-timeout 5s --health-retries 20
+    env:
+      TICKET_MCP_TEST_POSTGRES_URL: postgresql://postgres@localhost:5432/ticketmcp_test
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-go@v7

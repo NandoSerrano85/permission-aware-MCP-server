@@ -12,6 +12,12 @@ change what tools return.
   discard what it had written, audit entries included, and the hash chain still verified.
   The server now opens the file only to create it. If you ran an earlier build with
   SQLite state, do not take a verified chain from it as proof that no entry is missing.
+- PostgreSQL state: a server whose database role is a superuser or has `BYPASSRLS` checked
+  only at startup that it was the only tenant. If `state add-tenant` was run while it was
+  up, it could read and change the new tenant's rows until it was restarted. It now checks
+  in every transaction, and refuses every call from the moment there is a second tenant.
+  A server that already used a role without those two rights, as the README asks, was not
+  affected.
 - `audit verify` reported a log as intact when the state store's record of the newest
   entry had been removed, so that deleting the newest entries together with that record
   went unnoticed. It now reports the log as broken.
@@ -28,10 +34,10 @@ change what tools return.
 ### Added
 
 - For developers: the first part of a port of the server to Go, in `cmd/` and `internal/`:
-  the four tools over stdio, on SQLite state and the sample tickets, with `approve`,
-  `mode`, `tools` and `audit show` and `verify`. It is not released and is not a
+  the four tools over stdio, on SQLite or PostgreSQL state and the sample tickets, with
+  `approve`, `mode`, `state migrate`, `tools` and `audit show` and `verify`. It is not released and is not a
   replacement yet. A setting for a part it lacks stops it. It is held to the same eval
-  cases as the Python server, reads the same state file, and must answer the same raw
+  cases as the Python server, shares a state file or database with it, and must answer the same raw
   protocol messages with the same replies (`make go-check`). One setting is its own:
   `TICKET_MCP_MAX_MESSAGE_BYTES`, the longest message it reads, 4 MiB unless set and at
   least 65536. The Python server has no limit over stdio.
