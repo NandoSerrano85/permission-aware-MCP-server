@@ -54,7 +54,7 @@ jobs:
         with:
           name: dist
           path: dist/
-      - uses: actions/attest-build-provenance@v2
+      - uses: actions/attest-build-provenance@v4
         with:
           subject-path: "dist/*.whl, dist/*.tar.gz"
       - name: GitHub release
