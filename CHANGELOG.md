@@ -7,6 +7,12 @@ change what tools return.
 
 ### Added
 
+- For developers: the eval can test a server run as a separate program
+  (`python -m evals run --server ...`), and `evals/vectors.json` pins the hashes, input
+  rules, risk levels and argument handling another implementation must reproduce.
+  `ticketmcp.cli.main` takes a clock for the test build; the command has no setting that
+  moves time.
+
 - Jira Service Management Cloud and Zendesk, beside ServiceNow:
   `TICKET_MCP_BACKEND=jira` or `zendesk`. A work note becomes an internal comment or a
   private one; in Jira the assignment group is the project key. The server refuses a

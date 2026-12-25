@@ -66,7 +66,8 @@ def parse_case(raw: dict[str, Any]) -> Case:
         user=user,
         description=str(raw.get("description", "")),
         steps=steps,
-        audit=tuple((str(tool), str(outcome)) for tool, outcome in audit) if audit else None,
+        # An empty list means the log must be empty; only no list at all means "not checked".
+        audit=None if audit is None else tuple((str(t), str(o)) for t, o in audit),
         audit_counts=raw.get("audit_counts"),
     )
 

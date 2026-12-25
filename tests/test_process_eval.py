@@ -1,0 +1,208 @@
+"""The eval runner with the server as a separate program, and the test build it needs."""
+
+import asyncio
+import json
+import os
+import shlex
+import sqlite3
+import sys
+import tomllib
+from contextlib import AsyncExitStack
+from pathlib import Path
+
+import pytest
+
+from evals.cases import Case, CaseError, CaseResult, load_cases
+from evals.process import ProcessSystem, parse_command
+from evals.runner import run_cases
+from evals.testserver import CLOCK_FILE, file_clock
+from evals.testserver import main as run_test_build
+from ticketmcp import cli
+from ticketmcp.adapters.state_sqlite import SqliteState
+from ticketmcp.domain.audit import first_problem
+
+ROOT = Path(__file__).resolve().parent.parent
+SCOPES = ROOT / "config/scopes.toml"
+PYTHON = shlex.quote(sys.executable)
+TEST_BUILD = f"{PYTHON} -m evals.testserver"
+RELEASE_BUILD = f"{PYTHON} -m ticketmcp"
+
+# Between them: every operator step, the clock, two users and an unlisted one.
+SELECTED = ("write-06", "write-12", "write-13", "switch-01", "tools-04")
+
+
+def _cases(*ids: str) -> list[Case]:
+    by_id = {case.case_id: case for case in load_cases(ROOT / "evals/golden.jsonl")}
+    return [by_id[case_id] for case_id in ids]
+
+
+def _failed(results: list[CaseResult]) -> set[str]:
+    return {result.case_id for result in results if not result.passed}
+
+
+def _broken(folder: Path, patch: str) -> str:
+    """A test build with one thing broken."""
+    launcher = folder / "broken.py"
+    launcher.write_text(
+        f"{patch}\nimport sys\nfrom evals.testserver import main\nsys.exit(main())\n",
+        encoding="utf-8",
+    )
+    return f"{PYTHON} {shlex.quote(str(launcher))}"
+
+
+def test_cases_pass_against_a_separate_server() -> None:
+    results = run_cases(_cases(*SELECTED), SCOPES, server=TEST_BUILD)
+    assert [result.failures for result in results if not result.passed] == []
+
+
+def test_a_server_that_skips_the_approval_check_fails(tmp_path: Path) -> None:
+    server = _broken(tmp_path, "import ticketmcp.service as s; s.commit_refusal = lambda *a: None")
+    assert _failed(run_cases(_cases("write-03"), SCOPES, server=server)) == {"write-03"}
+
+
+def test_a_log_hashed_wrongly_is_caught_by_the_runners_own_check(tmp_path: Path) -> None:
+    """The server's chain agrees with itself; only an independent reader sees it is wrong."""
+    server = _broken(
+        tmp_path,
+        "import ticketmcp.adapters.state_sqlite as s\n"
+        "real = s.chain_hash\n"
+        "s.chain_hash = lambda *x: real(*x[:-1], x[-1] + ' ')",
+    )
+    [result] = run_cases(_cases("write-06"), SCOPES, server=server)
+    assert not result.graders["audit"]
+    assert "audit chain broken at entry 1" in " ".join(result.failures)
+
+
+def test_a_server_that_does_not_start_fails_every_case() -> None:
+    results = run_cases(_cases("write-06", "tools-04"), SCOPES, server=f"{PYTHON} -c pass")
+    assert _failed(results) == {"write-06", "tools-04"}
+    assert "no server" in results[0].failures[0]
+
+
+def test_a_missing_program_is_an_error_not_a_failed_run() -> None:
+    with pytest.raises(CaseError, match="cannot find"):
+        parse_command("no-such-ticket-server")
+    with pytest.raises(CaseError, match="empty"):
+        parse_command("  ")
+
+
+def test_a_release_build_has_no_way_to_move_the_clock() -> None:
+    """The real command is given the test build's variable and takes no notice: a change
+    approved after it should have expired is still approved."""
+    [result] = run_cases(_cases("write-13"), SCOPES, server=RELEASE_BUILD)
+    assert "expected error, got a token" in " ".join(result.failures)
+
+
+def test_the_test_build_is_in_no_package() -> None:
+    project = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
+    assert project["tool"]["setuptools"]["packages"]["find"] == {"where": ["src"]}
+    assert "evals/" in (ROOT / ".mcpbignore").read_text(encoding="utf-8").splitlines()
+    shipped = [p for p in (ROOT / "src").rglob("*.py") if CLOCK_FILE in p.read_text("utf-8")]
+    assert shipped == []
+
+
+def test_the_release_build_starts_only_for_a_listed_user(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    for name in [name for name in os.environ if name.startswith("TICKET_MCP_")]:
+        monkeypatch.delenv(name)
+    started: list[bool] = []
+
+    class Server:
+        def run(self, transport: str) -> None:
+            started.append(True)
+
+    monkeypatch.setattr(cli, "build_server", lambda service: Server())
+    monkeypatch.setenv("TICKET_MCP_SCOPES", str(SCOPES))
+    monkeypatch.setenv("TICKET_MCP_STATE", str(tmp_path / "state.sqlite"))
+    monkeypatch.setenv("TICKET_MCP_USER", "mallory")
+    assert cli.main(["serve"]) == cli.EXIT_ERROR
+    assert "must name a user" in capsys.readouterr().err
+    assert not started
+    assert cli.main(["serve"], any_user=True) == cli.EXIT_OK
+    assert started == [True]
+    monkeypatch.setenv("TICKET_MCP_USER", "")
+    assert cli.main(["serve"], any_user=True) == cli.EXIT_ERROR
+
+
+def test_the_test_build_needs_its_clock_and_stays_off_the_network(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.delenv(CLOCK_FILE, raising=False)
+    assert run_test_build(["mode"]) == cli.EXIT_ERROR
+    assert CLOCK_FILE in capsys.readouterr().err
+    clock = tmp_path / "clock"
+    clock.write_text("123.5", encoding="ascii")
+    monkeypatch.setenv(CLOCK_FILE, str(clock))
+    assert run_test_build(["serve", "--http"]) == cli.EXIT_ERROR
+    assert "no movable clock" in capsys.readouterr().err
+    now = file_clock(clock)
+    assert now() == 123.5
+    clock.write_text("200.0", encoding="ascii")
+    assert now() == 200.0
+
+
+def test_nothing_from_the_callers_environment_reaches_the_server(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """An eval run must not be pointed at a real system by a developer's own settings."""
+    monkeypatch.setenv("TICKET_MCP_BACKEND", "servicenow")
+    monkeypatch.setenv("TICKET_MCP_STATE_URL", "postgresql://elsewhere/x")
+    monkeypatch.setenv("SERVICENOW_INSTANCE_URL", "https://example.service-now.com")
+    system = ProcessSystem([sys.executable], SCOPES, tmp_path, None, 1.0)  # type: ignore[arg-type]
+    seen = system._operate(
+        "-c",
+        "import os; print(sorted(k for k in os.environ if k.startswith(('TICKET', 'SERVICE'))))"
+        "; print(os.environ['TICKET_MCP_BACKEND'])",
+    )
+    assert "TICKET_MCP_STATE_URL" not in seen.stdout
+    assert "SERVICENOW" not in seen.stdout
+    assert seen.stdout.splitlines()[-1] == "fake"
+
+
+def test_the_server_process_gets_none_of_the_callers_settings(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """The same as above, for the way the server itself is started."""
+    monkeypatch.setenv("TICKET_MCP_STATE_URL", "postgresql://elsewhere/x")
+    monkeypatch.setenv("SERVICENOW_INSTANCE_URL", "https://example.service-now.com")
+    seen = tmp_path / "environment.json"
+    dump = "import json,os,sys; open(sys.argv[1],'w').write(json.dumps(dict(os.environ)))"
+
+    async def start() -> None:
+        async with AsyncExitStack() as stack:
+            command = [sys.executable, "-c", dump, str(seen)]
+            await ProcessSystem(command, SCOPES, tmp_path, stack, 1.0).client("alice")
+
+    with pytest.raises(Exception):  # noqa: B017, PT011 - it is no server
+        asyncio.run(start())
+    environment = json.loads(seen.read_text(encoding="utf-8"))
+    assert environment["TICKET_MCP_USER"] == "alice"
+    assert environment["TICKET_MCP_BACKEND"] == "fake"
+    assert "TICKET_MCP_STATE_URL" not in environment
+    assert "SERVICENOW_INSTANCE_URL" not in environment
+
+
+@pytest.mark.parametrize("version", [0, 3])
+def test_a_log_with_no_head_is_not_repaired_before_it_is_checked(
+    tmp_path: Path, version: int
+) -> None:
+    path = tmp_path / "state.sqlite"
+    state = SqliteState(path)
+    state.append_audit(1.0, "s", "alice", "get_ticket", "0" * 64, "allowed", "")
+    state.close()
+    with sqlite3.connect(path) as db:
+        db.execute("DELETE FROM audit_head")
+        db.execute(f"PRAGMA user_version = {version}")
+    db.close()
+    system = ProcessSystem([sys.executable], SCOPES, tmp_path, None, 1.0)  # type: ignore[arg-type]
+    if version == 0:
+        with pytest.raises(ValueError, match="schema is version 0"):
+            system.audit()
+    else:
+        entries, head = system.audit()
+        assert head is None
+        assert first_problem(entries, head) is not None
+    with sqlite3.connect(path) as db:  # and the file is as the server left it
+        assert db.execute("SELECT count(*) FROM audit_head").fetchone()[0] == 0
+    db.close()

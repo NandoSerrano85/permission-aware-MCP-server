@@ -622,12 +622,12 @@ def _cmd_serve(args: argparse.Namespace) -> int:
     except telemetry.TelemetryConfigError as exc:
         raise CliError(str(exc)) from None
     try:
-        return _serve_http(args) if args.http else _serve_stdio()
+        return _serve_http(args) if args.http else _serve_stdio(args.clock, args.any_user)
     finally:
         stop_tracing()
 
 
-def _serve_stdio() -> int:
+def _serve_stdio(clock: Callable[[], float], any_user: bool) -> int:
     if os.environ.get(TENANTS_ENV):
         raise CliError(
             f"{TENANTS_ENV} is for remote mode (serve --http), where each request's token "
@@ -641,7 +641,7 @@ def _serve_stdio() -> int:
         raise CliError("push approvals need remote mode (serve --http), with its identity provider")
     user = os.environ.get("TICKET_MCP_USER", "")
     policy = _policy()
-    if user not in policy.users:
+    if user not in policy.users and not (any_user and user):
         raise CliError("TICKET_MCP_USER must name a user in the scope file")
     enabled, read_only = _enabled_tools(), _read_only()
     engine = _engine(policy)
@@ -655,6 +655,7 @@ def _serve_stdio() -> int:
             policy,
             state,
             user,
+            clock,
             enabled_tools=enabled,
             read_only=read_only,
             account=f"user:{user}" if per_user else "shared",
@@ -796,7 +797,7 @@ def _cmd_approve(args: argparse.Namespace) -> int:
         if pending is None:
             raise CliError("no pending change with this id")
         print(describe(pending, state.approvals(args.change_id)))
-        show_to(state, pending, getpass.getuser(), "terminal", time.time())
+        show_to(state, pending, getpass.getuser(), "terminal", args.clock())
         if not args.yes:
             answer = input("\nApprove exactly this change? Type 'yes' to approve: ")
             if answer.strip().lower() != "yes":
@@ -804,7 +805,7 @@ def _cmd_approve(args: argparse.Namespace) -> int:
                 return EXIT_OK
         try:
             progress = record_approval(
-                state, args.change_id, getpass.getuser(), policy.limits, time.time, shown=pending
+                state, args.change_id, getpass.getuser(), policy.limits, args.clock, shown=pending
             )
         except ApprovalError as exc:
             raise CliError(str(exc)) from exc
@@ -829,7 +830,7 @@ def _cmd_mode(args: argparse.Namespace) -> int:
             print(state.get_mode())
             return EXIT_OK
         try:
-            before = set_mode(state, args.mode, getpass.getuser(), time.time)
+            before = set_mode(state, args.mode, getpass.getuser(), args.clock)
         except ApprovalError as exc:
             raise CliError(str(exc)) from exc
     print(f"mode: {visible(before)} -> {args.mode}. Takes effect on the next call.")
@@ -841,7 +842,7 @@ def _cmd_auto_approve(args: argparse.Namespace) -> int:
         if args.switch is None:
             print("on" if auto_approval_on(state) else "off")
             return EXIT_OK
-        before = set_auto_approval(state, args.switch == "on", getpass.getuser(), time.time)
+        before = set_auto_approval(state, args.switch == "on", getpass.getuser(), args.clock)
     print(
         f"automatic approval of low-risk changes: {'on' if before else 'off'} -> {args.switch}. "
         "Applies to changes previewed from now on."
@@ -858,7 +859,7 @@ def _seconds(value: float | None) -> str:
 def _cmd_reviews(args: argparse.Namespace) -> int:
     """How carefully each operator read changes before approving them, this week."""
     policy = _policy()
-    now = time.time()
+    now = args.clock()
     with _open_state() as state:
         rows = oversight.health(
             state.reviews(now - oversight.WINDOW_SECONDS),
@@ -1071,7 +1072,7 @@ def _checkpoint(args: argparse.Namespace) -> int:
         AuditHead(entries[-1].seq, entries[-1].entry_hash) if entries else AuditHead(0, GENESIS)
     )
     try:
-        signed = checkpoints.sign(key, _log_name(args), newest, time.time())
+        signed = checkpoints.sign(key, _log_name(args), newest, args.clock())
     except checkpoints.CheckpointError as exc:
         raise CliError(str(exc)) from None
     if args.out:
@@ -1300,9 +1301,23 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def main(argv: Sequence[str] | None = None) -> int:
-    """Run the CLI and return its exit code."""
+def main(
+    argv: Sequence[str] | None = None,
+    *,
+    clock: Callable[[], float] = time.time,
+    any_user: bool = False,
+) -> int:
+    """Run the CLI and return its exit code.
+
+    The keyword arguments are for the test build (``evals/testserver.py``) alone: no
+    setting, variable or flag sets them. ``clock`` tells the time to the stdio server and
+    the operator commands; remote mode always uses the real clock. ``any_user`` starts the
+    stdio server for a user the scope file does not list, who is then offered nothing and
+    refused everything, so that a test can prove it.
+    """
     args = build_parser().parse_args(argv)
+    args.clock = clock
+    args.any_user = any_user
     try:
         return int(args.handler(args))
     except CliError as exc:

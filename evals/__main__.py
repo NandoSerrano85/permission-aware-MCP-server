@@ -1,4 +1,4 @@
-"""Command line: ``python -m evals run``, ``gate``, ``quality`` and ``agents``.
+"""Command line: ``python -m evals run``, ``gate``, ``quality``, ``agents`` and ``vectors``.
 
 Exit codes: 0 ran or passed, 1 the gate or a limit blocked, 2 an error.
 """
@@ -34,9 +34,11 @@ def _cmd_run(args: argparse.Namespace) -> int:
     # The server logs every refused call; the cases expect many, and the summary says which.
     logging.getLogger("mcp").setLevel(logging.WARNING)
     cases = load_cases(Path(args.cases))
-    results = run_cases(cases, Path(args.system_root) / "config/scopes.toml")
+    scopes = Path(args.system_root) / "config/scopes.toml"
+    results = run_cases(cases, scopes, server=args.server)
     write_results(Path(args.out), results)
-    summary = run_summary(system_under_test(), results)
+    under_test = system_under_test() if args.server is None else f"command: {args.server}"
+    summary = run_summary(under_test, results)
     if args.summary:
         _write(Path(args.summary), summary)
     print(summary, end="")
@@ -114,6 +116,21 @@ def _cmd_agents(args: argparse.Namespace) -> int:
     return EXIT_OK if report.success.rate >= args.min_success else EXIT_BLOCKED
 
 
+def _cmd_vectors(args: argparse.Namespace) -> int:
+    from evals.vectors import build, differences, render
+
+    logging.getLogger("mcp").setLevel(logging.WARNING)
+    path = Path(args.out)
+    if not args.check:
+        _write(path, render(build()))
+        return EXIT_OK
+    stale = differences(build(), json.loads(path.read_text(encoding="utf-8")))
+    if stale:
+        print(f"{path} no longer matches the code: {', '.join(stale)}", file=sys.stderr)
+        return EXIT_BLOCKED
+    return EXIT_OK
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="python -m evals", description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
@@ -123,6 +140,11 @@ def build_parser() -> argparse.ArgumentParser:
         "--system-root",
         default=str(ROOT),
         help="checkout whose config/scopes.toml the system under test uses",
+    )
+    run.add_argument(
+        "--server",
+        help="test this server program over stdio instead of the imported package, "
+        'for example "python -m evals.testserver" (see evals/process.py)',
     )
     run.add_argument("--out", required=True, help="where to write one result per case")
     run.add_argument("--summary", help="also write the summary here")
@@ -164,6 +186,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="exit 1 if the share of tasks passed is below this (0 to 1)",
     )
     agents.set_defaults(handler=_cmd_agents)
+    vectors = commands.add_parser(
+        "vectors", help="write down what the server computes, for a port to match"
+    )
+    vectors.add_argument("--out", default=str(ROOT / "evals/vectors.json"))
+    vectors.add_argument("--check", action="store_true", help="fail if the file is out of date")
+    vectors.set_defaults(handler=_cmd_vectors)
     return parser
 
 

@@ -66,6 +66,45 @@ make eval-gate   # this tree against origin/main, case by case (BASE=<ref> for a
 `make check` runs `make eval` too. On a pull request, `.github/workflows/eval-gate.yml`
 runs the same comparison against the base branch and writes the report to the job summary.
 
+## A server in another language
+
+By default the server under test is the `ticketmcp` package, run inside the eval's own
+process. `--server` runs a program instead, over stdio, with the operator steps as its
+own `approve` and `mode` commands:
+
+```bash
+python -m evals run --server "python -m evals.testserver" --out results/eval/process.jsonl
+```
+
+`make eval` runs the cases both ways. The program must be a **test build**: the release
+command plus two things it must never ship with.
+
+| Test build only | Why |
+|---|---|
+| Reads the time from the file named by `TICKET_MCP_TEST_CLOCK_FILE`, again on every use | cases move the clock to expire changes, tokens, cursors and rate windows |
+| Its stdio server starts for a user the scope file does not list | one case shows such a user is offered nothing and refused everything |
+
+`evals/testserver.py` is the Python one, and is in no package. The program must also keep
+state in the Python server's SQLite layout, at its schema version: the runner reads the
+audit log from the file itself, read only, and recomputes the chain with the Python
+code, so a server cannot certify its own log and nothing repairs it first. It gets
+a clean environment, so a developer's `TICKET_MCP_*` or ticketing settings never reach
+it. Each user has a server process of their own with its own copy of the sample tickets,
+so a case cannot rely on one user seeing another's write.
+
+### Golden vectors
+
+The cases check behaviour from outside. `evals/vectors.json` pins the exact values a
+server computes, which a case cannot see: the audit chain and argument hashes, change
+fingerprints, token and cursor hashes, every input rule's result or refusal, risk
+levels, how loosely typed tool arguments are accepted, and what each text rule does with
+every Unicode code point. Python is the reference. `python -m evals vectors` rewrites
+the file after a deliberate change, and the tests fail while it is out of date. All of it
+is synthetic.
+
+A port must take note that some loose types are accepted, not refused: `"5"`, `5.0` and
+`true` are all a `limit`, and are hashed for the audit log as the number they became.
+
 ## How the comparison works
 
 `scripts/eval_gate.sh` runs the cases twice: once on the working tree, and once with the
