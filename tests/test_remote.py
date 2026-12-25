@@ -14,13 +14,16 @@ import threading
 import time
 import tomllib
 from collections.abc import Iterator
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import jwt
 import pytest
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import ec, rsa
+from jwt.algorithms import RSAAlgorithm
 from starlette.testclient import TestClient
 
 from ticketmcp.adapters.fake_backend import FakeBackend
@@ -35,6 +38,7 @@ from ticketmcp.remote import (
     RemoteConfigError,
     ServiceDirectory,
     build_http_app,
+    jwks_key_source,
 )
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -256,6 +260,45 @@ def test_scopes_may_come_as_a_list(remote: Remote) -> None:
     assert remote.tools(bearer) == ["get_ticket", "search_knowledge", "search_tickets"]
 
 
+def test_a_key_the_issuer_withdraws_is_not_trusted_for_long(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    served = {"old": KEY}
+
+    class Issuer(BaseHTTPRequestHandler):
+        def log_message(self, *args: Any) -> None:
+            pass
+
+        def do_GET(self) -> None:
+            keys = [
+                {**RSAAlgorithm.to_jwk(k.public_key(), as_dict=True), "kid": kid, "use": "sig"}
+                for kid, k in served.items()
+            ]
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(json.dumps({"keys": keys}).encode())
+
+    now = [1000.0]
+    clock = SimpleNamespace(monotonic=lambda: now[0])
+    for module in ("jwks_client", "jwk_set_cache", "api_jwk"):
+        monkeypatch.setattr(f"jwt.{module}.time", clock)
+    with HTTPServer(("127.0.0.1", 0), Issuer) as issuer:
+        threading.Thread(target=issuer.serve_forever, daemon=True).start()
+        verifier = JwtVerifier(
+            issuer=ISSUER,
+            audience=PUBLIC_URL,
+            key_source=jwks_key_source(f"http://127.0.0.1:{issuer.server_port}/keys"),
+            algorithms=["RS256"],
+        )
+        assert verifier.verify_now(token(kid="old")) is not None
+        served.clear()
+        served["new"] = OTHER_KEY
+        now[0] += 301
+        assert verifier.verify_now(token(kid="old")) is None
+        assert verifier.verify_now(token(kid="new", key=OTHER_KEY)) is not None
+        issuer.shutdown()
+
+
 # --- identity -------------------------------------------------------------------------
 
 
@@ -370,6 +413,48 @@ def test_a_foreign_origin_is_refused(remote: Remote) -> None:
 def test_a_foreign_host_is_refused(remote: Remote) -> None:
     response = remote.post("tools/list", {}, token(), extra={"host": "evil.example.test"})
     assert response.status_code == 421
+
+
+CALL = {"name": "get_ticket", "arguments": {"number": "INC0010001"}}
+
+
+@pytest.mark.parametrize(
+    ("change", "headers", "said"),
+    [
+        ({}, {"mcp-name": "search_tickets"}, "mcp-name header does not match"),
+        ({}, {"mcp-method": "tools/list"}, "mcp-method header does not match"),
+        ({"params": CALL}, {}, "params._meta must be an object"),
+        ({"jsonrpc": "1.0"}, {}, "Body must be a single JSON-RPC request"),
+        ({"params": ["SECRET"]}, {}, "Body must be a single JSON-RPC request"),
+        ({"params": {**CALL, "_meta": {**META, "progressToken": []}}}, {}, "Invalid request par"),
+        ({"jsonrpc": "1.0"}, {"mcp-protocol-version": "2025-11-25"}, "Body must be a single JSON"),
+    ],
+)
+def test_a_call_refused_by_the_transport_is_logged_once(
+    remote: Remote, change: dict[str, Any], headers: dict[str, str], said: str
+) -> None:
+    """Over HTTP the SDK refuses some calls before the server's middleware sees them."""
+    body = {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/call",
+        "params": {**CALL, "_meta": META},
+        **change,
+    }
+    usual = {
+        "accept": "application/json",
+        "authorization": f"Bearer {token(BOB)}",
+        "mcp-protocol-version": "2026-07-28",
+        "mcp-method": "tools/call",
+        "mcp-name": "get_ticket",
+    }
+    response = remote.client.post("/mcp", json=body, headers={**usual, **headers})
+    assert response.status_code == 400
+    assert response.json()["error"]["message"].startswith(said)
+    ((user, tool, outcome, detail),) = remote.audit()
+    named = isinstance(body["params"], dict)
+    assert (user, tool, outcome) == ("bob", "get_ticket" if named else "(no name)", "denied")
+    assert detail.startswith(f"refused before reaching a tool: {said}")
 
 
 def test_get_is_not_served(remote: Remote) -> None:

@@ -69,7 +69,7 @@ class AuditedLines(anyio.AsyncFile[str]):
         try:
             message = jsonrpc_message_adapter.validate_json(line, by_name=False)
         except ValidationError as exc:
-            call = _malformed_call(line)
+            call = named_tool(line)
             if call is not None:
                 unreadable = exc.errors()[0]["type"] == "json_invalid"
                 # Its arguments may not be readable, so none are passed on.
@@ -92,8 +92,8 @@ class AuditedLines(anyio.AsyncFile[str]):
             self._refused(params.get("name"), params.get("arguments"), WRONG_ERA)
 
 
-def _malformed_call(line: str) -> tuple[object] | None:
-    """What a line that is not a well-formed request gives as the tool's name, if it is a
+def named_tool(line: str) -> tuple[object] | None:
+    """What a message that is not a well-formed request gives as the tool's name, if it is a
     tool call with an id that can be sent back; None if it is not."""
     try:
         # Reads what the SDK's parser does not: deeper nesting, and half a surrogate pair.

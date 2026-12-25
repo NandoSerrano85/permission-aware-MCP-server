@@ -14,7 +14,8 @@ import hashlib
 import inspect
 import json
 import logging
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
+from contextvars import ContextVar
 from typing import Any, Literal, NoReturn
 
 from mcp.server.caching import CacheHint
@@ -27,6 +28,8 @@ from mcp.shared.exceptions import MCPError
 from mcp.types import (
     INTERNAL_ERROR,
     INVALID_PARAMS,
+    INVALID_REQUEST,
+    PARSE_ERROR,
     CallToolResult,
     InputRequiredResult,
     Tool,
@@ -37,7 +40,7 @@ from pydantic import ValidationError
 
 from ticketmcp import __version__, telemetry
 from ticketmcp.service import Denied, TicketService
-from ticketmcp.stdio import AuditedLines, is_text, take_over_stdin
+from ticketmcp.stdio import AuditedLines, is_text, named_tool, take_over_stdin
 
 log = logging.getLogger(__name__)
 
@@ -65,7 +68,11 @@ _WRITE = ToolAnnotations(
 )
 
 
-class _ScopedServer(MCPServer):
+# Over HTTP, the refusals of the current request that have been audited.
+refusals: ContextVar[list[str] | None] = ContextVar("refusals", default=None)
+
+
+class ScopedServer(MCPServer):
     """Lists only the tools the user may call.
 
     The others stay registered: a call to one still reaches the service, which refuses
@@ -96,6 +103,18 @@ class _ScopedServer(MCPServer):
         # Inside the span, and outside the SDK's own check of requestState.
         self.middleware.insert(1, self._audit_refused_calls)
 
+    def refused_post(self, body: bytes, error: Mapping[str, Any]) -> None:
+        """Audit the call in a request's body, if it holds one, that was answered with
+        ``error`` before any middleware of this server saw it."""
+        text = body.decode(json.detect_encoding(body), "replace")
+        call = named_tool(text)
+        if call is None:
+            return
+        arguments = None  # they may not be readable
+        if error["code"] not in (PARSE_ERROR, INVALID_REQUEST):
+            arguments = (json.loads(text).get("params") or {}).get("arguments")
+        self._refused(call[0], arguments, error["message"])
+
     async def run_stdio_async(self) -> None:
         """As the SDK's, but for how standard input is read: see ``ticketmcp.stdio``."""
         with take_over_stdin() as wire:
@@ -124,6 +143,9 @@ class _ScopedServer(MCPServer):
     def _refused(self, name: object, arguments: object, said: str) -> None:
         """Audit a call that was answered with a protocol error. ``said`` is the error's
         message, which never holds anything the caller sent."""
+        seen = refusals.get()
+        if seen is not None:
+            seen.append(said)
         try:
             self._service().reject_malformed(
                 name if isinstance(name, str) and is_text(name) else None,
@@ -272,13 +294,15 @@ def _canonical_tool(tool: dict[str, Any]) -> dict[str, Any]:
     return tool
 
 
-def build_server(service: TicketService | Callable[[], TicketService], **options: Any) -> MCPServer:
+def build_server(
+    service: TicketService | Callable[[], TicketService], **options: Any
+) -> ScopedServer:
     """Create the server for one user's service, or, in remote mode, for a function that
     returns the current request's. ``options`` go to the SDK's ``MCPServer``."""
     current: Callable[[], TicketService] = (
         (lambda: service) if isinstance(service, TicketService) else service
     )
-    server = _ScopedServer(current, **options)
+    server = ScopedServer(current, **options)
 
     def run(call: Any) -> str:
         try:

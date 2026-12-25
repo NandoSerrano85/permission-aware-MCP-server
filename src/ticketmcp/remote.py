@@ -38,6 +38,7 @@ credential, as in local mode.
 from __future__ import annotations
 
 import ipaddress
+import json
 import logging
 import threading
 from collections.abc import AsyncIterator, Callable, Iterable, Sequence
@@ -69,7 +70,7 @@ from ticketmcp.domain.policy import PolicyEngine
 from ticketmcp.domain.scopes import ScopePolicy
 from ticketmcp.ports import ApprovalNotifier, StateStore, TicketBackend
 from ticketmcp.push import PushApprovals
-from ticketmcp.server import build_server
+from ticketmcp.server import ScopedServer, build_server, refusals
 from ticketmcp.service import TicketService
 from ticketmcp.slack_actions import SlackActions
 
@@ -220,9 +221,11 @@ KeySource = Callable[[str], Any]
 
 
 def jwks_key_source(jwks_url: str) -> KeySource:
-    """Keys from the issuer's JWKS endpoint, cached, and fetched again when a token names
-    a key ID the cache does not have (the issuer has rotated its keys)."""
-    client = jwt.PyJWKClient(jwks_url, cache_keys=True, lifespan=300, timeout=10)
+    """Keys from the issuer's JWKS endpoint, cached for five minutes, and fetched again when
+    a token names a key ID the cache does not have (the issuer has rotated its keys)."""
+    # Not cache_keys: that cache never expires, so a key the issuer withdraws, as after a
+    # leak, would be trusted for as long as the server runs.
+    client = jwt.PyJWKClient(jwks_url, cache_keys=False, lifespan=300, timeout=10)
 
     def key_for(token: str) -> Any:
         return client.get_signing_key_from_jwt(token).key
@@ -502,6 +505,54 @@ class StepUpForWrites:
         await send({"type": "http.response.body", "body": body})
 
 
+class AuditRefusedCalls:
+    """Audits the tool calls that the SDK's transport refuses on its own: a body that is not
+    a well-formed request, an incomplete envelope, or headers that say something other than
+    the body, which could have got a call past a gateway. The server's middleware, which
+    audits the other refusals, never sees these."""
+
+    def __init__(self, app: ASGIApp, server: ScopedServer) -> None:
+        self._app = app
+        self._server = server
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http":
+            await self._app(scope, receive, send)
+            return
+        body = bytearray()  # no longer than the SDK's limit: it stops reading there
+        held: Message | None = None
+        audited: list[str] = []
+
+        async def receiving() -> Message:
+            message = await receive()
+            if message["type"] == "http.request":
+                body.extend(message.get("body", b""))
+            return message
+
+        async def sending(message: Message) -> None:
+            nonlocal held
+            if (
+                message["type"] == "http.response.start"
+                and message["status"] == 400
+                and Headers(raw=message["headers"]).get("content-type") == "application/json"
+            ):
+                held = message
+                return
+            if held is not None:
+                if not audited:
+                    error = json.loads(message["body"])["error"]
+                    await anyio.to_thread.run_sync(self._server.refused_post, bytes(body), error)
+                await send(held)
+                held = None
+            await send(message)
+
+        marker = refusals.set(audited)
+        try:
+            await self._app(scope, receiving, sending)
+        finally:
+            refusals.reset(marker)
+
+
 def build_http_app(
     config: RemoteConfig,
     directory: ServiceDirectory,
@@ -524,7 +575,9 @@ def build_http_app(
     metadata_url = str(build_resource_metadata_url(AnyHttpUrl(config.resource)))
     for route in app.routes:
         if isinstance(route, Route) and route.path == MCP_PATH:
-            route.app = StepUpForWrites(route.app, directory, metadata_url)
+            # Outside the token checks, but those never answer 400.
+            audited = AuditRefusedCalls(route.app, server)
+            route.app = StepUpForWrites(audited, directory, metadata_url)
             break
     else:  # pragma: no cover - the SDK always adds the route
         raise RuntimeError("the MCP route is missing")

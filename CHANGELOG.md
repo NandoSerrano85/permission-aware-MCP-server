@@ -31,6 +31,15 @@ change what tools return.
   against the rate limit. It now does both; the answer is unchanged. The entry names the
   protocol error and never what was sent. A call with no id to answer is still not logged.
 
+- Remote mode: a signing key that the authorization server withdrew, as after a leak, was
+  trusted until the server restarted. It is now refused at most five minutes after it is
+  gone from the published key set.
+- Remote mode: a tool call that the HTTP layer refused (headers that say something other
+  than the body, an incomplete `_meta`, an unsupported protocol version, a body that is not
+  a well-formed request) left no audit entry and did not count against the rate limit. It
+  now does both, as over stdio; the answer is unchanged. A request with no valid token, a
+  foreign Host or Origin, or a body that is too long is still not in the audit log.
+
 ### Added
 
 - For developers: the first part of a port of the server to Go, in `cmd/` and `internal/`:
