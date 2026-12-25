@@ -812,11 +812,22 @@ without a note. [The threat model](docs/THREAT_MODEL.md) has a section for these
 | `TICKET_MCP_TRACKER_URL` | The tracker's address: HTTPS, or HTTP on this machine |
 | `TICKET_MCP_TRACKER_SECRET_FILE` | A file holding the secret the tracker knows this server by (at least 32 characters; the tracker keeps only its SHA-256). `TICKET_MCP_TRACKER_SECRET` is read if no file is named |
 | `TICKET_MCP_SCOPES` | Required. Lists each agent as a user with a `subject`, the one the tracker knows it by, and its `tools` |
-| `TICKET_MCP_STATE` or `TICKET_MCP_STATE_URL` | Required, and not a ticket server's: proposals wait in this store |
+| `TICKET_MCP_STATE` or `TICKET_MCP_STATE_URL` | Required, and not a ticket server's: proposals wait in this store. A tracker server marks an empty store as its own and does not start on one a ticket server has written to; the Go ticket server does not start on a marked one |
 
 Run `ticket-mcp serve` for each agent (`TICKET_MCP_USER` names it) or `serve --http` for
 all of them, and `ticket-mcp approvals` once, on the same state store. `approvals` listens
 on `127.0.0.1:8001` unless told otherwise, and should be reachable by the web app only.
+
+`ticket-mcp mode paused` stops approvals as it stops the tools: nothing is listed or
+decided. In read-only mode, or with `TICKET_MCP_READ_ONLY=1` on `approvals`, nothing is
+approved and a proposal can still be rejected.
+
+If the tracker cannot be reached while an approved change is being written, nothing is
+settled. The proposal stays in the list marked `"unfinished": "approval"`, the agent reads
+`applying`, and approving it again finishes it: the tracker writes a proposal id once, so
+a write whose answer was lost is found and not repeated. It cannot be rejected meanwhile,
+because it may have been written. Left unfinished for 72 hours it expires from the list;
+the issue's history at the tracker then says whether it was written.
 
 This part has no Python twin and is not in the eval suite. Its tests run against an
 in-memory stand-in for the tracker; Zentik's own repository runs the built server against

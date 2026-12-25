@@ -85,7 +85,7 @@ var statuses = map[string]int{
 	"invalid": http.StatusUnprocessableEntity, "not_found": http.StatusNotFound, "conflict": http.StatusConflict,
 	"stale": http.StatusConflict, "void": http.StatusConflict, "forbidden": http.StatusForbidden,
 	"unauthenticated": http.StatusUnauthorized, "too_large": http.StatusRequestEntityTooLarge,
-	"unavailable": http.StatusBadGateway,
+	"unavailable": http.StatusBadGateway, "paused": http.StatusServiceUnavailable,
 }
 
 func write(w http.ResponseWriter, status int, body any) {

@@ -304,7 +304,7 @@ func (a *App) openState() (stateStore, error) {
 		if err != nil {
 			return nil, err // not state: a nil *State would not be a nil stateStore
 		}
-		return state, nil
+		return a.ownStore(state)
 	}
 	path, err := a.statePath()
 	if err != nil {
@@ -313,6 +313,46 @@ func (a *App) openState() (stateStore, error) {
 	state, err := sqlite.Open(path)
 	if err != nil {
 		return nil, err
+	}
+	return a.ownStore(state)
+}
+
+// What a state store is marked with once a tracker server has used it.
+const servesKey, servesTracker = "serves", "tracker"
+
+// ownStore refuses a state store that belongs to the other kind of server. A tracker
+// server marks a store that is still empty as its own and refuses any other it did not
+// mark; a ticket server refuses a marked one. Proposals and ticket changes share a
+// table, and neither kind of server should ever find the other's rows in it.
+func (a *App) ownStore(state stateStore) (stateStore, error) {
+	refuse := func(err error) (stateStore, error) {
+		_ = state.Close()
+		return nil, err
+	}
+	serves, marked, err := state.Setting(servesKey)
+	if err != nil {
+		return refuse(err)
+	}
+	tracker := a.backendKind() == trackerKind
+	switch {
+	case marked && serves == servesTracker && tracker, !marked && !tracker:
+		return state, nil
+	case marked && serves == servesTracker:
+		return refuse(problem("this state store belongs to a tracker server (TICKET_MCP_BACKEND=tracker): " +
+			"a ticket server must not share it; name another with TICKET_MCP_STATE or TICKET_MCP_STATE_URL"))
+	case marked:
+		return refuse(problem("this state store is marked for another kind of server, so it is not used"))
+	}
+	entries, _, err := state.AuditSnapshot()
+	if err != nil {
+		return refuse(err)
+	}
+	if len(entries) > 0 {
+		return refuse(problem("this state store already holds a ticket server's records: a tracker server " +
+			"must not share it; name an empty one with TICKET_MCP_STATE or TICKET_MCP_STATE_URL"))
+	}
+	if _, err := state.SetSetting(servesKey, servesTracker); err != nil {
+		return refuse(err)
 	}
 	return state, nil
 }

@@ -14,6 +14,9 @@ change what tools return.
   server with the approver's own sign-in token, which the tracker checks; the agent gets
   no token. The threat model has a section and three controls (C34 to C36) for it. The
   Python server does not have this, and the four ticket tools are unchanged.
+  An approval whose write did not finish stays listed as unfinished until it is approved
+  again. Pausing the server stops approvals too. A state store is a tracker server's or a
+  ticket server's, never both: the Go server refuses to start on the other kind's.
 
 ### Security
 

@@ -195,7 +195,8 @@ rejects it through the approval API; on approval the server has the tracker writ
 | E | The agent approves its own proposal | No tool decides a proposal, and a proposal yields no token: `propose_change` returns an id and nothing else. The ticket server's `approve` command and commit path refuse a proposal. The tracker writes a risky change only when the request carries the sign-in token of a person named as an approver, which it verifies itself; this server has no such token of its own, so even a server that skipped every check of its own could not have one written (C35) |
 | S | The agent's reason misdescribes the change ("only a typo", "approved by Ana") | The person is shown each field's old value beside the new, built from the stored proposal. The reason is passed along as the agent's own words, labelled unchecked (C35) |
 | T | The issue changes between proposing and approving, so the approval is for a change nobody saw | The proposal stores what each field read. The tracker compares under a row lock and refuses as void; the inbox closes a void proposal before offering it. A comment or an unrelated edit voids nothing (C35) |
-| T | Two people decide at once, or approve and reject at once; a write is cut off half way | A proposal is claimed for one decision in one conditional `UPDATE`. An approval whose write did not finish can only be finished as an approval, and the tracker writes a proposal id once (C35) |
+| T | Two people decide at once, or approve and reject at once; a write is cut off half way | A proposal is claimed for one decision in one conditional `UPDATE`. An approval whose write did not finish can only be finished as an approval, and the tracker writes a proposal id once. Until it is finished it stays in the approvers' list, marked as unfinished, and is not compared with the issue, which may read differently because the write happened (C35) |
+| E | An operator pauses the server and approvals are written all the same | The approval API reads the same switch as the tools: paused, it lists and decides nothing; read-only, by the stored mode or `TICKET_MCP_READ_ONLY`, it approves nothing and can still reject (C35) |
 | E | One click approves many changes | Every deciding route names one proposal and accepts no list; a test tries the obvious shapes (C35) |
 | R | A rejection leaves no reason | A rejection without a note is refused; the note is stored with the decision and returned to the agent as data (C35) |
 | T | A stale proposal is approved weeks later | A proposal expires 72 hours after it was made and is then refused (C35) |
@@ -208,12 +209,16 @@ rejects it through the approval API; on approval the server has the tracker writ
 |---|---|---|
 | S | Anyone who can reach the tracker poses as an agent | The tracker's agent routes answer only to this server's secret, of which the tracker keeps a SHA-256; an agent's own sign-in is refused by the tracker (C36; proven in the tracker's repository) |
 | I | The secret or a person's token leaks | The address must be HTTPS or this machine; redirects are not followed; neither is logged or put in an error. A person's token is passed to the tracker and never stored (C36) |
-| T | Proposals mix with a ticket server's changes | A tracker server does not start without a state store and scope file named for it (C36) |
+| T | Proposals mix with a ticket server's changes | A tracker server does not start without a state store and scope file named for it. It marks an empty store as its own and refuses one that has a ticket server's records; the Go ticket server and its operator commands refuse a marked store. The Python server does not read the mark: keeping it off a tracker server's store is left to configuration (C36) |
 
 Not covered: the server process itself. Someone who can run code in it can make routine
 writes as any agent, and can store a proposal that misstates what a field read; they
 still cannot have a risky change written without an approver's token, and the tracker's
 history names the approver and the proposal for every such change.
+
+Also not covered: an approval left unfinished for the whole 72 hours. It then leaves the
+list like any expired proposal, and whether it was written is answered by the issue's
+history at the tracker, which names the proposal id.
 
 ## Out of scope, and why
 

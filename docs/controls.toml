@@ -573,6 +573,8 @@ evidence = [
   "internal/service/tracker_test.go::TestARejectionNeedsANoteAndTheAgentReadsIt",
   "internal/service/tracker_test.go::TestAProposalIsDecidedOnceHoweverManyPressAtOnce",
   "internal/service/tracker_test.go::TestAnApprovalWhoseWriteDidNotFinishCanBeTriedAgainAndIsWrittenOnce",
+  "internal/service/tracker_test.go::TestADecisionCutOffHalfWayStaysWhereApproversSeeItUntilItIsFinished",
+  "internal/service/tracker_test.go::TestAPausedServerDecidesNothingAndAReadOnlyOneApprovesNothing",
   "internal/service/tracker_test.go::TestWhatAnAgentMayProposeIsLimited",
   "internal/service/tracker_test.go::TestAnAgentCannotTickACriterionByProposingIt",
   "internal/service/tracker_test.go::TestAnAgentSeesOnlyItsOwnProposals",
@@ -585,7 +587,7 @@ evidence = [
 [[control]]
 id = "C36"
 threat = "Tracker: the server's secret or a person's token leaks, or proposals mix with a ticket server's state."
-control = "The tracker's address must be HTTPS or this machine, redirects are not followed, and no secret or token reaches a log or an error. A tracker server refuses to start without a state store and scope file named for it."
+control = "The tracker's address must be HTTPS or this machine, redirects are not followed, and no secret or token reaches a log or an error. A tracker server refuses to start without a state store and scope file named for it, marks that store as its own, and refuses a ticket server's; the Go ticket server refuses a marked one."
 owasp_mcp = ["MCP01"]
 owasp_asi = ["ASI03"]
 cosai = ["T1", "T12"]

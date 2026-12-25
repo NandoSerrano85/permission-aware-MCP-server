@@ -89,13 +89,17 @@ func (a *App) approvals(options map[string]string) error {
 	if err != nil {
 		return err
 	}
+	readOnly, err := a.readOnly()
+	if err != nil {
+		return err
+	}
 	state, err := a.openState()
 	if err != nil {
 		return err
 	}
 	defer func() { _ = state.Close() }()
 	log := slog.New(slog.NewTextHandler(a.Stderr, nil))
-	handler := approvalapi.New(&service.Desk{State: state, Tracker: tracker, Clock: a.Clock}, log)
+	handler := approvalapi.New(&service.Desk{State: state, Tracker: tracker, Clock: a.Clock, ReadOnly: readOnly}, log)
 	stopping, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 	listener, err := net.Listen("tcp", at)

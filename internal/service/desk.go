@@ -25,6 +25,8 @@ type Desk struct {
 	State   ports.StateStore
 	Tracker ports.Tracker
 	Clock   Clock
+	// ReadOnly is the deployment's own switch: nothing is approved, whatever the store says.
+	ReadOnly bool
 }
 
 // DeskRefusal is a request the desk refused. Code is one of the tracker's own codes.
@@ -34,6 +36,22 @@ func (e *DeskRefusal) Error() string { return e.Message }
 
 func refusal(code, field, format string, args ...any) error {
 	return &DeskRefusal{Code: code, Field: field, Message: fmt.Sprintf(format, args...)}
+}
+
+// switchedOff refuses while an operator has the server paused, and refuses an approval
+// while it is read-only. It is the same switch the agents' tools obey: pausing the server
+// stops what people approve from being written too.
+func (d *Desk) switchedOff(writes bool) error {
+	mode, err := d.State.Mode()
+	switch {
+	case err != nil:
+		return err
+	case !domain.KnownMode(mode) || mode == "paused":
+		return refusal("paused", "", "The server is paused by an operator. Nothing can be decided until it is resumed.")
+	case writes && (mode == "read-only" || d.ReadOnly):
+		return refusal("paused", "", "The server is read-only, so nothing can be approved. A proposal can still be rejected.")
+	}
+	return nil
 }
 
 // Waiting is one proposal as a person is shown it.
@@ -51,6 +69,10 @@ type Waiting struct {
 	Reason     string  `json:"reason"`
 	ProposedAt float64 `json:"proposed_at"`
 	ExpiresAt  float64 `json:"expires_at"`
+	// Unfinished is "approval" or "rejection" for a decision that was taken and never
+	// settled: the server stopped, or the tracker could not be reached. The same decision
+	// can be made again to finish it, and no other.
+	Unfinished string `json:"unfinished,omitempty"`
 }
 
 // Inbox is the proposals waiting in one workspace. MayDecide says whether the person
@@ -111,13 +133,18 @@ func voidNote(field string) string {
 		"change it would make. Nothing was written."
 }
 
-// settle records how a claimed proposal ended, and audits it.
-func (d *Desk) settle(pending domain.PendingChange, who string, verdict domain.Verdict) error {
+// settle records how a claimed proposal ended, and audits it. Only here does a proposal
+// leave the list of those open: until then a decision cut off half way stays where
+// people can see it and finish it.
+func (d *Desk) settle(pending domain.PendingChange, who string, verdict domain.Verdict) (domain.Verdict, error) {
 	verdict.At = d.Clock()
-	if _, err := d.State.RecordOutcome(pending.ChangeID, verdict.Encode()); err != nil {
-		return err
+	if _, err := d.State.MarkUsed(pending.ChangeID, verdict.At); err != nil {
+		return verdict, err
 	}
-	return d.audit(pending, who, verdict.Status, verdict.Note)
+	if _, err := d.State.RecordOutcome(pending.ChangeID, verdict.Encode()); err != nil {
+		return verdict, err
+	}
+	return verdict, d.audit(pending, who, verdict.Status, verdict.Note)
 }
 
 func (d *Desk) audit(pending domain.PendingChange, who, outcome, note string) error {
@@ -140,9 +167,17 @@ func (d *Desk) audit(pending domain.PendingChange, who, outcome, note string) er
 // Waiting lists the proposals waiting in a workspace, oldest first, for one of its people.
 // A proposal whose issue has moved under it is void: it is closed as such here and left
 // out, so nobody is asked to approve a change that is no longer the one described.
+//
+// A decision that was taken and never settled stays listed, marked as unfinished, until
+// someone finishes it or it expires. An unfinished approval is not compared with the
+// issue: the write may have happened, and then the issue reads differently because of it.
+// Trying it again asks the tracker, which knows.
 func (d *Desk) Waiting(token, workspace string) (Inbox, error) {
 	team, err := d.person(token, workspace)
 	if err != nil {
+		return Inbox{}, err
+	}
+	if err := d.switchedOff(false); err != nil {
 		return Inbox{}, err
 	}
 	now := d.Clock()
@@ -156,7 +191,23 @@ func (d *Desk) Waiting(token, workspace string) (Inbox, error) {
 		if !is || p.Workspace != team.Workspace.Slug {
 			continue
 		}
-		if p.Issue != "" {
+		half := ""
+		switch status, _ := domain.Standing(pending, now); {
+		case status == domain.ProposalWaiting:
+		case unfinished(pending, toApprove):
+			half = "approval"
+		case unfinished(pending, toReject):
+			half = "rejection"
+		case unfinished(pending, toVoid):
+			// Found void, and the server stopped before saying so.
+			if _, err := d.settle(pending, "tracker", domain.Verdict{Status: domain.ProposalVoid, Note: voidNote("issue")}); err != nil {
+				return Inbox{}, err
+			}
+			continue
+		default:
+			continue
+		}
+		if p.Issue != "" && half == "" {
 			// Read as the agent that proposed: the server has no sight of its own.
 			if issue, err := d.Tracker.Issue(p.Agent, p.Issue); err == nil {
 				if field := moved(p, issue); field != "" {
@@ -170,7 +221,7 @@ func (d *Desk) Waiting(token, workspace string) (Inbox, error) {
 		inbox.Proposals = append(inbox.Proposals, Waiting{
 			ID: pending.ChangeID, Agent: p.AgentName, Kind: p.Kind, Project: p.Project, Issue: p.Issue,
 			IssueTitle: p.IssueName, Blocker: p.Blocker, BlockerTitle: p.BlockerIs, Changes: p.Changes(),
-			Reason: p.Reason, ProposedAt: pending.CreatedAt, ExpiresAt: pending.ExpiresAt,
+			Reason: p.Reason, ProposedAt: pending.CreatedAt, ExpiresAt: pending.ExpiresAt, Unfinished: half,
 		})
 	}
 	return inbox, nil
@@ -188,13 +239,7 @@ const (
 // number of approvals and rejections at once, one gets it. No token comes of it: the
 // hash kept is of random text that is thrown away.
 func (d *Desk) claim(pending domain.PendingChange, mark string) (bool, error) {
-	now := d.Clock()
-	taken, err := d.State.Approve(pending.ChangeID, domain.HashToken(domain.Random(32), pending.Fingerprint), now, mark)
-	if err != nil || !taken {
-		return false, err
-	}
-	_, err = d.State.MarkUsed(pending.ChangeID, now)
-	return true, err
+	return d.State.Approve(pending.ChangeID, domain.HashToken(domain.Random(32), pending.Fingerprint), d.Clock(), mark)
 }
 
 // unfinished reports a proposal that was taken for this kind of decision, by anyone,
@@ -211,7 +256,8 @@ func (d *Desk) close(pending domain.PendingChange, who string, verdict domain.Ve
 	if err != nil || !claimed {
 		return err
 	}
-	return d.settle(pending, who, verdict)
+	_, err = d.settle(pending, who, verdict)
+	return err
 }
 
 // find is a proposal of this workspace, whatever its standing.
@@ -239,7 +285,14 @@ func (d *Desk) find(team ports.Team, id string) (domain.PendingChange, domain.Pr
 	return *pending, p, nil
 }
 
-func decided(status string, verdict domain.Verdict) error {
+func decided(pending domain.PendingChange, status string, verdict domain.Verdict) error {
+	switch {
+	case unfinished(pending, toApprove):
+		return refusal("conflict", "", "This was approved, and the write did not finish. Approve it again to finish it. "+
+			"It cannot be rejected now, because it may have been written.")
+	case unfinished(pending, toReject):
+		return refusal("conflict", "", "This was rejected, and the rejection did not finish. Reject it again with a note.")
+	}
 	said := map[string]string{
 		domain.ProposalApplied:  "This was already approved",
 		domain.ProposalRejected: "This was already rejected",
@@ -273,6 +326,9 @@ func (d *Desk) Approve(token, workspace, id string) (domain.Verdict, error) {
 	if err := mayDecide(team); err != nil {
 		return none, err
 	}
+	if err := d.switchedOff(true); err != nil {
+		return none, err
+	}
 	pending, p, err := d.find(team, id)
 	if err != nil {
 		return none, err
@@ -286,16 +342,13 @@ func (d *Desk) Approve(token, workspace, id string) (domain.Verdict, error) {
 			return none, err
 		}
 		if !claimed {
-			return none, decided(domain.ProposalApplying, verdict)
+			return none, decided(domain.PendingChange{}, domain.ProposalApplying, verdict)
 		}
 	case unfinished(pending, toApprove):
 		// An approval whose write never finished. Trying it again is safe: the tracker
 		// writes a proposal once, whatever it is sent.
-		if _, err := d.State.MarkUsed(id, d.Clock()); err != nil {
-			return none, err
-		}
 	default:
-		return none, decided(status, verdict)
+		return none, decided(pending, status, verdict)
 	}
 	if err := d.audit(pending, who, "approved", ""); err != nil {
 		return none, err
@@ -317,10 +370,7 @@ func (d *Desk) Approve(token, workspace, id string) (domain.Verdict, error) {
 	default:
 		verdict = domain.Verdict{Status: domain.ProposalFailed, By: team.Me.Name, Note: refused.Message}
 	}
-	if err := d.settle(pending, who, verdict); err != nil {
-		return none, err
-	}
-	return verdict, nil
+	return d.settle(pending, who, verdict)
 }
 
 // Reject closes one proposal, with the note that says why. The note is required: the
@@ -332,6 +382,9 @@ func (d *Desk) Reject(token, workspace, id, note string) (domain.Verdict, error)
 		return none, err
 	}
 	if err := mayDecide(team); err != nil {
+		return none, err
+	}
+	if err := d.switchedOff(false); err != nil {
 		return none, err
 	}
 	why, err := domain.Prose("the note", note, domain.MaxRejectionNote, false)
@@ -354,18 +407,12 @@ func (d *Desk) Reject(token, workspace, id, note string) (domain.Verdict, error)
 			return none, err
 		}
 		if !claimed {
-			return none, decided(domain.ProposalApplying, none)
+			return none, decided(domain.PendingChange{}, domain.ProposalApplying, none)
 		}
 	case unfinished(pending, toReject): // a rejection that never settled: nothing was written
-		if _, err := d.State.MarkUsed(id, d.Clock()); err != nil {
-			return none, err
-		}
 	default:
-		return none, decided(status, standing)
+		return none, decided(pending, status, standing)
 	}
 	verdict := domain.Verdict{Status: domain.ProposalRejected, By: team.Me.Name, Note: why}
-	if err := d.settle(pending, who, verdict); err != nil {
-		return none, err
-	}
-	return verdict, nil
+	return d.settle(pending, who, verdict)
 }

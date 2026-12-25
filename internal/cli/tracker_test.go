@@ -2,6 +2,7 @@ package cli
 
 import (
 	"io"
+	"net"
 	"os"
 	"path/filepath"
 	"strings"
@@ -103,5 +104,39 @@ search_cursor_minutes = 10
 	app, said = trackerApp(map[string]string{})
 	if code := app.Run([]string{"approvals"}); code != exitError || !strings.Contains(said.String(), "TICKET_MCP_BACKEND=tracker") {
 		t.Errorf("approvals on a ticket server: exit %d, said %q", code, said)
+	}
+
+	// A state store is one kind of server's. The tracker server above marked its own, and
+	// a ticket server pointed at it does not start.
+	ticket := map[string]string{"TICKET_MCP_STATE": complete["TICKET_MCP_STATE"], "TICKET_MCP_USER": "alice"}
+	for _, command := range [][]string{{"serve"}, {"mode", "paused"}} {
+		app, said = trackerApp(ticket)
+		if code := app.Run(command); code != exitError || !strings.Contains(said.String(), "belongs to a tracker server") {
+			t.Errorf("a ticket server's %v on a tracker server's state: exit %d, said %q", command, code, said)
+		}
+	}
+	// Nor does a tracker server start on a store a ticket server has written to.
+	used := filepath.Join(dir, "tickets.sqlite")
+	app, said = trackerApp(map[string]string{"TICKET_MCP_STATE": used})
+	if code := app.Run([]string{"mode", "read-only"}); code != exitOK {
+		t.Fatalf("a ticket server's operator: exit %d, said %q", code, said)
+	}
+	// The port is taken, so that approvals stops here even if it gets as far as listening.
+	taken, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = taken.Close() }()
+	_, port, _ := net.SplitHostPort(taken.Addr().String())
+	for _, command := range [][]string{{"serve"}, {"approvals", "--port", port}} {
+		app, said = trackerApp(with(map[string]string{"TICKET_MCP_STATE": used}))
+		if code := app.Run(command); code != exitError || !strings.Contains(said.String(), "already holds a ticket server's records") {
+			t.Errorf("a tracker server's %v on a ticket server's state: exit %d, said %q", command, code, said)
+		}
+	}
+	// Its own store it opens again.
+	app, said = trackerApp(complete)
+	if code := app.Run([]string{"serve"}); code != exitOK {
+		t.Errorf("a tracker server on its own state, again: exit %d, said %q", code, said)
 	}
 }

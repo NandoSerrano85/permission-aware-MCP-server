@@ -553,6 +553,117 @@ func TestAnApprovalWhoseWriteDidNotFinishCanBeTriedAgainAndIsWrittenOnce(t *test
 	}
 }
 
+// A decision cut off half way must not drop out of sight: nobody would know to finish it,
+// and the agent would be told "applying" until the proposal expired.
+func TestADecisionCutOffHalfWayStaysWhereApproversSeeItUntilItIsFinished(t *testing.T) {
+	d := newDesk(t)
+	listed := func(people *service.Desk) []service.Waiting {
+		t.Helper()
+		inbox, err := people.Waiting(d.ana, "team")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return inbox.Proposals
+	}
+	// The tracker goes away before the write.
+	id := d.propose("builder", service.Proposed{Kind: "update", Issue: str(d.two), Priority: str("low")})
+	people := &service.Desk{State: d.state, Clock: d.clock, Tracker: &flaky{Tracker: d.tracker, failApply: 1}}
+	if _, err := people.Approve(d.ana, "team", id); err == nil {
+		t.Fatal("a write that did not happen was reported as done")
+	}
+	if got := listed(people); len(got) != 1 || got[0].ID != id || got[0].Unfinished != "approval" {
+		t.Fatalf("an approval that did not finish is listed as %+v", got)
+	}
+	// It is rejected by nobody, and the refusal says what to do instead.
+	_, err := people.Reject(d.ana, "team", id, "No.")
+	if said := deskRefused(t, err, "conflict").Message; !strings.Contains(said, "Approve it again") {
+		t.Errorf("said %q", said)
+	}
+	if v, err := people.Approve(d.ana, "team", id); err != nil || v.Status != domain.ProposalApplied || v.At != d.now {
+		t.Fatalf("%+v %v", v, err)
+	}
+	if got := listed(people); len(got) != 0 {
+		t.Fatalf("a finished approval is still listed: %+v", got)
+	}
+
+	// The write happens and its answer is lost. The issue now reads as the proposal made
+	// it, which is no reason to call the proposal void: the tracker knows it was written.
+	second := d.propose("builder", service.Proposed{Kind: "close", Issue: str(d.one)})
+	people.Tracker = &flaky{Tracker: d.tracker, loseAnswer: 1}
+	if _, err := people.Approve(d.ana, "team", second); err == nil {
+		t.Fatal("a lost answer was reported as done")
+	}
+	if got := listed(people); len(got) != 1 || got[0].Unfinished != "approval" {
+		t.Fatalf("an approval whose answer was lost is listed as %+v", got)
+	}
+	if got := d.standing("builder", second); got != domain.ProposalApplying {
+		t.Fatalf("stands as %s", got)
+	}
+	if v, err := people.Approve(d.ana, "team", second); err != nil || v.Status != domain.ProposalApplied {
+		t.Fatalf("%+v %v", v, err)
+	}
+	if d.tracker.Applies != 2 {
+		t.Errorf("written %d times, want 2", d.tracker.Applies)
+	}
+
+	// A rejection the server stopped in the middle of: taken, never settled.
+	third := d.propose("builder", service.Proposed{Kind: "update", Issue: str(d.two), Priority: str("high")})
+	if taken, err := d.state.Approve(third, "h", d.now, "reject:person:Ana"); err != nil || !taken {
+		t.Fatal(taken, err)
+	}
+	if got := listed(people); len(got) != 1 || got[0].ID != third || got[0].Unfinished != "rejection" {
+		t.Fatalf("a rejection that did not finish is listed as %+v", got)
+	}
+	_, err = people.Approve(d.ana, "team", third)
+	deskRefused(t, err, "conflict")
+	if v, err := people.Reject(d.ana, "team", third, "Not now."); err != nil || v.Status != domain.ProposalRejected {
+		t.Fatalf("%+v %v", v, err)
+	}
+	if got := listed(people); len(got) != 0 || d.tracker.Applies != 2 {
+		t.Fatalf("listed %+v, written %d times", got, d.tracker.Applies)
+	}
+}
+
+// The operator's switch stops people's approvals as it stops agents' tools: a paused
+// server writes nothing, whoever asks.
+func TestAPausedServerDecidesNothingAndAReadOnlyOneApprovesNothing(t *testing.T) {
+	d := newDesk(t)
+	id := d.propose("builder", service.Proposed{Kind: "close", Issue: str(d.two)})
+	people := d.people()
+	if _, err := d.state.SetMode("paused"); err != nil {
+		t.Fatal(err)
+	}
+	_, err := people.Approve(d.ana, "team", id)
+	deskRefused(t, err, "paused")
+	_, err = people.Reject(d.ana, "team", id, "No.")
+	deskRefused(t, err, "paused")
+	_, err = people.Waiting(d.ana, "team")
+	deskRefused(t, err, "paused")
+
+	if _, err := d.state.SetMode("read-only"); err != nil {
+		t.Fatal(err)
+	}
+	_, err = people.Approve(d.ana, "team", id)
+	deskRefused(t, err, "paused")
+	if _, err := d.state.SetMode("normal"); err != nil {
+		t.Fatal(err)
+	}
+	// The deployment's own switch, whatever the store says.
+	people.ReadOnly = true
+	_, err = people.Approve(d.ana, "team", id)
+	deskRefused(t, err, "paused")
+	if d.tracker.Applies != 0 || d.standing("builder", id) != domain.ProposalWaiting {
+		t.Fatalf("written %d times, stands as %s", d.tracker.Applies, d.standing("builder", id))
+	}
+	// Nothing is written by a rejection, so a read-only server takes one.
+	if inbox, err := people.Waiting(d.ana, "team"); err != nil || len(inbox.Proposals) != 1 {
+		t.Fatalf("%+v %v", inbox, err)
+	}
+	if v, err := people.Reject(d.ana, "team", id, "Not while we are read-only."); err != nil || v.Status != domain.ProposalRejected {
+		t.Fatalf("%+v %v", v, err)
+	}
+}
+
 // flaky fails the next Apply before it is written, or loses its answer after.
 type flaky struct {
 	*faketracker.Tracker
