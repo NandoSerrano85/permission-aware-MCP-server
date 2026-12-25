@@ -9,7 +9,7 @@ It exposes four tools over a ticketing system (ServiceNow, Jira Service Manageme
 ## Read this first: what is real here
 
 - **It is a demonstration, not a product.** Do not point it at a production ticketing system.
-- **No adapter has been run against a live system.** The ServiceNow, Jira Service Management and Zendesk adapters were written from each vendor's REST reference and tested against stand-ins. For ServiceNow, `make live-check` is there for you to run against your own developer instance.
+- **No adapter has been run against a live system.** The ServiceNow, Jira Service Management and Zendesk adapters were written from each vendor's REST reference and tested against stand-ins. `make live-check` is there for you to run against your own developer instance or test site.
 - **The "agent" in the tests is a script, not a model.** That is deliberate: the scripted agent does whatever the ticket text tells it to, which is the worst case a real model can reach. No model has been connected in these tests.
 - **All tickets in the repository are synthetic.** One of them contains a prompt-injection attempt on purpose.
 - **Identity is a configured user name.** There is no sign-in. The full OAuth on-behalf-of flow is described under "Scaling plan" and is not built.
@@ -150,8 +150,26 @@ export JIRA_API_TOKEN=...
 ```bash
 export TICKET_MCP_BACKEND=zendesk
 export ZENDESK_URL=...               # https://<account>.zendesk.com
-export ZENDESK_OAUTH_TOKEN=...       # scopes: read, tickets:write
+export ZENDESK_CLIENT_ID=...         # an OAuth client of the "confidential" kind
+export ZENDESK_CLIENT_SECRET=...
 ```
+
+**Signing in.** Zendesk's new access tokens expire, so give the server an OAuth client
+and it fetches its own with `client_credentials`, asking for `read tickets:write`. The
+token acts as the client's agent, or as the admin who made the client, so pick the one
+with the least rights your account offers. `ZENDESK_OAUTH_TOKEN` takes a token you
+already hold instead; when it ends, restart with a new one.
+
+An Atlassian API token **with scopes** works only through `api.atlassian.com`: set
+`JIRA_CLOUD_ID` (from `https://<site>.atlassian.net/_edge/tenant_info`), which is then
+used in place of `JIRA_SITE_URL`. The classic scopes to ask for are `read:jira-work`,
+`write:jira-work`, `read:servicedesk-request` and `write:servicedesk-request`. Atlassian
+documents them for OAuth apps; whether a scoped token reaches the service desk API with
+them is not verified here.
+
+**Checking them.** `TICKET_MCP_BACKEND=jira make live-check` (or `zendesk`) reads from
+your site without writing, and for Jira says which of your states a ticket could take.
+Set `LIVE_CHECK_WORD` to a word in a ticket's title.
 
 The same scope file, approvals and audit log apply. What differs:
 
@@ -164,32 +182,34 @@ The same scope file, approvals and audit log apply. What differs:
 | Ticket changed since the preview | refused | refused | refused, and Zendesk refuses one changed during the write |
 | Knowledge search | article text | excerpt only | article text |
 
-At startup the server refuses a scope file naming a state or priority Zendesk does not
-have, or a Jira group that is not shaped like a project key: a risk rule for a misspelled
-state would otherwise never match. It asks neither system what exists, so Zendesk group
-names, Jira projects, statuses and priorities are yours to check. A wrong name in
-`assignment_groups` shows nothing (a Jira key that does not exist may fail every search);
-a wrong one in a risk rule leaves those changes needing one approval.
+**At startup** the server asks the system about what the scope file names, and refuses
+to start if a Jira project is missing, renamed or not a service desk, a Zendesk group
+does not exist, or a state or priority in the file is one no such project or account has.
+A risk rule for a misspelled state would otherwise never match. It also refuses to start
+when the system cannot be asked, so an outage there delays a restart. With several
+tenants, only the one whose system fails the check is left out, with a message saying so.
+A change made in Jira or Zendesk while the server runs is not noticed until the next
+start.
 
 Things to know before using either:
 
 - **Neither has been run against a real site.** The request and response shapes come from
-  the vendors' references. Try each tool on a test project first, and check there that a
-  work note is not visible to the customer.
+  the vendors' references. Run the live check, then try a change on a test project, and
+  look there to see that the work note is not visible to the customer.
 - **A Jira state change is two requests**, the note and then the transition. If the second
   fails, the note is on the ticket and the state is not changed; the commit says so.
+- **The preview refuses a transition it cannot make**: none to that status, one that
+  requires a field (the server fills none), or several, even if only one of them could
+  run. For several, name the one to take: `JIRA_TRANSITIONS="Done=Resolve this issue; Waiting=Hold"`. A rule in Jira that
+  is not a screen field (a validator) can still fail the transition at the commit.
 - **A Jira note is posted inside `{noformat}`**, so links, mentions and images in it stay
   text. A note containing `{noformat` is refused. For Zendesk the note is escaped and
   preformatted, and one containing `{{` or `{%` is refused, so no placeholder is filled
   in.
 - **If a note ever lands where the customer can read it**, the commit says so in capitals
   and the audit log records `mismatch`. Nothing can take it back.
-- **Jira projects must be service desk projects**, and when a status has several
-  transitions to it the server takes the first one Jira lists.
-- **Jira transitions that require a field** on their screen fail; the server fills none.
 - **One service account.** There is no per-user identity for these two. Give it only
-  what it needs. Atlassian's scoped API tokens, which use `api.atlassian.com`, are not
-  supported, and an expired token of either kind needs a restart with a new one.
+  what it needs.
 - **Search looks at the summary or subject only.** Zendesk matches the words as a
   phrase; Jira matches them by its own text rules. Neither pages past 1,000 tickets.
 
@@ -872,7 +892,7 @@ Checked by hand before publishing: the MCP Python SDK is at major version 2, whi
 
 ## What comes next
 
-1. Run `make live-check` against a developer instance, and try the Jira and Zendesk adapters on test sites; record what differs.
+1. Run `make live-check` against a ServiceNow developer instance, a Jira test project and a Zendesk trial; record what differs.
 2. Connect a model and measure how often it attempts the injected write, over at least 30 runs.
 3. Record the three-minute walkthrough: an agent resolving a ticket with one approval step.
 4. Check `SERVICENOW_AUTH=per-user` against a developer instance's JWT endpoint.

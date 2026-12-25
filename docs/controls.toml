@@ -513,3 +513,23 @@ evidence = [
   "tests/test_zendesk.py::test_a_public_comment_does_not_count_as_the_note",
   "tests/test_zendesk.py::test_the_server_refuses_a_scope_file_naming_what_zendesk_lacks",
 ]
+
+[[controls]]
+id = "C33"
+threat = "A mistake in the scope file or in a system's workflow weakens a rule or spends an approval, and a renewable credential leaks."
+control = "Jira and Zendesk are asked at startup about every project, group, state and priority the scope file names, and the server does not start if one is missing or they cannot be asked. A Jira transition that needs a field or is one of several is refused before approval. The Zendesk client secret goes only to the account's token address and into no error."
+owasp_mcp = ["MCP01", "MCP02"]
+owasp_asi = ["ASI03", "ASI09"]
+cosai = ["T2", "T4"]
+evidence = [
+  "tests/test_jira.py::test_the_server_asks_jira_about_what_the_scope_file_names",
+  "tests/test_jira.py::test_a_site_that_cannot_be_asked_stops_the_server",
+  "tests/test_jira.py::test_a_transition_that_needs_fields_is_refused_before_anyone_is_asked",
+  "tests/test_jira.py::test_several_transitions_to_one_status_need_one_to_be_named",
+  "tests/test_jira.py::test_a_transition_needing_fields_still_counts_as_a_choice",
+  "tests/test_tenancy.py::test_one_tenants_ticketing_system_does_not_keep_the_others_down",
+  "tests/test_jira.py::test_a_state_the_user_may_not_set_is_refused_without_asking_jira",
+  "tests/test_zendesk.py::test_a_group_zendesk_does_not_have_stops_the_server",
+  "tests/test_zendesk.py::test_no_token_is_a_backend_error_that_names_no_secret",
+  "tests/test_zendesk.py::test_an_approved_change_is_written_once_when_the_token_has_ended",
+]

@@ -28,6 +28,10 @@
         "JIRA_SITE_URL": "${user_config.jira_site_url}",
         "JIRA_EMAIL": "${user_config.jira_email}",
         "JIRA_API_TOKEN": "${user_config.jira_api_token}",
+        "JIRA_CLOUD_ID": "${user_config.jira_cloud_id}",
+        "JIRA_TRANSITIONS": "${user_config.jira_transitions}",
+        "ZENDESK_CLIENT_ID": "${user_config.zendesk_client_id}",
+        "ZENDESK_CLIENT_SECRET": "${user_config.zendesk_client_secret}",
         "ZENDESK_URL": "${user_config.zendesk_url}",
         "ZENDESK_OAUTH_TOKEN": "${user_config.zendesk_oauth_token}"
       }
@@ -50,6 +54,10 @@
     "jira_site_url": { "type": "string", "title": "Jira site address", "required": false, "default": "" },
     "jira_email": { "type": "string", "title": "Jira email", "required": false, "default": "" },
     "jira_api_token": { "type": "string", "title": "Jira API token", "sensitive": true, "required": false, "default": "" },
+    "jira_cloud_id": { "type": "string", "title": "Jira cloud id (token with scopes)", "required": false, "default": "" },
+    "jira_transitions": { "type": "string", "title": "Jira transitions (Status=Name; ...)", "required": false, "default": "" },
+    "zendesk_client_id": { "type": "string", "title": "Zendesk OAuth client id", "required": false, "default": "" },
+    "zendesk_client_secret": { "type": "string", "title": "Zendesk OAuth client secret", "sensitive": true, "required": false, "default": "" },
     "zendesk_url": { "type": "string", "title": "Zendesk address", "required": false, "default": "" },
     "zendesk_oauth_token": { "type": "string", "title": "Zendesk OAuth token", "sensitive": true, "required": false, "default": "" }
   },

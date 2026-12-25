@@ -499,6 +499,10 @@ class TicketService:
         reason = self._engine.check_change(self._user, change, ticket)
         if reason:
             raise self._deny("update_ticket", arguments, f"not permitted: {reason}", reason)
+        # Only for a change that is allowed: a refusal must not say what the system would do.
+        self._guarded(
+            "update_ticket", arguments, lambda: self._backend.check_change(ticket, change)
+        )
         now = self._clock()
         risk = classify(self._policy.approvals, ticket, change)
         needed = approvals_needed(self._policy.approvals, risk)

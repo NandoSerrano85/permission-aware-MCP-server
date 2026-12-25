@@ -17,24 +17,47 @@ the re-read says which half is missing.
 from __future__ import annotations
 
 import re
-from collections.abc import Sequence
+from collections.abc import Collection, Mapping, Sequence
 from dataclasses import replace
 from typing import Any
 
 import httpx
 
 from ticketmcp.adapters.http import HttpBackend, parsed, search_words, site_base
-from ticketmcp.domain.models import AfterWrite, Article, Change, Ticket
+from ticketmcp.domain.models import AfterWrite, Article, Change, Site, Ticket
 from ticketmcp.domain.sanitize import InvalidInput, visible
-from ticketmcp.ports import BackendError, HalfWrittenError, RateLimitedError
+from ticketmcp.ports import BackendError, ChangeRefusedError, HalfWrittenError, RateLimitedError
 
 _KEY = re.compile(r"[A-Z][A-Z0-9_]{1,9}-[1-9][0-9]{0,9}")
 _PROJECT = re.compile(r"[A-Z][A-Z0-9_]{1,9}")
+_CLOUD_ID = re.compile(r"[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}")
+_GATEWAY = "https://api.atlassian.com/ex/jira/"  # where a token with scopes is accepted
+
+
+def _shown(name: str) -> str:
+    return visible(name)[:NAME_LENGTH]
+
+
 _SUMMARY_FIELDS = "summary,status,priority,project,updated"
 _TICKET_FIELDS = f"{_SUMMARY_FIELDS},description"
 PAGE = 100
+NAME_LENGTH = 80  # how much of a transition's or field's name an error repeats
 MAX_SEARCH_RESULTS = 1000  # how far a search can be paged
 MAX_COMMENT_PAGES = 50
+
+
+def parse_transitions(text: str) -> dict[str, str]:
+    """``JIRA_TRANSITIONS``: ``Status=Transition name`` pairs, separated by ``;``."""
+    chosen: dict[str, str] = {}
+    for pair in filter(None, (part.strip() for part in text.split(";"))):
+        status, _, name = (part.strip() for part in pair.partition("="))
+        if not status or not name or status.casefold() in chosen:
+            raise BackendError(
+                "JIRA_TRANSITIONS must be Status=Transition pairs separated by ';', "
+                "each status once"
+            )
+        chosen[status.casefold()] = name
+    return chosen
 
 
 class JiraBackend(HttpBackend):
@@ -54,10 +77,21 @@ class JiraBackend(HttpBackend):
         api_token: str,
         transport: httpx.BaseTransport | None = None,
         timeout: float = 15.0,
+        cloud_id: str = "",
+        transitions: Mapping[str, str] | None = None,
     ) -> None:
-        base = site_base(
-            site_url, (".atlassian.net",), "JIRA_SITE_URL must be an https atlassian.net address"
-        )
+        if not cloud_id:
+            base = site_base(
+                site_url,
+                (".atlassian.net",),
+                "JIRA_SITE_URL must be an https atlassian.net address",
+            )
+        elif _CLOUD_ID.fullmatch(cloud_id):
+            base = _GATEWAY + cloud_id
+        else:
+            raise BackendError("JIRA_CLOUD_ID must be the site's cloud id")
+        # Which transition to take where several lead to one status.
+        self._transitions = dict(transitions or {})
         if not email or not api_token:
             raise BackendError("JIRA_EMAIL and JIRA_API_TOKEN must both be set")
         super().__init__(
@@ -128,6 +162,9 @@ class JiraBackend(HttpBackend):
             token = parsed(lambda p: "" if p.get("isLast") else p.get("nextPageToken") or "", page)
             if len(found) >= wanted or not token or not issues:
                 break
+        else:
+            # A shorter list would read as the end of the results.
+            raise BackendError("the ticket search came back in too many short pages")
         return [self._ticket(issue) for issue in found[offset:wanted]]
 
     def get_ticket(self, number: str) -> Ticket | None:
@@ -139,6 +176,42 @@ class JiraBackend(HttpBackend):
             missing_is_none=True,
         )
         return None if issue is None else self._ticket(issue)
+
+    def describe_site(self, groups: Collection[str], *, priorities: bool) -> Site:
+        """What the site has of what a scope file names, for the check at start."""
+        bad: dict[str, str] = {}
+        states: set[str] | None = None  # until one project can be asked
+        for key in sorted(groups):
+            if not _PROJECT.fullmatch(key):
+                continue
+            project = self._call(
+                "project", "GET", f"/rest/api/2/project/{key}", missing_is_none=True
+            )
+            if project is None:
+                bad[key] = "is not a project, or the account cannot see it"
+                continue
+            now, kind = parsed(lambda p: (str(p["key"]), str(p["projectTypeKey"])), project)
+            if now != key:
+                bad[key] = f"is now the project {visible(now)}"
+            elif kind != "service_desk":
+                bad[key] = "is not a service desk project"
+            else:
+                listed = self._call("statuses", "GET", f"/rest/api/2/project/{key}/statuses")
+                states = set() if states is None else states
+                states.update(
+                    parsed(
+                        lambda types: {
+                            str(s["name"]).casefold() for t in types for s in t["statuses"]
+                        },
+                        listed,
+                    )
+                )
+        names = None
+        if priorities:
+            # Deprecated, but its replacement asks for the right to administer Jira.
+            rows = self._call("priorities", "GET", "/rest/api/2/priority")
+            names = parsed(lambda r: frozenset(str(p["name"]).casefold() for p in r), rows)
+        return Site(None if states is None else frozenset(states), names, bad)
 
     def search_knowledge(self, text: str, limit: int) -> list[Article]:
         words = search_words(text)
@@ -164,19 +237,56 @@ class JiraBackend(HttpBackend):
         )
 
     def _transition_to(self, ticket: Ticket, state: str) -> str:
-        listed = self._call("transitions", "GET", f"/rest/api/2/issue/{ticket.sys_id}/transitions")
+        """The transition that takes this ticket to ``state``, if there is no choice to
+        make and nothing to fill in."""
+        listed = self._call(
+            "transitions",
+            "GET",
+            f"/rest/api/2/issue/{ticket.sys_id}/transitions",
+            params={"expand": "transitions.fields"},
+        )
+
+        def required(row: dict[str, Any]) -> list[str]:
+            return [
+                str(field.get("name") or key)
+                for key, field in (row.get("fields") or {}).items()
+                if field.get("required") and not field.get("hasDefaultValue")
+            ]
+
         matches = parsed(
             lambda found: [
-                str(row["id"])
+                (str(row["id"]), str(row.get("name") or ""), required(row))
                 for row in found["transitions"]
                 if str(row["to"]["name"]).casefold() == state.casefold()
                 and row.get("isAvailable", True)
             ],
             listed,
         )
+        chosen = self._transitions.get(state.casefold())
+        if chosen is not None:
+            matches = [m for m in matches if m[1].casefold() == chosen.casefold()]
+        to = f"to '{visible(state)}'"
         if not matches:
-            raise BackendError(f"this ticket has no transition to '{visible(state)}' now")
-        return matches[0]
+            raise ChangeRefusedError(f"this ticket has no transition {to} now")
+        # The approver sees only the status, so which transition runs must not be a
+        # choice made here: one needing fields counts too.
+        if len(matches) > 1:
+            names = ", ".join(sorted(_shown(name) for _, name, _ in matches))
+            raise ChangeRefusedError(
+                f"several transitions lead {to} ({names}); whoever runs this server must "
+                "name one in JIRA_TRANSITIONS"
+            )
+        transition, _, fields = matches[0]
+        if fields:
+            raise ChangeRefusedError(
+                f"the transition {to} needs fields this server does not fill: "
+                f"{', '.join(sorted(_shown(f) for f in fields))}. Make this change in Jira."
+            )
+        return transition
+
+    def check_change(self, ticket: Ticket, change: Change) -> None:
+        if change.state is not None and change.state.casefold() != ticket.state.casefold():
+            self._transition_to(ticket, change.state)
 
     def update_ticket(self, ticket: Ticket, change: Change) -> Ticket:
         transition = None

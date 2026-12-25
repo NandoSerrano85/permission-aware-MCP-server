@@ -609,6 +609,38 @@ def test_serve_runs_every_tenant(environment: None, monkeypatch: pytest.MonkeyPa
     assert _serve(monkeypatch, where) == [200]
 
 
+def _without_ticketing(monkeypatch: pytest.MonkeyPatch, *tenants: str) -> None:
+    """These tenants' ticketing systems cannot be asked about their scope files."""
+    real = cli._backend
+
+    def backend(policy: Any, users: Any, env: Any = None, transport: Any = None) -> Any:
+        if any(env["TICKET_MCP_SCOPES"].endswith(f"{tenant}.toml") for tenant in tenants):
+            raise cli.SiteError("could not check the scope file against Zendesk")
+        return real(policy, users, env, transport)
+
+    monkeypatch.setattr(cli, "_backend", backend)
+
+
+@needs_postgres
+def test_one_tenants_ticketing_system_does_not_keep_the_others_down(
+    environment: None, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _without_ticketing(monkeypatch, "globex")
+    where = "/.well-known/oauth-protected-resource/t/{}/mcp"
+    assert _serve(monkeypatch, where.format("acme")) == [200]
+    assert _serve(monkeypatch, where.format("globex")) == [404]
+    assert "tenant globex is NOT being served" in capsys.readouterr().err
+
+
+@needs_postgres
+def test_a_server_with_no_tenant_to_serve_does_not_start(
+    environment: None, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _without_ticketing(monkeypatch, *TENANTS)
+    assert main(["serve", "--http"]) == 2
+    assert "no tenant could be served" in capsys.readouterr().err
+
+
 def test_serve_without_tenants_is_the_single_server_it_was(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:

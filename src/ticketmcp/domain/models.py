@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from collections.abc import Mapping
+from dataclasses import dataclass, field
 
 READ_TOOLS: tuple[str, ...] = ("search_tickets", "get_ticket", "search_knowledge")
 WRITE_TOOL = "update_ticket"
@@ -75,6 +76,19 @@ class PendingChange:
     # must approve it. Changes stored before risk existed are normal, needing one.
     risk: str = "normal"
     approvals_needed: int = 1
+
+
+@dataclass(frozen=True, slots=True)
+class Site:
+    """What a live ticketing system says about what a scope file can name.
+
+    ``None`` means nothing to check against. State and priority names are case-folded.
+    ``bad_groups`` maps a group the scope file names to why it cannot be used.
+    """
+
+    states: frozenset[str] | None = None
+    priorities: frozenset[str] | None = None
+    bad_groups: Mapping[str, str] = field(default_factory=dict)
 
 
 @dataclass(frozen=True, slots=True)

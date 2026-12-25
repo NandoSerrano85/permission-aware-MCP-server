@@ -43,6 +43,9 @@ class FakeBackend:
     def ticket_number(self, text: str) -> str:
         return sanitize.ticket_number(text)
 
+    def check_change(self, ticket: Ticket, change: Change) -> None:
+        """Any change can be made."""
+
     def check_note(self, note: str) -> None:
         """Any note can be held."""
 

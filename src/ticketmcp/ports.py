@@ -38,6 +38,10 @@ class RateLimitedError(BackendError):
         )
 
 
+class ChangeRefusedError(BackendError):
+    """The system was asked, and this change cannot be made to this ticket as it is."""
+
+
 class HalfWrittenError(BackendError):
     """Part of a change was written, then the system turned the rest away for coming too
     fast. The message says which part, and ``retry_after`` how long to hold off."""
@@ -67,6 +71,11 @@ class TicketBackend(Protocol):
 
     def check_note(self, note: str) -> None:
         """Raise ``InvalidInput`` for a note this system cannot store as it reads."""
+        ...
+
+    def check_change(self, ticket: Ticket, change: Change) -> None:
+        """Raise ``BackendError`` for a change this ticket cannot take as it stands, so it
+        is refused before anyone is asked to approve it. Writes nothing."""
         ...
 
     def search_tickets(
