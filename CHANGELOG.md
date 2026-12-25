@@ -51,6 +51,7 @@ change what tools return.
   messages and HTTP requests with the same replies (`make go-check`). One setting is its
   own: `TICKET_MCP_MAX_MESSAGE_BYTES`, the longest message it reads, 4 MiB unless set and
   at least 65536. The Python server has no limit over stdio, and 4 MiB over HTTP.
+  The README lists what it lacks, its limits in remote mode and what it logs.
 
 - Three eval cases, and invisible characters in two sample records, so that a server which
   returns ticket or article text uncleaned no longer passes the eval.

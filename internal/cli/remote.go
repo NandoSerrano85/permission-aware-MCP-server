@@ -119,20 +119,31 @@ func (a *App) serveHTTP(options map[string]string) error {
 	}
 	server := remote.NewServer(handler)
 	server.ErrorLog = slog.NewLogLogger(log.Handler(), slog.LevelWarn)
+	log.Info("serving", "address", listener.Addr().String(), "public_url", config.PublicURL)
+	return serveUntil(stopping, server, listener, stopWithin, func() {
+		stop() // a second signal ends it at once
+		log.Info("stopping once the requests under way are answered")
+		handler.Close()
+	})
+}
+
+// serveUntil serves until stopping is done. Then it calls release, which ends what would
+// never end by itself, and gives the requests under way no longer than within to be
+// answered. Those that take longer are cut off, and it says so.
+func serveUntil(stopping context.Context, server *http.Server, listener net.Listener, within time.Duration, release func()) error {
 	failed := make(chan error, 1)
 	go func() { failed <- server.Serve(listener) }()
-	log.Info("serving", "address", listener.Addr().String(), "public_url", config.PublicURL)
 	select {
 	case err := <-failed:
 		return err
 	case <-stopping.Done():
 	}
-	stop() // a second signal ends it at once
-	log.Info("stopping once the requests under way are answered")
-	handler.Close()
-	limit, cancel := context.WithTimeout(context.Background(), stopWithin)
+	release()
+	limit, cancel := context.WithTimeout(context.Background(), within)
 	defer cancel()
 	if err := server.Shutdown(limit); err != nil {
+		_ = server.Close()
+		<-failed
 		return problem("stopped with requests still under way: %v", err)
 	}
 	if err := <-failed; !errors.Is(err, http.ErrServerClosed) {

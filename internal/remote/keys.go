@@ -32,6 +32,13 @@ var client = &http.Client{
 	CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 }
 
+// Key is a public key as its issuer published it.
+type Key struct {
+	Public any
+	// Algorithm is the only one the key is for, when its issuer says (RFC 7517, section 4.4).
+	Algorithm string
+}
+
 // Keys are the keys an issuer publishes, fetched when needed.
 type Keys struct {
 	url string
@@ -40,7 +47,7 @@ type Keys struct {
 	fetching sync.Mutex // held while fetching, so that tokens that need the same keys wait for one fetch
 
 	mu      sync.Mutex // guards what follows; never held while fetching
-	keys    map[string]any
+	keys    map[string]Key
 	fetched time.Time // when they came
 	tried   time.Time // when they were last asked for
 	failure error     // what came of that
@@ -50,7 +57,7 @@ type Keys struct {
 func NewKeys(url string, now func() time.Time) *Keys { return &Keys{url: url, now: now} }
 
 // look returns the key if it is at hand, and otherwise whether to fetch.
-func (k *Keys) look(kid string) (key any, fetch bool, err error) {
+func (k *Keys) look(kid string) (key Key, fetch bool, err error) {
 	k.mu.Lock()
 	defer k.mu.Unlock()
 	now := k.now()
@@ -62,15 +69,15 @@ func (k *Keys) look(kid string) (key any, fetch bool, err error) {
 	}
 	switch waited := now.Sub(k.tried); {
 	case k.failure != nil && waited < fetchFailed:
-		return nil, false, k.failure
+		return Key{}, false, k.failure
 	case k.failure == nil && current && waited < fetchAgain:
-		return nil, false, errors.New("the issuer has no such key")
+		return Key{}, false, errors.New("the issuer has no such key")
 	}
-	return nil, true, nil
+	return Key{}, true, nil
 }
 
 // Find returns the public key with this id.
-func (k *Keys) Find(kid string) (any, error) {
+func (k *Keys) Find(kid string) (Key, error) {
 	key, fetch, err := k.look(kid)
 	if !fetch {
 		return key, err
@@ -89,15 +96,15 @@ func (k *Keys) Find(kid string) (any, error) {
 	}
 	k.mu.Unlock()
 	if err != nil {
-		return nil, err
+		return Key{}, err
 	}
 	if key, found := keys[kid]; found {
 		return key, nil
 	}
-	return nil, errors.New("the issuer has no such key")
+	return Key{}, errors.New("the issuer has no such key")
 }
 
-func fetchKeys(url string) (map[string]any, error) {
+func fetchKeys(url string) (map[string]Key, error) {
 	response, err := client.Get(url)
 	if err != nil {
 		return nil, fmt.Errorf("cannot fetch the issuer's keys: %w", err)
@@ -119,7 +126,7 @@ func fetchKeys(url string) (map[string]any, error) {
 	if err := json.Unmarshal(body, &set); err != nil {
 		return nil, errors.New("the issuer's keys are not a JSON key set")
 	}
-	keys := map[string]any{}
+	keys := map[string]Key{}
 	for _, raw := range set.Keys {
 		var key jose.JSONWebKey
 		// One of a kind that is not known here does not spoil the others.
@@ -130,7 +137,7 @@ func fetchKeys(url string) (map[string]any, error) {
 			continue
 		}
 		if _, twice := keys[key.KeyID]; !twice { // the first of an id counts, as in Python
-			keys[key.KeyID] = key.Key
+			keys[key.KeyID] = Key{Public: key.Key, Algorithm: key.Algorithm}
 		}
 	}
 	if len(keys) == 0 {

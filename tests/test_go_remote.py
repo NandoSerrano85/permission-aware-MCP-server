@@ -814,18 +814,74 @@ def test_unsafe_settings_stop_both_servers_with_the_same_words(
     assert said[0][0] == 2
 
 
-@pytest.mark.parametrize(
-    "name",
-    [
-        "TICKET_MCP_APPROVAL_CLIENT_ID",
-        "TICKET_MCP_APPROVAL_CONNECT_ORIGINS",
-        "TICKET_MCP_TENANTS",
-        "TICKET_MCP_TENANT",
-        "TICKET_MCP_CIBA_CLIENT_ID",
-        "SLACK_BOT_TOKEN",
-        "TICKET_MCP_CEDAR_POLICIES",
-    ],
-)
+# Every setting the Python server reads is in one of these three. The Go server serves
+# with these:
+SERVED = {
+    "TICKET_MCP_PUBLIC_URL",
+    "TICKET_MCP_ISSUER",
+    "TICKET_MCP_JWKS_URL",
+    "TICKET_MCP_ALGORITHMS",
+    "TICKET_MCP_ALLOWED_ORIGINS",
+    "TICKET_MCP_SCOPES",
+    "TICKET_MCP_STATE",
+    "TICKET_MCP_STATE_URL",
+    "TICKET_MCP_STATE_OWNER_URL",
+    "TICKET_MCP_STATE_SCHEMA",
+    "TICKET_MCP_TOOLS",
+    "TICKET_MCP_READ_ONLY",
+    "TICKET_MCP_USER",  # over stdio; refused in remote mode, as by the Python server
+}
+# It does not start with one of these, each of a part that it does not have yet:
+NOT_PORTED = [
+    "TICKET_MCP_APPROVAL_CLIENT_ID",
+    "TICKET_MCP_APPROVAL_CONNECT_ORIGINS",
+    "TICKET_MCP_TENANTS",
+    "TICKET_MCP_TENANT",
+    "TICKET_MCP_CIBA_CLIENT_ID",
+    "TICKET_MCP_CIBA_CLIENT_SECRET",
+    "TICKET_MCP_CIBA_SHOWS_DETAILS",
+    "SLACK_BOT_TOKEN",
+    "SLACK_SIGNING_SECRET",
+    "TICKET_MCP_SLACK_CHANNEL",
+    "TICKET_MCP_SLACK_TEAM_ID",
+    "TICKET_MCP_CEDAR_POLICIES",
+    "TICKET_MCP_POLICY_ENGINE",
+    "TICKET_MCP_TRACING",
+    "TICKET_MCP_BACKEND",
+]
+# And these are read only by a part that one of those above turns on, or by a command.
+READ_ONLY_BY = {
+    "TICKET_MCP_BACKEND": ("JIRA_", "ZENDESK_", "SERVICENOW_"),
+    "TICKET_MCP_TRACING": ("OTEL_SERVICE_NAME",),
+    "audit checkpoint": ("TICKET_MCP_AUDIT_SIGNING_KEY", "TICKET_MCP_AUDIT_LOG_NAME"),
+}
+
+
+def test_no_setting_of_the_python_server_is_unknown_to_the_go_server() -> None:
+    """A setting that was ignored would leave off a protection its operator asked for."""
+    setting = re.compile(r'"((?:TICKET_MCP|SLACK|OTEL|SERVICENOW|JIRA|ZENDESK)_[A-Z0-9_]+)"')
+    read: set[str] = set()
+    for path in (ROOT / "src/ticketmcp").rglob("*.py"):
+        read.update(setting.findall(path.read_text(encoding="utf-8")))
+    assert len(read) > 40
+    part_of_another = tuple(prefix for prefixes in READ_ONLY_BY.values() for prefix in prefixes)
+    assert not {
+        name for name in read - SERVED - set(NOT_PORTED) if not name.startswith(part_of_another)
+    }
+    for gate in READ_ONLY_BY:
+        assert gate in NOT_PORTED or gate == "audit checkpoint"
+    done = subprocess.run(
+        [*COMMANDS["go"], "audit", "checkpoint"],
+        capture_output=True,
+        encoding="utf-8",
+        timeout=WAIT_SECONDS,
+        check=False,
+    )
+    assert done.returncode == 2
+    assert "does not export or sign the log yet" in done.stderr
+
+
+@pytest.mark.parametrize("name", NOT_PORTED)
 def test_a_part_that_is_not_ported_yet_is_refused_not_ignored(
     name: str, tmp_path: Path, keys_url: str
 ) -> None:

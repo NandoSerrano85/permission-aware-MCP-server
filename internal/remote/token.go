@@ -30,7 +30,7 @@ func (t token) has(scope string) bool { return slices.Contains(t.scopes, scope) 
 type verifier struct {
 	issuer, audience string
 	algorithms       []jose.SignatureAlgorithm
-	find             func(kid string) (any, error)
+	find             func(kid string) (Key, error)
 	clock            service.Clock
 }
 
@@ -58,7 +58,11 @@ func (v verifier) verify(text string) (token, error) {
 	if err != nil {
 		return token{}, err
 	}
-	payload, err := signed.Verify(key)
+	if key.Algorithm != "" && key.Algorithm != header.Algorithm {
+		return token{}, errors.New("its key is for another algorithm")
+	}
+	// A key of another kind than the algorithm's, as an RSA key for ES256, verifies nothing.
+	payload, err := signed.Verify(key.Public)
 	if err != nil {
 		return token{}, errors.New("its signature is wrong")
 	}

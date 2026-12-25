@@ -20,10 +20,12 @@ import (
 	"io"
 	"log/slog"
 	"maps"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -168,6 +170,12 @@ func (l *logged) String() string {
 // extra added to it.
 func newRig(t *testing.T, extra string) *rig {
 	t.Helper()
+	return newRigWith(t, extra, func(*remote.Config) {})
+}
+
+// newRigWith is newRig with a change to how the server is set up.
+func newRigWith(t *testing.T, extra string, change func(*remote.Config)) *rig {
+	t.Helper()
 	text := string(must(os.ReadFile("../../config/scopes.toml")))
 	for name, subject := range users {
 		header := "[users." + name + "]\n"
@@ -183,6 +191,7 @@ func newRig(t *testing.T, extra string) *rig {
 	state := must(sqlite.Open(filepath.Join(t.TempDir(), "state.sqlite")))
 	t.Cleanup(func() { _ = state.Close() })
 	config := remote.Config{PublicURL: publicURL, Issuer: issuer, JWKSURL: newIssuer(t, public("k1", key)).URL}
+	change(&config)
 	logs := &logged{}
 	handler, err := remote.New(config, service.Config{
 		Backend: must(fake.New(samples.Tickets)), Policy: policy, State: state, Clock: now,
@@ -389,40 +398,42 @@ func TestABadTokenIsRefused(t *testing.T) {
 	r := newRig(t, "")
 	equal(t, r.post("tools/list", map[string]any{}, good, nil).status, 200)
 	for name, bad := range map[string]string{
-		"other audience":        signed(with(claims{"aud": "https://other.example.test/mcp"})),
-		"audience with a slash": signed(with(claims{"aud": publicURL + "/"})),
-		"no such audience":      signed(with(claims{"aud": []any{"https://other.example.test/mcp"}})),
-		"odd audience":          signed(with(claims{"aud": []any{publicURL, 5}})),
-		"audience of a number":  signed(with(claims{"aud": 5})),
-		"no audience":           signed(with(claims{"aud": nil})),
-		"empty audience":        signed(with(claims{"aud": ""})),
-		"other issuer":          signed(with(claims{"iss": "https://evil.example.test"})),
-		"issuer with a slash":   signed(with(claims{"iss": issuer + "/"})),
-		"issuer in a list":      signed(with(claims{"iss": []any{issuer}})),
-		"no issuer":             signed(with(claims{"iss": nil})),
-		"expired":               signed(with(claims{"exp": at - 3600})),
-		"just expired":          signed(with(claims{"exp": at - 2})),
-		"no expiry":             signed(with(claims{"exp": nil})),
-		"odd expiry":            signed(with(claims{"exp": "soon"})),
-		"expiry in a list":      signed(with(claims{"exp": []any{at + 300}})),
-		"not issued yet":        signed(with(claims{"iat": at + 300})),
-		"no time of issue":      signed(with(claims{"iat": nil})),
-		"not valid yet":         signed(with(claims{"nbf": at + 300})),
-		"odd id":                signed(with(claims{"jti": 5})),
-		"no subject":            signed(with(claims{"sub": nil})),
-		"empty subject":         signed(with(claims{"sub": ""})),
-		"subject of a number":   signed(with(claims{"sub": 7})),
-		"wrong key":             sign(with(nil), jose.RS256, "k1", otherKey),
-		"unknown key id":        sign(with(nil), jose.RS256, "k9", key),
-		"no key id":             sign(with(nil), jose.RS256, "", key),
-		"algorithm not allowed": sign(with(nil), jose.PS256, "k1", key),
-		"other kind of key":     sign(with(nil), jose.ES256, "k1", must(ecdsa.GenerateKey(elliptic.P256(), rand.Reader))),
-		"HS256 with public key": hs256WithPublicKey(),
-		"unsigned":              unsigned(),
-		"signature removed":     parts[0] + "." + parts[1] + ".",
-		"claims changed":        parts[0] + "." + strings.Split(token(bob, "tickets:read"), ".")[1] + "." + parts[2],
-		"garbage":               "not-a-jwt",
-		"dots":                  "..",
+		"other audience":         signed(with(claims{"aud": "https://other.example.test/mcp"})),
+		"audience with a slash":  signed(with(claims{"aud": publicURL + "/"})),
+		"no such audience":       signed(with(claims{"aud": []any{"https://other.example.test/mcp"}})),
+		"odd audience":           signed(with(claims{"aud": []any{publicURL, 5}})),
+		"audience of a number":   signed(with(claims{"aud": 5})),
+		"no audience":            signed(with(claims{"aud": nil})),
+		"empty audience":         signed(with(claims{"aud": ""})),
+		"other issuer":           signed(with(claims{"iss": "https://evil.example.test"})),
+		"issuer with a slash":    signed(with(claims{"iss": issuer + "/"})),
+		"issuer in a list":       signed(with(claims{"iss": []any{issuer}})),
+		"no issuer":              signed(with(claims{"iss": nil})),
+		"expired":                signed(with(claims{"exp": at - 3600})),
+		"just expired":           signed(with(claims{"exp": at - 2})),
+		"no expiry":              signed(with(claims{"exp": nil})),
+		"odd expiry":             signed(with(claims{"exp": "soon"})),
+		"expiry in a list":       signed(with(claims{"exp": []any{at + 300}})),
+		"not issued yet":         signed(with(claims{"iat": at + 300})),
+		"issued past the leeway": signed(with(claims{"iat": at + 45})),
+		"valid past the leeway":  signed(with(claims{"nbf": at + 45})),
+		"no time of issue":       signed(with(claims{"iat": nil})),
+		"not valid yet":          signed(with(claims{"nbf": at + 300})),
+		"odd id":                 signed(with(claims{"jti": 5})),
+		"no subject":             signed(with(claims{"sub": nil})),
+		"empty subject":          signed(with(claims{"sub": ""})),
+		"subject of a number":    signed(with(claims{"sub": 7})),
+		"wrong key":              sign(with(nil), jose.RS256, "k1", otherKey),
+		"unknown key id":         sign(with(nil), jose.RS256, "k9", key),
+		"no key id":              sign(with(nil), jose.RS256, "", key),
+		"algorithm not allowed":  sign(with(nil), jose.PS256, "k1", key),
+		"other kind of key":      sign(with(nil), jose.ES256, "k1", must(ecdsa.GenerateKey(elliptic.P256(), rand.Reader))),
+		"HS256 with public key":  hs256WithPublicKey(),
+		"unsigned":               unsigned(),
+		"signature removed":      parts[0] + "." + parts[1] + ".",
+		"claims changed":         parts[0] + "." + strings.Split(token(bob, "tickets:read"), ".")[1] + "." + parts[2],
+		"garbage":                "not-a-jwt",
+		"dots":                   "..",
 	} {
 		t.Run(name, func(t *testing.T) {
 			got := r.post("tools/list", map[string]any{}, bad, nil)
@@ -431,6 +442,71 @@ func TestABadTokenIsRefused(t *testing.T) {
 		})
 	}
 	equal(t, len(r.audit()), 0)
+}
+
+// The issuer's clock and this server's may differ a little on when a token starts to be
+// valid. On when it stops, not at all: TestABadTokenIsRefused has one two seconds too old.
+func TestClocksMayDifferByLessThanTheLeeway(t *testing.T) {
+	at := time.Now().Unix()
+	r := newRig(t, "")
+	for name, good := range map[string]string{
+		"issued a little ahead": signed(with(claims{"iat": at + 20})),
+		"valid a little ahead":  signed(with(claims{"nbf": at + 20})),
+		"valid for long":        signed(with(claims{"nbf": at - 3600})),
+		"about to expire":       signed(with(claims{"exp": at + 5})),
+	} {
+		t.Run(name, func(t *testing.T) {
+			equal(t, r.post("tools/list", map[string]any{}, good, nil).status, 200)
+		})
+	}
+}
+
+func TestAKeyIsUsedOnlyForTheAlgorithmItsIssuerNames(t *testing.T) {
+	named := jose.JSONWebKey{Key: key.Public(), KeyID: "named", Use: "sig", Algorithm: "RS256"}
+	r := newRigWith(t, "", func(config *remote.Config) {
+		config.Algorithms = []string{"RS256", "PS256"}
+		config.JWKSURL = newIssuer(t, public("k1", key), named).URL
+	})
+	for _, c := range []struct {
+		kid       string
+		algorithm jose.SignatureAlgorithm
+		status    int
+	}{
+		{"named", jose.RS256, 200},
+		{"named", jose.PS256, 401}, // allowed here, and rightly signed, but not what the key is for
+		{"k1", jose.RS256, 200},
+		{"k1", jose.PS256, 200}, // its issuer names no algorithm for this one
+	} {
+		t.Run(c.kid+" "+string(c.algorithm), func(t *testing.T) {
+			got := r.post("tools/list", map[string]any{}, sign(with(nil), c.algorithm, c.kid, key), nil)
+			equal(t, got.status, c.status)
+		})
+	}
+	contains(t, r.logs.String(), "its key is for another algorithm")
+}
+
+func TestAKeyOfAnotherKindThanTheAlgorithmsVerifiesNothing(t *testing.T) {
+	curve := must(ecdsa.GenerateKey(elliptic.P256(), rand.Reader))
+	r := newRigWith(t, "", func(config *remote.Config) {
+		config.Algorithms = []string{"RS256", "ES256"}
+		config.JWKSURL = newIssuer(t, public("k1", key), jose.JSONWebKey{Key: curve.Public(), KeyID: "e1", Use: "sig"}).URL
+	})
+	for _, c := range []struct {
+		name      string
+		kid       string
+		algorithm jose.SignatureAlgorithm
+		with      any
+		status    int
+	}{
+		{"each its own", "e1", jose.ES256, curve, 200},
+		{"ES256 naming the RSA key", "k1", jose.ES256, curve, 401},
+		{"RS256 naming the curve's key", "e1", jose.RS256, key, 401},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			got := r.post("tools/list", map[string]any{}, sign(with(nil), c.algorithm, c.kid, c.with), nil)
+			equal(t, got.status, c.status)
+		})
+	}
 }
 
 func TestATokenWithoutTheReadScopeIsRefused(t *testing.T) {
@@ -891,10 +967,19 @@ func TestEveryRequestIsLoggedWithoutItsToken(t *testing.T) {
 	r.post("tools/list", map[string]any{}, bearer, nil).result(t)
 	equal(t, r.post("tools/list", map[string]any{}, "not-a-token", nil).status, 401)
 	equal(t, r.send("GET", "/nothing%0Alevel=ERROR%20msg=forged?secret=1", "", nil).status, 404)
+	// A token of nobody's: rightly signed, for a subject that is not in the scope file.
+	const stranger = "00u-stranger-4c1d"
+	_, said := r.call(token(stranger, "tickets:read"), "get_ticket", map[string]any{"number": "INC0010001"})
+	contains(t, said, "not permitted")
+	equal(t, r.audit()[0].User, "unmapped:"+stranger)
+	// A method and a path as long as a client likes.
+	equal(t, r.send("BREW"+strings.Repeat("W", 5000), "/"+strings.Repeat("a", 5000), "", nil).status, 404)
 	wanted := []string{
 		`msg=request method=POST path=/mcp status=200 user=alice `,
 		`msg=request method=POST path=/mcp status=401 user="" `,
 		`msg=request method=GET path="/nothing\nlevel=ERROR msg=forged" status=404 `,
+		`msg=request method=POST path=/mcp status=200 user=unmapped `,
+		`msg=request method=OTHER path=/` + strings.Repeat("a", 199) + ` status=404 `,
 	}
 	var text string
 	for tries := 0; ; tries++ { // a line is written once its request has been answered
@@ -907,7 +992,7 @@ func TestEveryRequestIsLoggedWithoutItsToken(t *testing.T) {
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
-	for _, hidden := range []string{bearer, "not-a-token", "secret"} {
+	for _, hidden := range []string{bearer, "not-a-token", "secret", stranger, "BREW"} {
 		if strings.Contains(text, hidden) {
 			t.Fatalf("%q is in the log:\n%s", hidden, text)
 		}
@@ -916,6 +1001,100 @@ func TestEveryRequestIsLoggedWithoutItsToken(t *testing.T) {
 		if !strings.HasPrefix(line, "time=") {
 			t.Fatalf("a line the server did not start: %q", line)
 		}
+		if len(line) > 600 {
+			t.Fatalf("a line of %d characters: %q", len(line), line)
+		}
+	}
+}
+
+// raw sends text to the server as it is, and returns what comes back before the server
+// closes the connection.
+func raw(t *testing.T, address, text string) string {
+	t.Helper()
+	connection := must(net.Dial("tcp", address))
+	defer func() { _ = connection.Close() }()
+	_ = connection.SetDeadline(time.Now().Add(10 * time.Second))
+	must(io.WriteString(connection, text))
+	answer, err := io.ReadAll(connection)
+	if err != nil {
+		t.Fatalf("the server kept the connection: %v", err)
+	}
+	return string(answer)
+}
+
+func TestAClientThatIsTooSlowIsToldSoAndThenLetGo(t *testing.T) {
+	r := newRig(t, "")
+	server := remote.NewServer(r.handler)
+	server.ReadHeaderTimeout, server.ReadTimeout = 100*time.Millisecond, 200*time.Millisecond
+	front := httptest.NewUnstartedServer(nil)
+	front.Config = server
+	front.Start()
+	defer front.Close()
+	address := front.Listener.Addr().String()
+	head := "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:8000\r\nContent-Type: application/json\r\n" +
+		"Accept: application/json\r\nContent-Length: 500\r\n"
+	bearer := "Authorization: Bearer " + token(alice, "tickets:read") + "\r\n"
+
+	// The body never comes in full. Who sent it is known, so it is told.
+	answer := raw(t, address, head+bearer+"\r\n{\"jsonrpc\":")
+	contains(t, answer, "HTTP/1.1 408 Request Timeout", "Connection: close", "\r\n\r\nRequest Timeout")
+	// Without a token nothing of the body is waited for.
+	contains(t, raw(t, address, head+"\r\n{"), "HTTP/1.1 401 Unauthorized")
+	// The headers never end. There is no request to answer.
+	equal(t, raw(t, address, head), "")
+}
+
+// settled waits, for no longer than wait, until no more goroutines run than atMost, and
+// returns how many do.
+func settled(atMost int, wait time.Duration) int {
+	var running int
+	for range int(wait / (10 * time.Millisecond)) {
+		http.DefaultTransport.(*http.Transport).CloseIdleConnections()
+		if running = runtime.NumGoroutine(); running <= atMost {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	return running
+}
+
+func TestNothingIsLeftRunningAfterRequestsThatWentWrong(t *testing.T) {
+	r := newRig(t, "")
+	bearer := token(alice, "tickets:read")
+	header := map[string]string{"Content-Type": "application/json", "Accept": "application/json",
+		"Authorization": "Bearer " + bearer}
+	listen := `{"jsonrpc":"2.0","id":"s","method":"subscriptions/listen","params":{"notifications":{},` +
+		`"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}}}`
+	address := r.Listener.Addr().String()
+	round := func() {
+		r.post("tools/list", map[string]any{}, bearer, nil).result(t)
+		equal(t, r.post("tools/list", map[string]any{}, "not-a-token", nil).status, 401)
+		equal(t, r.send("POST", "/mcp", strings.Repeat(" ", 4<<20+1), header).status, 413)
+		equal(t, r.send("POST", "/mcp", "{", header).status, 400)
+		// A client that leaves in the middle of its request.
+		gone := must(net.Dial("tcp", address))
+		must(io.WriteString(gone, "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:8000\r\nContent-Type: application/json\r\n"+
+			"Accept: application/json\r\nAuthorization: Bearer "+bearer+"\r\nContent-Length: 500\r\n\r\n{"))
+		_ = gone.Close()
+		// And one that leaves a subscription without a word.
+		listener := must(net.Dial("tcp", address))
+		must(fmt.Fprintf(listener, "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:8000\r\nContent-Type: application/json\r\n"+
+			"Accept: application/json, text/event-stream\r\nMcp-Protocol-Version: 2026-07-28\r\n"+
+			"Mcp-Method: subscriptions/listen\r\nAuthorization: Bearer %s\r\nContent-Length: %d\r\n\r\n%s",
+			bearer, len(listen), listen))
+		_ = listener.SetReadDeadline(time.Now().Add(10 * time.Second))
+		begun := make([]byte, 512)
+		contains(t, string(begun[:must(listener.Read(begun))]), "text/event-stream")
+		_ = listener.Close()
+	}
+	round() // what is started once and kept, as the connection to the issuer, is not counted
+	before := settled(0, time.Second)
+	for range 5 {
+		round()
+	}
+	if after := settled(before, 15*time.Second); after > before {
+		buffer := make([]byte, 1<<20)
+		t.Fatalf("%d goroutines were running before, and %d after:\n%s", before, after, buffer[:runtime.Stack(buffer, true)])
 	}
 }
 

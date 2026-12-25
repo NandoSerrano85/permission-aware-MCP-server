@@ -7,6 +7,8 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"os"
+	"slices"
 	"strings"
 	"time"
 
@@ -103,9 +105,25 @@ func (r *recorder) Write(data []byte) (int, error) {
 // its deadlines.
 func (r *recorder) Unwrap() http.ResponseWriter { return r.ResponseWriter }
 
+// Only what is listed is logged as a request's method: a client may send any word, of any
+// length, as one.
+var loggedMethods = []string{http.MethodGet, http.MethodHead, http.MethodPost, http.MethodPut,
+	http.MethodPatch, http.MethodDelete, http.MethodOptions}
+
+// inLog is a user as the access log names one: a name from the scope file, or "unmapped"
+// for a token that is nobody's. The subject of such a token is in the audit log only. It is
+// an identifier of a person, and there may be as many as the issuer has accounts.
+func inLog(user string) string {
+	if strings.HasPrefix(user, unmapped) {
+		return "unmapped"
+	}
+	return user
+}
+
 // ServeHTTP answers a request, and then writes one line about it to the log: a
 // subscription's when it ends. No header is ever logged, since that is where the token is,
-// and no query. The path is the client's own text, which the log's handler quotes.
+// and no query. The path is the client's own text: it is cut short, and the log's handler
+// quotes it, so it cannot start a line of its own.
 func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	began := time.Now()
 	answer := &recorder{ResponseWriter: w}
@@ -114,8 +132,12 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if status == 0 { // nothing was written, which the HTTP server sends as this
 			status = http.StatusOK
 		}
-		h.log.Info("request", "method", r.Method, "path", domain.Truncate(r.URL.Path, 200), "status", status,
-			"user", answer.user, "ms", time.Since(began).Milliseconds(), "from", r.RemoteAddr)
+		method := r.Method
+		if !slices.Contains(loggedMethods, method) {
+			method = "OTHER"
+		}
+		h.log.Info("request", "method", method, "path", domain.Truncate(r.URL.Path, 200), "status", status,
+			"user", inLog(answer.user), "ms", time.Since(began).Milliseconds(), "from", r.RemoteAddr)
 	}()
 	h.route(answer, r)
 }
@@ -220,7 +242,10 @@ func (h *Handler) serveMCP(w http.ResponseWriter, r *http.Request) {
 	case errors.As(err, &tooLong):
 		plain(w, http.StatusRequestEntityTooLarge, "Request body too large")
 		return
-	case err != nil: // the client went away, or was too slow
+	case errors.Is(err, os.ErrDeadlineExceeded): // the server's limit on sending a request
+		plain(w, http.StatusRequestTimeout, "Request Timeout")
+		return
+	case err != nil: // the client went away
 		plain(w, http.StatusBadRequest, "Bad Request")
 		return
 	}

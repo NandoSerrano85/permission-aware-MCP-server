@@ -16,13 +16,16 @@ type directory struct {
 	sessions map[string]string // by user
 }
 
+// unmapped begins the name of a token's user when its subject is nobody's in the scope file.
+const unmapped = "unmapped:"
+
 // user is who a token is for. For one that is nobody's it is a name that no user can have:
 // every check refuses it, and every refusal is still audited.
 func (d *directory) user(t token) (name string, unmarked bool) {
 	user, found := d.base.Policy.UserForSubject(t.subject)
 	switch {
 	case !found:
-		return "unmapped:" + domain.Truncate(t.subject, 64), false
+		return unmapped + domain.Truncate(t.subject, 64), false
 	case t.machine && !d.base.Policy.IsService(user):
 		return "unmarked-service:" + user, true
 	}
