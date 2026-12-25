@@ -5,6 +5,14 @@ change what tools return.
 
 ## Unreleased
 
+### Security
+
+- SQLite state: a running server could lose its lock on the state file when a second
+  worker thread opened it. Another process, such as `ticket-mcp approve`, could then
+  discard what it had written, audit entries included, and the hash chain still verified.
+  The server now opens the file only to create it. If you ran an earlier build with
+  SQLite state, do not take a verified chain from it as proof that no entry is missing.
+
 ### Added
 
 - For developers: the eval can test a server run as a separate program
