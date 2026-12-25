@@ -141,6 +141,11 @@ func TestDecisionsOverHTTP(t *testing.T) {
 	if status, _ := a.do("POST", one+"/reject", a.ana, `{"note":"`+strings.Repeat("a", 20<<10)+`"}`); status != 413 {
 		t.Errorf("a huge note: HTTP %d", status)
 	}
+	for _, more := range []string{`{"note":"No."}{"note":"Yes."}`, `{"note":"No."} ["chg_other"]`, `{"note":"No."}x`} {
+		if status, out := a.do("POST", one+"/reject", a.ana, more); status != 422 {
+			t.Errorf("a rejection with text after its object (%s): %d %v", more, status, out)
+		}
+	}
 	if status, _ := a.do("POST", one+"/approve", a.ana, `{"also":["chg_other"]}`); status != 422 {
 		t.Errorf("an approval that says more than which: HTTP %d", status)
 	}

@@ -598,6 +598,26 @@ func (s *Service) ProposeChange(in Proposed) (domain.Object, error) {
 	if err := s.State.AddPending(pending); err != nil {
 		return nil, err
 	}
+	// Counted again now that it is stored. Calls that arrive together each pass the
+	// count above; here each sees the others' proposals, and one that finds the agent
+	// over the limit withdraws its own. So the limit is never exceeded, at the price
+	// that calls racing at the limit may all be refused.
+	if open, err = s.State.OpenChanges(now); err != nil {
+		return nil, err
+	}
+	waiting = 0
+	for _, other := range open {
+		if stored, is := domain.DecodeProposal(other.Change.WorkNote); is && stored.Agent == proposal.Agent {
+			waiting++
+		}
+	}
+	if waiting > domain.MaxOpenProposals {
+		if err := s.withdraw(pending); err != nil {
+			return nil, err
+		}
+		reason := fmt.Sprintf("%d of your proposals are waiting for a person already; wait for some to be decided", domain.MaxOpenProposals)
+		return nil, s.deny(tool, arguments, "refused: "+reason, reason, "refused")
+	}
 	if err := s.audit(tool, arguments, "previewed",
 		fmt.Sprintf("%s: %s on %s proposed: nothing written", pending.ChangeID, proposal.Kind, pending.TicketNumber)); err != nil {
 		return nil, err
@@ -660,4 +680,20 @@ func (s *Service) CheckChange(id string) (domain.Object, error) {
 			domain.Field{Key: "handling", Value: domain.HandlingIssues})
 	}
 	return out, nil
+}
+
+// withdraw closes a proposal this call stored a moment ago and will not return: nobody
+// was given its id, and no person is asked about it.
+func (s *Service) withdraw(pending domain.PendingChange) error {
+	now := s.Clock()
+	taken, err := s.State.Approve(pending.ChangeID, domain.HashToken(domain.Random(32), pending.Fingerprint), now, "void:limit")
+	if err != nil || !taken {
+		return err
+	}
+	if _, err := s.State.MarkUsed(pending.ChangeID, now); err != nil {
+		return err
+	}
+	verdict := domain.Verdict{Status: domain.ProposalVoid, Note: "Withdrawn: the agent had too many proposals waiting.", At: now}
+	_, err = s.State.RecordOutcome(pending.ChangeID, verdict.Encode())
+	return err
 }

@@ -17,6 +17,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/NandoSerrano85/permission-aware-MCP-server/internal/domain"
 	"github.com/NandoSerrano85/permission-aware-MCP-server/internal/ports"
 )
 
@@ -123,12 +124,21 @@ func (c *Client) send(method, path string, query url.Values, agent, person, appr
 		return ports.BackendError(fmt.Sprintf("the tracker answered HTTP %d", response.StatusCode))
 	}
 	var refused struct {
-		Error struct{ Code, Field, Message string } `json:"error"`
+		Error struct {
+			Code, Field, Message, Issue string
+			ApprovedBy                  string `json:"approved_by"`
+		} `json:"error"`
 	}
 	if json.Unmarshal(data, &refused) != nil || refused.Error.Code == "" {
 		return ports.BackendError(fmt.Sprintf("the tracker answered HTTP %d", response.StatusCode))
 	}
-	return &ports.TrackerRefusal{Code: refused.Error.Code, Field: refused.Error.Field, Message: refused.Error.Message}
+	out := &ports.TrackerRefusal{Code: refused.Error.Code, Field: refused.Error.Field, Message: refused.Error.Message}
+	// What an already applied proposal wrote. Kept only in the shapes they must have.
+	if key, err := domain.IssueKey(refused.Error.Issue); err == nil {
+		out.Issue = key
+	}
+	out.ApprovedBy = domain.Truncate(domain.CleanText(refused.Error.ApprovedBy), 200)
+	return out
 }
 
 func (c *Client) forAgent(method, path string, query url.Values, agent string, body, into any) error {

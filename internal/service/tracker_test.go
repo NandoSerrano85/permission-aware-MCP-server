@@ -743,6 +743,142 @@ func TestAPausedServerDecidesNothingAndAReadOnlyOneApprovesNothing(t *testing.T)
 	}
 }
 
+// Two approvers press at the same moment. An approval in flight and one that was cut off
+// look the same in the store, so both reach the tracker, which writes the proposal once
+// and tells the other who approved. Both people are told the one outcome on record, with
+// the approver the tracker's history names, and it is audited once.
+func TestTwoApprovalsAtOnceAreToldTheOneOutcomeOnRecord(t *testing.T) {
+	for _, first := range []string{"the one who pressed first writes it", "the other overtakes and writes it"} {
+		d := newDesk(t)
+		cy := "tok-" + domain.Random(12)
+		d.tracker.AddMember("Cy", "person", cy, true)
+		id := d.propose("builder", service.Proposed{Kind: "update", Issue: str(d.two), Priority: str("low")})
+		var others domain.Verdict
+		var othersErr error
+		other := func() { others, othersErr = d.people().Approve(cy, "team", id) }
+		meets := &met{Tracker: d.tracker}
+		if first == "the other overtakes and writes it" {
+			meets.before = other
+		} else {
+			meets.after = other
+		}
+		people := &service.Desk{State: d.state, Clock: d.clock, Tracker: meets}
+		mine, err := people.Approve(d.ana, "team", id)
+		if err != nil || othersErr != nil {
+			t.Fatalf("%s: %v, %v", first, err, othersErr)
+		}
+		wrote := map[string]string{"the one who pressed first writes it": "Ana", "the other overtakes and writes it": "Cy"}[first]
+		for who, v := range map[string]domain.Verdict{"Ana": mine, "Cy": others} {
+			if v.Status != domain.ProposalApplied || v.By != wrote || v.Issue != d.two {
+				t.Errorf("%s: %s was told %+v, and %s's approval wrote it", first, who, v, wrote)
+			}
+		}
+		if mine != others {
+			t.Errorf("%s: told two outcomes: %+v and %+v", first, mine, others)
+		}
+		if d.tracker.Applies != 1 {
+			t.Errorf("%s: written %d times", first, d.tracker.Applies)
+		}
+		committed := 0
+		for _, outcome := range d.outcomes(domain.ProposeChange) {
+			if outcome == "committed" {
+				committed++
+			}
+		}
+		if committed != 1 {
+			t.Errorf("%s: the outcome is in the audit log %d times", first, committed)
+		}
+		// And the agent reads the same.
+		checked, err := d.agent("builder").CheckChange(id)
+		if err != nil || field(t, checked, "status") != domain.ProposalApplied || field(t, checked, "decided_by") != wrote {
+			t.Errorf("%s: the agent reads %v %v", first, checked, err)
+		}
+	}
+}
+
+// met lets another approval of the same proposal arrive while this one is at the tracker.
+type met struct {
+	*faketracker.Tracker
+	before, after func()
+}
+
+func (m *met) Apply(agent, approver string, change ports.Approved) (ports.Issue, error) {
+	if before := m.before; before != nil {
+		m.before = nil
+		before()
+	}
+	issue, err := m.Tracker.Apply(agent, approver, change)
+	if after := m.after; after != nil {
+		m.after = nil
+		after()
+	}
+	return issue, err
+}
+
+// A new issue whose answer was lost: the retry is told which issue was created.
+func TestARetriedApprovalOfANewIssueLearnsItsKey(t *testing.T) {
+	d := newDesk(t)
+	id := d.propose("builder", service.Proposed{Kind: "create", Project: str("CHK"), Title: str("Refund totals are off by a cent")})
+	people := &service.Desk{State: d.state, Clock: d.clock, Tracker: &flaky{Tracker: d.tracker, loseAnswer: 1}}
+	if _, err := people.Approve(d.ana, "team", id); err == nil {
+		t.Fatal("a lost answer was reported as done")
+	}
+	v, err := people.Approve(d.ana, "team", id)
+	if err != nil || v.Status != domain.ProposalApplied || v.Issue == "" || v.By != "Ana" {
+		t.Fatalf("%+v %v", v, err)
+	}
+	made, err := d.agent("builder").GetIssue(v.Issue)
+	if err != nil || field(t, made, "title") != "Refund totals are off by a cent" {
+		t.Fatalf("the key leads to %v %v", made, err)
+	}
+	checked, err := d.agent("builder").CheckChange(id)
+	if err != nil || field(t, checked, "issue") != v.Issue {
+		t.Errorf("the agent reads %v %v", checked, err)
+	}
+}
+
+// The limit on waiting proposals holds when calls arrive together, each having counted
+// before the others stored theirs.
+func TestTheLimitOnWaitingProposalsHoldsWhenCallsArriveTogether(t *testing.T) {
+	d := newDesk(t)
+	for range domain.MaxOpenProposals {
+		d.propose("builder", service.Proposed{Kind: "update", Issue: str(d.two), Priority: str("low")})
+	}
+	// This call's first count is from before the last of those was stored.
+	late := &behind{StateStore: d.state, hide: 1}
+	racing := service.New(service.Config{Tracker: d.tracker, Policy: d.policy, State: late, Clock: d.clock, User: "builder", Session: "s-late"})
+	_, err := racing.ProposeChange(service.Proposed{Kind: "close", Issue: str(d.two), Reason: "One more."})
+	if err == nil {
+		t.Fatal("a proposal past the limit was accepted")
+	}
+	refused(t, err, "waiting for a person already")
+	inbox, err := d.people().Waiting(d.ana, "team")
+	if err != nil || len(inbox.Proposals) != domain.MaxOpenProposals {
+		t.Fatalf("%d proposals wait, want %d: %v", len(inbox.Proposals), domain.MaxOpenProposals, err)
+	}
+	for _, p := range inbox.Proposals {
+		if p.Kind == "close" {
+			t.Error("the withdrawn proposal is offered to a person")
+		}
+	}
+}
+
+// behind is a state store whose first list of open changes misses the newest ones, as a
+// count made a moment too early does.
+type behind struct {
+	ports.StateStore
+	hide int
+}
+
+func (b *behind) OpenChanges(now float64) ([]domain.PendingChange, error) {
+	open, err := b.StateStore.OpenChanges(now)
+	if hide := b.hide; hide > 0 && len(open) >= hide {
+		b.hide = 0
+		open = open[:len(open)-hide]
+	}
+	return open, err
+}
+
 // flaky fails the next Apply before it is written, or loses its answer after.
 type flaky struct {
 	*faketracker.Tracker

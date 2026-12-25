@@ -14,6 +14,7 @@ package approvalapi
 import (
 	"encoding/json"
 	"errors"
+	"io"
 	"log/slog"
 	"net/http"
 	"strings"
@@ -61,6 +62,10 @@ func New(desk *service.Desk, log *slog.Logger) *Handler {
 				return nil, &service.DeskRefusal{Code: "too_large", Message: "That is too large to accept. Send less at once."}
 			}
 			return nil, &service.DeskRefusal{Code: "invalid", Message: "Send one JSON object with a note."}
+		}
+		// One object and nothing after it.
+		if _, err := decoder.Token(); !errors.Is(err, io.EOF) {
+			return nil, &service.DeskRefusal{Code: "invalid", Message: "Send one JSON object with a note, and nothing after it."}
 		}
 		return desk.Reject(token, r.PathValue("workspace"), r.PathValue("id"), in.Note)
 	}))

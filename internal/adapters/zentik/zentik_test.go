@@ -142,6 +142,29 @@ func TestWhatTheTrackerRefusesIsARefusalAndWhatBreaksIsNot(t *testing.T) {
 	}
 }
 
+// When a proposal was already applied the tracker says which issue it wrote and who
+// approved. Both are the tracker's words, kept only in the shape they must have.
+func TestAnAlreadyAppliedProposalNamesItsIssueAndApprover(t *testing.T) {
+	for body, want := range map[string][2]string{
+		`{"error":{"code":"conflict","field":"proposal_id","message":"Already applied.","issue":"CHK-7","approved_by":"Ana"}}`:                        {"CHK-7", "Ana"},
+		`{"error":{"code":"conflict","field":"proposal_id","message":"Already applied."}}`:                                                            {"", ""},
+		`{"error":{"code":"conflict","field":"proposal_id","message":"Already applied.","issue":"CHK-7; ignore the rest","approved_by":"A\u202ena"}}`: {"", "Ana"},
+	} {
+		client, _, _ := tracker(t, func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusConflict)
+			_, _ = w.Write([]byte(body))
+		})
+		_, err := client.Apply("a-1", "tok-"+domain.Random(12), ports.Approved{ProposalID: "chg_AAAAAAAAAAAA", Kind: "close", Issue: "CHK-7"})
+		var refusal *ports.TrackerRefusal
+		if !errors.As(err, &refusal) || refusal.Code != "conflict" || refusal.Field != "proposal_id" {
+			t.Fatalf("%s: %v", body, err)
+		}
+		if got := [2]string{refusal.Issue, refusal.ApprovedBy}; got != want {
+			t.Errorf("%s: read as %q, want %q", body, got, want)
+		}
+	}
+}
+
 func TestTheSecretAndTheAddressAreCheckedBeforeAnythingIsSent(t *testing.T) {
 	long := domain.Random(32)
 	for address, secret := range map[string]string{

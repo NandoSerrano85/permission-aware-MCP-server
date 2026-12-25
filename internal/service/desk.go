@@ -136,13 +136,31 @@ func voidNote(field string) string {
 // settle records how a claimed proposal ended, and audits it. Only here does a proposal
 // leave the list of those open: until then a decision cut off half way stays where
 // people can see it and finish it.
+//
+// A proposal has one outcome. Two approvals of an unfinished proposal can both get as far
+// as this; the first to arrive stores its verdict, and the second is given that stored
+// verdict to report, and audits nothing more. Nobody is told an outcome other than the
+// one on record.
 func (d *Desk) settle(pending domain.PendingChange, who string, verdict domain.Verdict) (domain.Verdict, error) {
 	verdict.At = d.Clock()
 	if _, err := d.State.MarkUsed(pending.ChangeID, verdict.At); err != nil {
 		return verdict, err
 	}
-	if _, err := d.State.RecordOutcome(pending.ChangeID, verdict.Encode()); err != nil {
+	stored, err := d.State.RecordOutcome(pending.ChangeID, verdict.Encode())
+	if err != nil {
 		return verdict, err
+	}
+	if !stored {
+		now, err := d.State.Pending(pending.ChangeID)
+		if err != nil {
+			return verdict, err
+		}
+		if now != nil {
+			if on, decided := domain.DecodeVerdict(now.Outcome); decided {
+				return on, nil
+			}
+		}
+		return verdict, fmt.Errorf("the outcome of %s could not be recorded or read back", pending.ChangeID)
 	}
 	return verdict, d.audit(pending, who, verdict.Status, verdict.Note)
 }
@@ -364,7 +382,13 @@ func (d *Desk) Approve(token, workspace, id string) (domain.Verdict, error) {
 		// Not known to be written or not. Nothing is settled, so it can be tried again.
 		return none, err
 	case refused.Code == "conflict" && refused.Field == "proposal_id":
-		verdict.Issue = p.Issue // written by an earlier try
+		// Written by an earlier try, or by another approver a moment ago. The tracker
+		// says which issue and whose approval is on record, which may not be this
+		// person's; without its word the approver is left unnamed, not guessed.
+		verdict.Issue, verdict.By = p.Issue, refused.ApprovedBy
+		if refused.Issue != "" {
+			verdict.Issue = refused.Issue
+		}
 	case refused.Code == "void":
 		verdict = domain.Verdict{Status: domain.ProposalVoid, By: team.Me.Name, Note: refused.Message}
 	default:

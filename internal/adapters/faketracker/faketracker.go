@@ -24,7 +24,7 @@ type Tracker struct {
 	projects []ports.Project
 	issues   map[string]*ports.Issue
 	order    []string
-	applied  map[string]bool
+	applied  map[string][2]string // proposal id: the issue written, who approved
 	// Applies counts changes written by Apply; Writes counts every write.
 	Applies, Writes int
 	// FailWith makes every call fail as if the tracker could not be reached.
@@ -36,7 +36,7 @@ var _ ports.Tracker = (*Tracker)(nil)
 // New makes a workspace with one project, CHK.
 func New(slug string) *Tracker {
 	return &Tracker{Slug: slug, subjects: map[string]string{}, issues: map[string]*ports.Issue{},
-		applied: map[string]bool{}, projects: []ports.Project{{Key: "CHK", Name: "Checkout"}}}
+		applied: map[string][2]string{}, projects: []ports.Project{{Key: "CHK", Name: "Checkout"}}}
 }
 
 // AddMember adds a person (signIn is their token) or an agent (signIn is its subject).
@@ -249,8 +249,9 @@ func (t *Tracker) Apply(agent, approver string, change ports.Approved) (ports.Is
 	if err != nil || by.Kind != "person" || !by.Approver {
 		return ports.Issue{}, refuse("forbidden", "", "A change like this needs the approval of a person named as an approver.")
 	}
-	if t.applied[change.ProposalID] {
-		return ports.Issue{}, refuse("conflict", "proposal_id", "That proposal has already been applied.")
+	if was, applied := t.applied[change.ProposalID]; applied {
+		return ports.Issue{}, &ports.TrackerRefusal{Code: "conflict", Field: "proposal_id",
+			Message: "That proposal has already been applied.", Issue: was[0], ApprovedBy: was[1]}
 	}
 	var issue *ports.Issue
 	if change.Kind == domain.ProposeCreate {
@@ -301,7 +302,7 @@ func (t *Tracker) Apply(agent, approver string, change ports.Approved) (ports.Is
 			issue.AssigneeID = set.AssigneeID
 		}
 	}
-	t.applied[change.ProposalID] = true
+	t.applied[change.ProposalID] = [2]string{issue.Key, by.Name}
 	t.Applies++
 	t.Writes++
 	return *issue, nil

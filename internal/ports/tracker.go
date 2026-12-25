@@ -7,7 +7,11 @@ import (
 // TrackerRefusal means the tracker understood the request and refused it. Code is the
 // tracker's own: not_found, conflict, invalid, forbidden, void, stale. Message is written
 // for whoever asked and holds no credential.
-type TrackerRefusal struct{ Code, Field, Message string }
+//
+// Issue and ApprovedBy are set only when the tracker refuses a proposal because it was
+// already applied: the issue that was written, and the name of the person on record as
+// having approved it.
+type TrackerRefusal struct{ Code, Field, Message, Issue, ApprovedBy string }
 
 func (e *TrackerRefusal) Error() string { return e.Message }
 
