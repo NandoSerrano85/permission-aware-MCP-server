@@ -35,7 +35,8 @@ disappears.
 | S | The model claims to be another user | The user is fixed at start-up from the environment, not taken from a call (C02) |
 | S | The model replays another user's search cursor, or forges one | Cursors are random, stored only as hashes, bound to the user and search term, and expire; a refusal is audited (C14) |
 | T | Arguments shaped to break a query or the approval screen | Validators refuse before any backend call; property tests search for bypasses (C06, C08) |
-| R | A refused or crashed call leaves no trace | Every call is logged, including unknown tools, bad arguments and crashes (C09) |
+| T | One message to a proxy or log that splits on newlines is several to the server | Only a newline ends a message over stdio; a carriage return is white space, as in JSON |
+| R | A refused or crashed call leaves no trace | Every call with an id to answer is logged and counted against the rate limit, including unknown tools, bad arguments, crashes, and calls refused as malformed, for the wrong protocol version or before the handshake (C09). Messages that are not calls it can answer are listed under "Out of scope" |
 | I | Learning which hidden tickets exist | Same answer for hidden and missing; search filters before the limit, and pages are filled with in-scope tickets only (C03, C14) |
 | D | A loop floods the backend | Per-user and all-users call limits counted in the shared state store, so replicas cannot multiply them (C11) |
 | E | The model approves its own change | No token ever crosses this boundary; approval happens at the terminal (C01, C04) |
@@ -97,7 +98,7 @@ over an API with different ways to get them wrong. Both use one integration acco
 | S | User B commits a change user A proposed | Changes, tokens and cursors are bound to the user who created them (C16, C04) |
 | E | A read-only token writes | `tickets:write` is required: a 403 step-up challenge, and the service refuses again on its own (C17) |
 | E | A web page in the user's browser reaches the server (DNS rebinding) | Host and Origin are checked on every request; headers that disagree with the body are refused (C17) |
-| R | A request refused at the HTTP layer leaves no trace | The step-up refusal is audited; a token that fails its checks is logged by the server without the token (C09, C15) |
+| R | A request refused at the HTTP layer leaves no trace | The step-up refusal is audited; a token that fails its checks is logged by the server without the token (C09, C15). A body or headers the HTTP layer cannot accept are answered with an error and not audited |
 | S | A token from one tenant's authorization server, or for one tenant's URL, used at another | Each tenant checks its own issuer, keys and audience (C29) |
 | I | One tenant's user or operator reads, approves or commits another's change, or a query misses its tenant filter | Every row carries its tenant; forced row-level security returns only the transaction's tenant; the server refuses a role that bypasses it (C29) |
 | E | A tenant with a setting missing runs on another's credentials, identity provider or rules | Settings are per tenant; an unprefixed one stops the server from starting (C29) |
@@ -192,6 +193,12 @@ over an API with different ways to get them wrong. Both use one integration acco
 - **The database's owner.** Whoever owns the schema can drop the triggers and rewrite
   the log. The chain shows edits; signed checkpoints kept outside the database show a
   rewrite of anything up to the newest checkpoint (C27).
+- **Messages that are not calls.** A `tools/call` with no id, or one that cannot be sent
+  back, is not a request: nothing runs, and it is dropped or answered with an error, not
+  audited. The same goes for a line whose id or method cannot be read: one that is not
+  JSON, holds a whole number of more than 4,300 digits, or, in the Go server, is longer
+  than its limit. Python before 3.14 also cannot read them past some thousand levels of
+  nesting.
 - **Shadow servers and inter-agent messaging** (MCP09, ASI07): governance of the
   deploying organisation, not of one server.
 - **The client's own behaviour**, such as whether it shows tool annotations or asks the

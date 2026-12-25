@@ -114,12 +114,13 @@ evidence = [
 [[control]]
 id = "C09"
 threat = "Unlogged or rewritten activity: nobody can say who asked for a change or who approved it."
-control = "Every call, refused or crashed, appends to a hash-chained log with a recorded head; nothing is written unless it can be logged first."
+control = "Every call that reaches the MCP server with an id to answer, whether allowed, refused (for its shape too) or crashed, appends to a hash-chained log with a recorded head; nothing is written unless it can be logged first."
 owasp_mcp = ["MCP08"]
 owasp_asi = ["ASI10"]
 cosai = ["T12"]
 evidence = [
   "tests/test_regressions.py::test_every_refused_call_is_logged_once",
+  "tests/test_stdio.py::test_a_call_refused_for_its_shape_is_logged_once",
   "tests/test_regressions.py::test_nothing_is_written_if_the_write_cannot_be_logged_first",
   "tests/test_domain.py::test_editing_or_deleting_an_audit_line_is_detected",
   "tests/test_domain.py::test_deleting_the_newest_lines_is_detected",

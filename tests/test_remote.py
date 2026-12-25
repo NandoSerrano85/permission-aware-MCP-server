@@ -276,6 +276,14 @@ def test_calls_are_scoped_and_audited_as_the_tokens_user(remote: Remote) -> None
     assert remote.audit()[-1][:3] == ("bob", "get_ticket", "allowed")
 
 
+def test_a_call_refused_for_its_shape_is_audited_as_the_tokens_user(remote: Remote) -> None:
+    sent = {"name": "get_ticket", "arguments": ["SECRET"]}
+    response = remote.post("tools/call", sent, token(BOB), name="get_ticket")
+    assert response.json()["error"]["code"] == -32602
+    detail = "refused before reaching a tool: Invalid request parameters"
+    assert remote.audit() == [("bob", "get_ticket", "denied", detail)]
+
+
 def test_a_subject_that_names_no_user_gets_nothing_and_is_audited(remote: Remote) -> None:
     stranger = token("00u-stranger")
     assert remote.tools(stranger) == []

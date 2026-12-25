@@ -15,6 +15,15 @@ change what tools return.
 - `audit verify` reported a log as intact when the state store's record of the newest
   entry had been removed, so that deleting the newest entries together with that record
   went unnoticed. It now reports the log as broken.
+- Over stdio, a bare carriage return ended a message. JSON treats it as white space, so
+  a proxy or logger that splits on newlines could see one harmless message where the
+  server ran a tool call hidden inside it. Only a newline ends a message now. The call
+  itself was always subject to the user's scope, approval and the audit log.
+- A tool call refused before it reached a tool (arguments that are not an object, no tool
+  name, a made-up `requestState`, a bad `task` or `_meta`, half a surrogate pair, nesting
+  that is too deep, or sent before the handshake) left no audit entry and did not count
+  against the rate limit. It now does both; the answer is unchanged. The entry names the
+  protocol error and never what was sent. A call with no id to answer is still not logged.
 
 ### Added
 

@@ -124,8 +124,8 @@ func TestACallIsFinishedAfterTheClientStopsListening(t *testing.T) {
 	<-backend.asked
 	gone := errors.New("nobody is listening")
 	_ = fromServer.CloseWithError(gone)
-	// Its answer fails, and the call after it, on the same line, comes too late.
-	send(`{"jsonrpc":"2.0","id":1,"method":"ping"}` + "\r" + call)
+	// Its answer fails, and the call right after it comes too late.
+	send(`{"jsonrpc":"2.0","id":1,"method":"ping"}` + "\n" + call)
 	select {
 	case err := <-ended:
 		t.Fatalf("ended with a call under way: %v", err)
@@ -316,6 +316,91 @@ func TestEveryRefusedCallIsLoggedOnce(t *testing.T) {
 			entries[0].User != call.user || entries[0].Tool != call.tool || entries[0].Outcome != "denied" {
 			t.Errorf("%+v: said %q, logged %+v", call, said, entries)
 		}
+	}
+}
+
+const (
+	handshake = `{"jsonrpc":"2.0","method":"notifications/initialized"}`
+	envelope  = `"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28",` +
+		`"io.modelcontextprotocol/clientCapabilities":{}}`
+	read = `"name":"get_ticket","arguments":{"number":"INC0010001"}`
+)
+
+// serve sends these lines and returns the answers.
+func serve(t *testing.T, server *mcpserver.Server, lines ...string) string {
+	t.Helper()
+	var out strings.Builder
+	if err := server.Serve(strings.NewReader(strings.Join(lines, "\n")), &out); err != nil {
+		t.Fatal(err)
+	}
+	return out.String()
+}
+
+// To a proxy that splits on newlines this is one ping.
+func TestACallCannotHideBehindCarriageReturns(t *testing.T) {
+	server, r := build(t, "alice", nil)
+	said := serve(t, server, handshake, `{"jsonrpc":"2.0","id":"seen","method":"ping","params":{"x":[`+"\r"+
+		`{"jsonrpc":"2.0","id":"hidden","method":"tools/call","params":{`+read+`}}`+"\r]}}")
+	if said != `{"jsonrpc":"2.0","id":"seen","result":{}}`+"\n" || len(r.entries(t)) != 0 {
+		t.Errorf("answered %s, logged %+v", said, r.entries(t))
+	}
+}
+
+func TestACallRefusedForItsShapeIsLoggedOnce(t *testing.T) {
+	const modern = `{"jsonrpc":"2.0","id":0,"method":"tools/list","params":{` + envelope + `}}`
+	const ping = `{"jsonrpc":"2.0","id":0,"method":"ping"}`
+	deep := strings.Repeat("[", 20_000) + strings.Repeat("]", 20_000)
+	for _, test := range []struct{ opening, params, tool, said string }{
+		{handshake, `{"name":"get_ticket","arguments":["SECRET"]}`, "get_ticket", "Invalid request parameters"},
+		{handshake, `{"name":"get_ticket","arguments":"SECRET"}`, "get_ticket", "Invalid request parameters"},
+		{handshake, `{"arguments":{"number":"SECRET"}}`, service.Unnamed, "Invalid request parameters"},
+		{handshake, `{"name":["SECRET"]}`, service.Unnamed, "Invalid request parameters"},
+		{handshake, `{` + read + `,"requestState":"SECRET"}`, "get_ticket", "Invalid or expired requestState"},
+		{handshake, `{` + read + `,"task":"SECRET"}`, "get_ticket", "Invalid request parameters"},
+		{handshake, `{` + read + `,"_meta":"SECRET"}`, "get_ticket", "Invalid request parameters"},
+		{ping, `{` + read + `,` + envelope + `}`, "get_ticket", "handshake protocol era"},
+		{handshake, `["SECRET"]`, service.Unnamed, "Invalid request"},
+		{handshake, `{"name":"get_ticket","arguments":{"SECRET":"\ud800"}}`, "get_ticket", "Parse error"},
+		{handshake, `{"name":"\ud800"}`, service.Unnamed, "Parse error"},
+		{handshake, `{"name":"get_ticket","arguments":{"SECRET":` + deep + `}}`, "get_ticket", "Parse error"},
+		{ping, `{` + read + `}`, "get_ticket", "before initialization"},
+		{modern, `{` + read + `}`, "get_ticket", "params._meta must be an object"},
+	} {
+		server, r := build(t, "alice", nil)
+		said := serve(t, server, test.opening, `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":`+test.params+`}`)
+		entries := r.entries(t)
+		if !strings.Contains(said, test.said) || len(entries) != 1 {
+			t.Errorf("%.120s: said %s, logged %+v", test.params, said, entries)
+			continue
+		}
+		detail := entries[0].Detail
+		if entries[0].Tool != test.tool || entries[0].Outcome != "denied" || strings.Contains(detail, "SECRET") ||
+			!strings.HasPrefix(detail, "refused before reaching a tool: ") || !strings.Contains(detail, test.said) {
+			t.Errorf("%.120s: logged %+v", test.params, entries[0])
+		}
+	}
+}
+
+func TestACallWithNoIDToAnswerIsNotLogged(t *testing.T) {
+	server, r := build(t, "alice", nil)
+	for _, id := range []string{``, `"id":1.5,`, `"id":null,`} {
+		serve(t, server, handshake, `{"jsonrpc":"2.0",`+id+`"method":"tools/call","params":{`+read+`}}`)
+	}
+	if entries := r.entries(t); len(entries) != 0 {
+		t.Errorf("logged %+v", entries)
+	}
+}
+
+func TestCallsRefusedForTheirShapeCountAgainstTheRateLimit(t *testing.T) {
+	server, r := build(t, "alice", nil)
+	lines := []string{handshake}
+	for range r.policy.Limits.CallsPerMinute {
+		lines = append(lines, `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{}}`)
+	}
+	serve(t, server, lines...)
+	said := serve(t, server, handshake, `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{`+read+`}}`)
+	if !strings.Contains(said, "rate limit") {
+		t.Error(said)
 	}
 }
 
