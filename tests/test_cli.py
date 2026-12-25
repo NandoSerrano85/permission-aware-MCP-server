@@ -5,6 +5,7 @@ import sqlite3
 import subprocess
 import sys
 import time
+from contextlib import closing
 from pathlib import Path
 
 import pytest
@@ -124,6 +125,17 @@ def test_audit_verify_detects_a_truncated_or_replaced_log(
     assert "no longer contains entry 12" in capsys.readouterr().out
     for malformed in ("12", "x:abc", "0:abc", "12:"):
         assert main(["audit", "verify", "--expect-head", malformed]) == EXIT_ERROR
+
+
+def test_audit_verify_reports_a_removed_head(env: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    """Without the head, nothing shows that the newest entries were cut off."""
+    main(["demo", "--state", str(env)])
+    with closing(sqlite3.connect(env)) as connection, connection:
+        connection.execute("DELETE FROM audit WHERE seq > 10")
+        connection.execute("DELETE FROM audit_head")
+    capsys.readouterr()
+    assert main(["audit", "verify"]) == EXIT_BROKEN
+    assert "AUDIT LOG BROKEN at entry 11" in capsys.readouterr().out
 
 
 def test_audit_show_prints_no_raw_control_characters(

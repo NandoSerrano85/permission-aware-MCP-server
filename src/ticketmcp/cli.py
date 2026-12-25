@@ -1011,7 +1011,13 @@ def _read_checkpoints(args: argparse.Namespace) -> list[tuple[str, checkpoints.C
     return found
 
 
-def _verify(args: argparse.Namespace, entries: Sequence[AuditEntry], head: AuditHead | None) -> int:
+def _verify(
+    args: argparse.Namespace,
+    entries: Sequence[AuditEntry],
+    head: AuditHead | None,
+    *,
+    export: bool = False,
+) -> int:
     expected = _expected_head(args.expect_head) if args.expect_head else None
     signed = _read_checkpoints(args)
     public = None
@@ -1021,8 +1027,9 @@ def _verify(args: argparse.Namespace, entries: Sequence[AuditEntry], head: Audit
         except checkpoints.CheckpointError as exc:
             raise CliError(str(exc)) from None
     # An export has no separate head: only a checkpoint or --expect-head shows that its
-    # newest entries were cut off.
-    broken = first_broken_link(entries) if head is None else first_problem(entries, head)
+    # newest entries were cut off. A state store always has one, so a missing head there
+    # was removed.
+    broken = first_broken_link(entries) if export else first_problem(entries, head)
     if broken is not None:
         print(f"AUDIT LOG BROKEN at entry {broken}: it was edited, removed or reordered")
         return EXIT_BROKEN
@@ -1050,7 +1057,7 @@ def _verify(args: argparse.Namespace, entries: Sequence[AuditEntry], head: Audit
     print(f"audit log intact: {len(entries)} entries, hash chain verified")
     if entries:
         print(f"head {entries[-1].seq}:{entries[-1].entry_hash}")
-    if head is None and not signed and not expected:
+    if export and not signed and not expected:
         print("An export alone cannot show that its newest entries were removed: add a checkpoint.")
     return EXIT_OK
 
@@ -1103,7 +1110,7 @@ def _cmd_audit(args: argparse.Namespace) -> int:
     if args.action == "checkpoint":
         return _checkpoint(args)
     if args.action == "verify" and args.log:
-        return _verify(args, _read_export(args.log), None)
+        return _verify(args, _read_export(args.log), None, export=True)
     with _open_state() as state:
         everything, head = state.audit_snapshot()
     if args.action == "verify":

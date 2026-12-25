@@ -12,6 +12,9 @@ change what tools return.
   discard what it had written, audit entries included, and the hash chain still verified.
   The server now opens the file only to create it. If you ran an earlier build with
   SQLite state, do not take a verified chain from it as proof that no entry is missing.
+- `audit verify` reported a log as intact when the state store's record of the newest
+  entry had been removed, so that deleting the newest entries together with that record
+  went unnoticed. It now reports the log as broken.
 
 ### Added
 
