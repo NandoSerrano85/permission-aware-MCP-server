@@ -1,6 +1,6 @@
 package mcpserver_test
 
-// The server through a real MCP client, in this process.
+// The server through a real MCP client, the Go SDK's, in this process.
 
 import (
 	"context"
@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 
@@ -54,16 +55,24 @@ func start(t *testing.T, user string, backend ports.TicketBackend) rig {
 			Clock: func() float64 { return 1_000_000 }, Session: "vectors"}),
 		Log: slog.New(slog.NewTextHandler(io.Discard, nil)),
 	}
-	ctx := context.Background()
-	serverSide, clientSide := mcp.NewInMemoryTransports()
-	if _, err := server.MCP().Connect(ctx, serverSide, nil); err != nil {
-		t.Fatal(err)
-	}
-	client, err := mcp.NewClient(&mcp.Implementation{Name: "test", Version: "1"}, nil).Connect(ctx, clientSide, nil)
+	fromClient, toServer := io.Pipe()
+	fromServer, toClient := io.Pipe()
+	ended := make(chan error, 1)
+	go func() {
+		ended <- server.Serve(fromClient, toClient)
+		_ = toClient.Close()
+	}()
+	client, err := mcp.NewClient(&mcp.Implementation{Name: "test", Version: "1"}, nil).Connect(
+		context.Background(), &mcp.IOTransport{Reader: fromServer, Writer: toServer}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _ = client.Close() })
+	t.Cleanup(func() {
+		_ = client.Close()
+		if err := <-ended; err != nil {
+			t.Error(err)
+		}
+	})
 	return rig{client, state, policy}
 }
 
@@ -91,6 +100,9 @@ func (r rig) entries(t *testing.T) []domain.AuditEntry {
 	return entries
 }
 
+// The vectors leave out the links to the validation library, which hold its version.
+var moreInformation = regexp.MustCompile(`\n +For further information visit \S+`)
+
 // TestToolArgumentsMatchThePythonServer replays evals/vectors.json: what each call is
 // accepted as, what is refused and in which words, and what is logged.
 func TestToolArgumentsMatchThePythonServer(t *testing.T) {
@@ -105,7 +117,6 @@ func TestToolArgumentsMatchThePythonServer(t *testing.T) {
 			Refused   bool            `json:"refused"`
 			Audit     [][3]string     `json:"audit"`
 			Message   *string         `json:"message"`
-			Library   bool            `json:"library_message"`
 		} `json:"tool_arguments"`
 	}
 	if err := json.Unmarshal(data, &vectors); err != nil {
@@ -129,21 +140,14 @@ func TestToolArgumentsMatchThePythonServer(t *testing.T) {
 		}
 		for j, want := range call.Audit {
 			got := [3]string{logged[j].Outcome, logged[j].Detail, logged[j].ArgsHash}
-			// Python's detail for arguments its validation library refused names them as
-			// that library does.
-			if call.Library {
-				got[1], want[1] = "", ""
-			}
 			if got != want {
 				t.Errorf("%d %s: logged %v, want %v", i, name, got, want)
 			}
 		}
 		said = strings.TrimPrefix(said, "Error executing tool "+call.Tool+": ")
+		said = moreInformation.ReplaceAllString(said, "")
 		if call.Message != nil && said != *call.Message {
 			t.Errorf("%d %s: said %q, want %q", i, name, said, *call.Message)
-		}
-		if call.Library && !strings.Contains(said, "validation error") {
-			t.Errorf("%d %s: said %q", i, name, said)
 		}
 	}
 }
@@ -218,8 +222,8 @@ func TestACrashIsLoggedAndItsCauseKeptBack(t *testing.T) {
 
 func TestAUserIsShownOnlyTheToolsInTheirScope(t *testing.T) {
 	for user, want := range map[string]string{
-		"alice":   "get_ticket search_knowledge search_tickets update_ticket",
-		"bob":     "get_ticket search_knowledge search_tickets",
+		"alice":   "search_tickets get_ticket search_knowledge update_ticket",
+		"bob":     "search_tickets get_ticket search_knowledge",
 		"mallory": "",
 	} {
 		list, err := start(t, user, nil).client.ListTools(context.Background(), nil)
@@ -241,11 +245,7 @@ func TestThePublishedToolListMatchesTheServer(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	manifest, err := mcpserver.Manifest()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if got := (domain.Format{Indent: 2}).Encode(manifest) + "\n"; got != string(published) {
+	if got := (domain.Format{Indent: 2}).Encode(mcpserver.Manifest()) + "\n"; got != string(published) {
 		t.Fatalf("the tool list differs from docs/tool-list.json:\n%s", got)
 	}
 }

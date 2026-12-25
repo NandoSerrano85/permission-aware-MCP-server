@@ -25,9 +25,37 @@ func Strip(s string) string { return strings.TrimFunc(s, IsSpace) }
 // Words is str.split() with no argument.
 func Words(s string) []string { return strings.FieldsFunc(s, IsSpace) }
 
+// newer is every character that Go's Unicode tables, version 17, have and that version 16
+// does not. evals/vectors.json is written with version 16, that of Python 3.14, and rules
+// that change with the toolchain are no rules: to both servers these characters do not
+// exist yet. TestUnicodeVectors fails when either side's tables move, and says how.
+var newer = &unicode.RangeTable{
+	R16: []unicode.Range16{
+		{0x088f, 0x088f, 1}, {0x0c5c, 0x0c5c, 1}, {0x0cdc, 0x0cdc, 1}, {0x1acf, 0x1add, 1},
+		{0x1ae0, 0x1aeb, 1}, {0x20c1, 0x20c1, 1}, {0x2b96, 0x2b96, 1}, {0xa7ce, 0xa7cf, 1},
+		{0xa7d2, 0xa7d2, 1}, {0xa7d4, 0xa7d4, 1}, {0xa7f1, 0xa7f1, 1}, {0xfbc3, 0xfbd2, 1},
+		{0xfd90, 0xfd91, 1}, {0xfdc8, 0xfdce, 1},
+	},
+	R32: []unicode.Range32{
+		{0x10940, 0x10959, 1}, {0x10ec5, 0x10ec7, 1}, {0x10ed0, 0x10ed8, 1},
+		{0x10efa, 0x10efb, 1}, {0x11b60, 0x11b67, 1}, {0x11db0, 0x11ddb, 1},
+		{0x11de0, 0x11de9, 1}, {0x16ea0, 0x16eb8, 1}, {0x16ebb, 0x16ed3, 1},
+		{0x16ff2, 0x16ff6, 1}, {0x187f8, 0x187ff, 1}, {0x18d09, 0x18d1e, 1},
+		{0x18d80, 0x18df2, 1}, {0x1ccfa, 0x1ccfc, 1}, {0x1ceba, 0x1ced0, 1},
+		{0x1cee0, 0x1cef0, 1}, {0x1e6c0, 0x1e6de, 1}, {0x1e6e0, 0x1e6f5, 1},
+		{0x1e6fe, 0x1e6ff, 1}, {0x1f6d8, 0x1f6d8, 1}, {0x1f777, 0x1f77a, 1},
+		{0x1f8d0, 0x1f8d8, 1}, {0x1fa54, 0x1fa57, 1}, {0x1fa8a, 0x1fa8a, 1},
+		{0x1fa8e, 0x1fa8e, 1}, {0x1fac8, 0x1fac8, 1}, {0x1facd, 0x1facd, 1},
+		{0x1faea, 0x1faea, 1}, {0x1faef, 0x1faef, 1}, {0x1fbfa, 0x1fbfa, 1},
+		{0x2b73a, 0x2b73f, 1}, {0x2cea2, 0x2cead, 1}, {0x323b0, 0x33479, 1},
+	},
+}
+
+func isNewer(r rune) bool { return unicode.Is(newer, r) }
+
 // IsPrintable is str.isprintable for one character: letters, marks, numbers,
 // punctuation, symbols and the ASCII space.
-func IsPrintable(r rune) bool { return unicode.IsPrint(r) }
+func IsPrintable(r rune) bool { return unicode.IsPrint(r) && !isNewer(r) }
 
 // Printable is str.isprintable.
 func Printable(s string) bool {
@@ -41,13 +69,37 @@ func Printable(s string) bool {
 
 // Lower is str.lower(), Upper is str.upper() and Fold is str.casefold(): the full
 // mappings, where one character may become several.
-func Lower(s string) string { return cases.Lower(language.Und).String(s) }
+func Lower(s string) string { return mapped(cases.Lower(language.Und), s, isNewer) }
 
 // Upper is str.upper().
-func Upper(s string) string { return cases.Upper(language.Und).String(s) }
+func Upper(s string) string { return mapped(cases.Upper(language.Und), s, isNewer) }
 
-// Fold is str.casefold().
-func Fold(s string) string { return cases.Fold().String(s) }
+// Fold is str.casefold(). Cherokee folds to its capitals, U+13A0 to U+13F5, unlike every
+// other script. The library folds small letters to capitals and capitals to small letters,
+// so that the two would never be equal; here a capital stays as it is.
+func Fold(s string) string {
+	return mapped(cases.Fold(), s, func(r rune) bool { return r >= 0x13a0 && r <= 0x13f5 })
+}
+
+// mapped changes the case of s, but leaves alone the characters to keep, and any that is
+// newer than Python's tables or whose other case is.
+func mapped(caser cases.Caser, s string, keep func(rune) bool) string {
+	keeps := func(r rune) bool { return keep(r) || isNewer(r) }
+	whole := caser.String(s)
+	if !strings.ContainsFunc(s, keeps) && !strings.ContainsFunc(whole, isNewer) {
+		return whole
+	}
+	var out strings.Builder
+	from := 0
+	for at, r := range s {
+		if keeps(r) || strings.ContainsFunc(caser.String(string(r)), isNewer) {
+			out.WriteString(caser.String(s[from:at]))
+			out.WriteRune(r)
+			from = at + utf8.RuneLen(r)
+		}
+	}
+	return out.String() + caser.String(s[from:])
+}
 
 // Length is len() of a Python string: code points, not bytes.
 func Length(s string) int { return utf8.RuneCountInString(s) }

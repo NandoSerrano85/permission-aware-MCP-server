@@ -214,6 +214,10 @@ func surrogate(r rune) bool { return r >= 0xd800 && r <= 0xdfff }
 // differ only where the newer tables have assigned a character the older do not know.
 func TestUnicodeVectors(t *testing.T) {
 	v := load(t).Unicode
+	if v.Version != "16.0.0" || unicode.Version != "17.0.0" {
+		t.Errorf("the vectors have Unicode %s and Go has %s: work out the table named newer again, "+
+			"as the characters printable in Go and not in the vectors", v.Version, unicode.Version)
+	}
 	refuses := func(r rune) bool {
 		_, err := WorkNote("a" + string(r) + "a")
 		return err != nil
@@ -225,6 +229,7 @@ func TestUnicodeVectors(t *testing.T) {
 	}{
 		"work_note_refuses":  {v.NoteRefuses, refuses},
 		"clean_text_removes": {v.CleanRemoves, removes},
+		"not_printable":      {v.NotPrintable, func(r rune) bool { return !IsPrintable(r) }},
 		"stripped_as_space":  {v.StrippedAsSpace, func(r rune) bool { return Strip(string(r)) == "" }},
 	} {
 		// A Go string cannot hold a surrogate, and no message holding a lone one is read.
@@ -235,22 +240,6 @@ func TestUnicodeVectors(t *testing.T) {
 			}
 		}
 	}
-	newly := 0
-	for r := rune(0); r <= unicode.MaxRune; r++ {
-		if surrogate(r) {
-			continue
-		}
-		python, ours := in(v.NotPrintable, r), !IsPrintable(r)
-		switch {
-		case python && !ours:
-			newly++
-		case !python && ours:
-			t.Fatalf("U+%04X is printable in Python and not here", r)
-		}
-	}
-	t.Logf("Unicode %s here, %s in the vectors: %d code points are printable only here",
-		unicode.Version, v.Version, newly)
-
 	got := map[rune][]rune{}
 	for r := rune(0); r <= unicode.MaxRune; r++ {
 		if !surrogate(r) {
@@ -259,17 +248,28 @@ func TestUnicodeVectors(t *testing.T) {
 			}
 		}
 	}
-	differ := 0
 	for key, want := range v.Casefold {
 		var code rune
 		if err := json.Unmarshal([]byte(key), &code); err != nil {
 			t.Fatal(err)
 		}
 		if !reflect.DeepEqual(got[code], want) {
-			differ++
 			t.Errorf("casefold U+%04X: %U here, %U in Python", code, got[code], want)
 		}
 		delete(got, code)
 	}
-	t.Logf("casefold: %d differ, %d characters fold only here", differ, len(got))
+	for code, folded := range got {
+		t.Errorf("casefold U+%04X: %U here, unchanged in Python", code, folded)
+	}
+	// U+A7D3 is old, and its capital, U+A7D2, is new.
+	for _, c := range []struct{ got, want string }{
+		{Upper("a\ua7d3b\ua7d2c"), "A\ua7d3B\ua7d2C"},
+		{Lower("A\ua7d3B\ua7d2C\U00016ea0"), "a\ua7d3b\ua7d2c\U00016ea0"},
+		{Fold("\ua7d2STRASSE \u00df"), "\ua7d2strasse ss"},
+		{Fold("A\u13a0B\uab70C"), "a\u13a0b\u13a0c"},
+	} {
+		if c.got != c.want {
+			t.Errorf("%+q, want %+q", c.got, c.want)
+		}
+	}
 }

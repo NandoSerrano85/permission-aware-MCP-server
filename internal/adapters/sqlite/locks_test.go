@@ -8,6 +8,7 @@ package sqlite_test
 // (tests/test_state_locks.py).
 
 import (
+	"database/sql"
 	"fmt"
 	"io"
 	"os"
@@ -16,6 +17,7 @@ import (
 	"strings"
 	"syscall"
 	"testing"
+	"time"
 
 	"github.com/NandoSerrano85/permission-aware-MCP-server/internal/adapters/sqlite"
 	"github.com/NandoSerrano85/permission-aware-MCP-server/internal/domain"
@@ -140,5 +142,32 @@ func TestAPathIsNotTidiedBeforeItIsOpened(t *testing.T) {
 		if _, err := os.Stat(filepath.Join(root, filepath.Base(path))); err == nil {
 			t.Fatal(path, "made a second file")
 		}
+	}
+}
+
+// Two servers starting at once on a new file: SQLite refuses the switch to write-ahead
+// logging at once, instead of waiting, while the other holds the write lock.
+func TestANewFileInUseByAnotherProcessIsWaitedFor(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "state.sqlite")
+	other, err := sql.Open("sqlite", "file:"+path+"?_txlock=immediate")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = other.Close() }()
+	writing, err := other.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	began := time.Now()
+	time.AfterFunc(300*time.Millisecond, func() { _ = writing.Rollback() })
+	state, err := sqlite.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if waited := time.Since(began); waited < 250*time.Millisecond {
+		t.Fatal("did not have to wait:", waited)
+	}
+	if err := state.Close(); err != nil {
+		t.Fatal(err)
 	}
 }

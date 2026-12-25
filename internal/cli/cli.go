@@ -7,7 +7,6 @@ package cli
 
 import (
 	"bufio"
-	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -384,7 +383,7 @@ func (a *App) serve() error {
 		}),
 		Log: slog.New(slog.NewTextHandler(a.Stderr, nil)),
 	}
-	err = server.MCP().Run(context.Background(), mcpserver.Stdio(a.Stdin, a.Stdout))
+	err = server.Serve(a.Stdin, a.Stdout)
 	// The client closing its end is how a session over stdio finishes.
 	if errors.Is(err, io.EOF) || errors.Is(err, fs.ErrClosed) {
 		return nil
@@ -484,10 +483,7 @@ func (a *App) mode(positional []string) error {
 }
 
 func (a *App) tools(full bool) error {
-	manifest, err := mcpserver.Manifest()
-	if err != nil {
-		return err
-	}
+	manifest := mcpserver.Manifest()
 	if full {
 		fmt.Fprintln(a.Stdout, domain.Format{Indent: 2}.Encode(manifest))
 		return nil

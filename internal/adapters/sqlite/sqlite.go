@@ -15,8 +15,10 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"sync"
+	"time"
 
-	_ "modernc.org/sqlite" // the driver: SQLite in Go, so the binary needs no C library
+	driver "modernc.org/sqlite" // SQLite in Go, so the binary needs no C library
 
 	"github.com/NandoSerrano85/permission-aware-MCP-server/internal/domain"
 	"github.com/NandoSerrano85/permission-aware-MCP-server/internal/ports"
@@ -71,10 +73,21 @@ const pendingColumns = "change_id, user, ticket_number, ticket_sys_id, ticket_ve
 	"fingerprint, created_at, expires_at, token_hash, token_expires_at, approved_by, " +
 	"used_at, outcome, risk, approvals_needed"
 
+// How long to wait for another process, as in the URI below, and SQLite's code for that.
+const (
+	busyTimeout = 10 * time.Second
+	sqliteBusy  = 5
+)
+
 var errNoHead = errors.New("the audit log's head is missing")
 
 // State is the state store. Every statement binds its values; none is built from input.
-type State struct{ db *sql.DB }
+type State struct {
+	db *sql.DB
+	// There is one connection, and database/sql gives it to a waiting caller picked at
+	// random, so that one call could lose out to every later one. A mutex takes them in turn.
+	turn sync.Mutex
+}
 
 var _ ports.StateStore = (*State)(nil)
 
@@ -111,7 +124,7 @@ func Open(path string) (*State, error) {
 	// A URI, so that no character in the path is read as an option. Write-ahead logging
 	// with synchronous=FULL keeps every commit durable and lets readers not wait.
 	uri := (&url.URL{Scheme: "file", Path: path}).String() +
-		"?_pragma=busy_timeout(10000)&_pragma=journal_mode(WAL)&_pragma=synchronous(FULL)"
+		"?_pragma=busy_timeout(10000)&_pragma=synchronous(FULL)"
 	db, err := sql.Open("sqlite", uri)
 	if err != nil {
 		return nil, err
@@ -119,12 +132,30 @@ func Open(path string) (*State, error) {
 	// One connection: SQLite takes one writer at a time, and one connection cannot hold
 	// two transactions, so calls within this process take turns.
 	db.SetMaxOpenConns(1)
-	state := &State{db}
-	if err := state.prepare(); err != nil {
+	state := &State{db: db}
+	err = state.useWAL()
+	if err == nil {
+		err = state.prepare()
+	}
+	if err != nil {
 		_ = db.Close()
 		return nil, err
 	}
 	return state, nil
+}
+
+// useWAL turns on write-ahead logging, which the file then keeps. On a new file SQLite
+// reads and then writes to do that, and it does not wait to turn a read into a write: when
+// two processes start on a new file at once, one is told "database is locked" straight
+// away, whatever the busy timeout. So the wait is done here.
+func (s *State) useWAL() error {
+	for deadline := time.Now().Add(busyTimeout); ; time.Sleep(10 * time.Millisecond) {
+		_, err := s.db.Exec("PRAGMA journal_mode = WAL")
+		var failed *driver.Error
+		if !errors.As(err, &failed) || failed.Code()&0xff != sqliteBusy || time.Now().After(deadline) {
+			return err
+		}
+	}
 }
 
 func (s *State) prepare() error {
@@ -255,6 +286,8 @@ func (s *State) Mode() (string, error) {
 
 // SetMode sets the mode and returns the one it replaced.
 func (s *State) SetMode(mode string) (string, error) {
+	s.turn.Lock()
+	defer s.turn.Unlock()
 	before, err := s.setting("mode", mode)
 	if before == nil {
 		return "normal", err
@@ -264,6 +297,8 @@ func (s *State) SetMode(mode string) (string, error) {
 
 // AddPending stores a previewed change.
 func (s *State) AddPending(p domain.PendingChange) error {
+	s.turn.Lock()
+	defer s.turn.Unlock()
 	_, err := s.db.Exec(
 		"INSERT INTO pending (change_id, user, ticket_number, ticket_sys_id, ticket_version, work_note, "+
 			"state, fingerprint, created_at, expires_at, risk, approvals_needed) "+
@@ -275,6 +310,8 @@ func (s *State) AddPending(p domain.PendingChange) error {
 
 // Pending returns the change with this id, or nil.
 func (s *State) Pending(changeID string) (*domain.PendingChange, error) {
+	s.turn.Lock()
+	defer s.turn.Unlock()
 	var p domain.PendingChange
 	var risk sql.NullString
 	var needed sql.NullInt64
@@ -300,6 +337,8 @@ func (s *State) Pending(changeID string) (*domain.PendingChange, error) {
 
 // PurgePending deletes changes that expired before the given time, with their approvals.
 func (s *State) PurgePending(expiredBefore float64) error {
+	s.turn.Lock()
+	defer s.turn.Unlock()
 	return s.transaction(func(c conn) error {
 		if _, err := c.exec("DELETE FROM approvals WHERE change_id IN "+
 			"(SELECT change_id FROM pending WHERE expires_at < ?)", expiredBefore); err != nil {
@@ -312,6 +351,8 @@ func (s *State) PurgePending(expiredBefore float64) error {
 
 // AddApproval records one approval and returns every approver so far.
 func (s *State) AddApproval(changeID, approver string, at float64) (added bool, approvers []string, err error) {
+	s.turn.Lock()
+	defer s.turn.Unlock()
 	err = s.transaction(func(c conn) error {
 		if added, err = changedOne(c.exec(
 			"INSERT INTO approvals VALUES (?, ?, ?) ON CONFLICT DO NOTHING", changeID, approver, at)); err != nil {
@@ -343,11 +384,15 @@ func names(rows *sql.Rows, err error) ([]string, error) {
 
 // Approvals lists who has approved the change, oldest first.
 func (s *State) Approvals(changeID string) ([]string, error) {
+	s.turn.Lock()
+	defer s.turn.Unlock()
 	return names(s.db.Query(approversQuery, changeID))
 }
 
 // NoteShown records the first time an operator was shown a change.
 func (s *State) NoteShown(changeID, operator, channel, risk string, words int, at float64) error {
+	s.turn.Lock()
+	defer s.turn.Unlock()
 	_, err := s.db.Exec("INSERT INTO reviews VALUES (?, ?, ?, ?, ?, ?, ?, NULL) ON CONFLICT DO NOTHING",
 		changeID, operator, channel, risk, words, at, at)
 	return err
@@ -355,6 +400,8 @@ func (s *State) NoteShown(changeID, operator, channel, risk string, words int, a
 
 // NoteDecided records an operator's approval, never moving an earlier one.
 func (s *State) NoteDecided(changeID, operator, channel, risk string, words int, at float64) error {
+	s.turn.Lock()
+	defer s.turn.Unlock()
 	_, err := s.db.Exec("INSERT INTO reviews VALUES (?, ?, ?, ?, ?, ?, NULL, ?) "+
 		"ON CONFLICT (change_id, operator) DO UPDATE SET decided_at = excluded.decided_at, "+
 		"channel = excluded.channel WHERE reviews.decided_at IS NULL",
@@ -364,6 +411,8 @@ func (s *State) NoteDecided(changeID, operator, channel, risk string, words int,
 
 // Reviews are those begun at or after since, oldest first.
 func (s *State) Reviews(since float64, operator string) ([]domain.Review, error) {
+	s.turn.Lock()
+	defer s.turn.Unlock()
 	rows, err := s.db.Query(
 		"SELECT change_id, operator, channel, risk, words, seen_at, shown_at, decided_at "+
 			"FROM reviews WHERE seen_at >= ? AND (? = '' OR operator = ?) "+
@@ -386,12 +435,16 @@ func (s *State) Reviews(since float64, operator string) ([]domain.Review, error)
 
 // PurgeReviews deletes reviews begun before the given time.
 func (s *State) PurgeReviews(before float64) error {
+	s.turn.Lock()
+	defer s.turn.Unlock()
 	_, err := s.db.Exec("DELETE FROM reviews WHERE seen_at < ?", before)
 	return err
 }
 
 // Setting returns a setting and whether it is set.
 func (s *State) Setting(key string) (string, bool, error) {
+	s.turn.Lock()
+	defer s.turn.Unlock()
 	var value string
 	err := s.db.QueryRow("SELECT value FROM settings WHERE key = ?", key).Scan(&value)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -418,6 +471,8 @@ func (s *State) setting(key, value string) (before *string, err error) {
 
 // SetSetting sets a setting and returns the value it replaced, or "".
 func (s *State) SetSetting(key, value string) (string, error) {
+	s.turn.Lock()
+	defer s.turn.Unlock()
 	before, err := s.setting(key, value)
 	if before == nil {
 		return "", err
@@ -427,6 +482,8 @@ func (s *State) SetSetting(key, value string) (string, error) {
 
 // AddCursor stores a search cursor.
 func (s *State) AddCursor(c domain.SearchCursor) error {
+	s.turn.Lock()
+	defer s.turn.Unlock()
 	_, err := s.db.Exec("INSERT INTO cursors VALUES (?, ?, ?, ?, ?, ?)",
 		c.Key, c.User, c.Binding, c.Position, c.CreatedAt, c.ExpiresAt)
 	return err
@@ -434,6 +491,8 @@ func (s *State) AddCursor(c domain.SearchCursor) error {
 
 // Cursor returns the cursor stored under key, or nil.
 func (s *State) Cursor(key string) (*domain.SearchCursor, error) {
+	s.turn.Lock()
+	defer s.turn.Unlock()
 	var c domain.SearchCursor
 	err := s.db.QueryRow("SELECT key, user, binding, position, created_at, expires_at FROM cursors WHERE key = ?", key).
 		Scan(&c.Key, &c.User, &c.Binding, &c.Position, &c.CreatedAt, &c.ExpiresAt)
@@ -448,12 +507,16 @@ func (s *State) Cursor(key string) (*domain.SearchCursor, error) {
 
 // PurgeCursors deletes cursors that expired before the given time.
 func (s *State) PurgeCursors(expiredBefore float64) error {
+	s.turn.Lock()
+	defer s.turn.Unlock()
 	_, err := s.db.Exec("DELETE FROM cursors WHERE expires_at < ?", expiredBefore)
 	return err
 }
 
 // Approve attaches an approval. False if the change is unknown, used or already approved.
 func (s *State) Approve(changeID, tokenHash string, tokenExpiresAt float64, approvedBy string) (bool, error) {
+	s.turn.Lock()
+	defer s.turn.Unlock()
 	return changedOne(s.db.Exec(
 		"UPDATE pending SET token_hash = ?, token_expires_at = ?, approved_by = ? "+
 			"WHERE change_id = ? AND used_at IS NULL AND token_hash IS NULL",
@@ -462,12 +525,16 @@ func (s *State) Approve(changeID, tokenHash string, tokenExpiresAt float64, appr
 
 // MarkUsed claims the change for one commit. The WHERE clause makes this single-use.
 func (s *State) MarkUsed(changeID string, at float64) (bool, error) {
+	s.turn.Lock()
+	defer s.turn.Unlock()
 	return changedOne(s.db.Exec(
 		"UPDATE pending SET used_at = ? WHERE change_id = ? AND used_at IS NULL", at, changeID))
 }
 
 // RecordOutcome keeps a claimed change's outcome, once.
 func (s *State) RecordOutcome(changeID, outcome string) (bool, error) {
+	s.turn.Lock()
+	defer s.turn.Unlock()
 	return changedOne(s.db.Exec(
 		"UPDATE pending SET outcome = ? WHERE change_id = ? AND used_at IS NOT NULL AND outcome IS NULL",
 		outcome, changeID))
@@ -476,6 +543,8 @@ func (s *State) RecordOutcome(changeID, outcome string) (bool, error) {
 // CountCalls counts one call. The write lock makes the counts exact across processes, and
 // one transaction for every key keeps it to one commit per call.
 func (s *State) CountCalls(keys []ports.RateKey, windowStart, forgetBefore float64) (counts []int, err error) {
+	s.turn.Lock()
+	defer s.turn.Unlock()
 	err = s.transaction(func(c conn) error {
 		fresh := false
 		for _, key := range keys {
@@ -508,6 +577,8 @@ func (s *State) CountCalls(keys []ports.RateKey, windowStart, forgetBefore float
 
 // Hold keeps key held until the later of until and any time it is already held to.
 func (s *State) Hold(key string, until float64) error {
+	s.turn.Lock()
+	defer s.turn.Unlock()
 	_, err := s.db.Exec("INSERT INTO holds VALUES (?, ?) "+
 		"ON CONFLICT (key) DO UPDATE SET until = max(until, excluded.until)", key, until)
 	return err
@@ -515,6 +586,8 @@ func (s *State) Hold(key string, until float64) error {
 
 // HeldUntil says when the hold on key ends, if it was ever held.
 func (s *State) HeldUntil(key string) (float64, bool, error) {
+	s.turn.Lock()
+	defer s.turn.Unlock()
 	var until float64
 	err := s.db.QueryRow("SELECT until FROM holds WHERE key = ?", key).Scan(&until)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -527,6 +600,8 @@ func (s *State) HeldUntil(key string) (float64, bool, error) {
 // not to the last line means that appending after the newest lines were deleted leaves a
 // visible gap instead of covering it.
 func (s *State) AppendAudit(at float64, session, user, tool, argsHash, outcome, detail string) (domain.AuditEntry, error) {
+	s.turn.Lock()
+	defer s.turn.Unlock()
 	entry := domain.AuditEntry{At: at, Session: session, User: user, Tool: tool,
 		ArgsHash: argsHash, Outcome: outcome, Detail: detail}
 	err := s.transaction(func(c conn) error {
@@ -587,12 +662,16 @@ func entries(rows *sql.Rows, err error) ([]domain.AuditEntry, error) {
 
 // AuditEntries returns every entry, or one session's.
 func (s *State) AuditEntries(session string) ([]domain.AuditEntry, error) {
+	s.turn.Lock()
+	defer s.turn.Unlock()
 	return entries(s.db.Query(
 		"SELECT "+auditColumns+" FROM audit WHERE (? = '' OR session = ?) ORDER BY seq", session, session))
 }
 
 // AuditSnapshot reads every entry and the recorded head at one instant.
 func (s *State) AuditSnapshot() (all []domain.AuditEntry, head *domain.AuditHead, err error) {
+	s.turn.Lock()
+	defer s.turn.Unlock()
 	err = s.transaction(func(c conn) error {
 		if all, err = entries(c.query("SELECT " + auditColumns + " FROM audit ORDER BY seq")); err != nil {
 			return err

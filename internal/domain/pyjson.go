@@ -231,10 +231,14 @@ func number(n json.Number) string {
 
 // Decode reads one JSON value, keeping the order of object members and the text of
 // numbers. A repeated member keeps its first place and its last value, as in Python.
+//
+// It also reads NaN, Infinity and -Infinity, which are not JSON but which Python accepts:
+// NaN as a float64, the only one returned, and the infinities as numbers out of range.
 func Decode(data []byte) (any, error) {
+	data, nan := constants(data)
 	decoder := json.NewDecoder(bytes.NewReader(data))
 	decoder.UseNumber()
-	value, err := decodeValue(decoder, 0)
+	value, err := decodeValue(decoder, 0, nan)
 	if err != nil {
 		return nil, err
 	}
@@ -244,16 +248,36 @@ func Decode(data []byte) (any, error) {
 	return value, nil
 }
 
-// The deepest nesting the Python server reads: a value of any kind inside more than this
-// many lists and objects is a parse error there.
-const maxDepth = 200
+// What the Python server reads: a value of any kind inside more than maxDepth lists and
+// objects is a parse error there, and so is a number with more than MaxDigits digits
+// before any point or exponent.
+const (
+	maxDepth  = 200
+	MaxDigits = 4300
+)
 
-// ErrTooDeep reports JSON nested past what the Python server reads.
-var ErrTooDeep = errors.New("JSON nested too deeply")
+// ErrTooBig reports JSON nested deeper, or with a longer number, than the Python server
+// reads. ErrLongInteger reports a long whole number, at which Python's own json module
+// gives up as well, so that not even a request's id can be made out.
+var (
+	ErrTooBig      = errors.New("JSON nested too deeply, or a number too long")
+	ErrLongInteger = errors.New("JSON with a whole number that is too long")
+)
 
-func decodeValue(decoder *json.Decoder, depth int) (any, error) {
+func checkLength(number []byte) error {
+	digits := bytes.TrimPrefix(number, []byte("-"))
+	switch end := bytes.IndexAny(digits, ".eE"); {
+	case end < 0 && len(digits) > MaxDigits:
+		return ErrLongInteger
+	case end > MaxDigits:
+		return ErrTooBig
+	}
+	return nil
+}
+
+func decodeValue(decoder *json.Decoder, depth int, nan json.Number) (any, error) {
 	if depth > maxDepth {
-		return nil, ErrTooDeep
+		return nil, ErrTooBig
 	}
 	token, err := decoder.Token()
 	if err != nil {
@@ -261,6 +285,12 @@ func decodeValue(decoder *json.Decoder, depth int) (any, error) {
 	}
 	delim, ok := token.(json.Delim)
 	if !ok {
+		if nan != "" && token == nan {
+			return math.NaN(), nil
+		}
+		if number, ok := token.(json.Number); ok {
+			return number, checkLength([]byte(number))
+		}
 		return token, nil
 	}
 	switch delim {
@@ -272,7 +302,7 @@ func decodeValue(decoder *json.Decoder, depth int) (any, error) {
 			if err != nil {
 				return nil, err
 			}
-			value, err := decodeValue(decoder, depth+1)
+			value, err := decodeValue(decoder, depth+1, nan)
 			if err != nil {
 				return nil, err
 			}
@@ -289,7 +319,7 @@ func decodeValue(decoder *json.Decoder, depth int) (any, error) {
 	case '[':
 		list := []any{}
 		for decoder.More() {
-			value, err := decodeValue(decoder, depth+1)
+			value, err := decodeValue(decoder, depth+1, nan)
 			if err != nil {
 				return nil, err
 			}
@@ -299,6 +329,142 @@ func decodeValue(decoder *json.Decoder, depth int) (any, error) {
 		return list, err
 	}
 	return nil, errors.New("unexpected JSON delimiter")
+}
+
+// constants puts numbers that Go's decoder reads in place of NaN and the infinities. It
+// returns the number that stands for NaN, which is one the data does not contain, or ""
+// if there is none. The spaces keep it from joining what is beside it: 1NaN stays an error.
+func constants(data []byte) ([]byte, json.Number) {
+	if !bytes.Contains(data, []byte("NaN")) && !bytes.Contains(data, []byte("Infinity")) {
+		return data, ""
+	}
+	nan := "0e7"
+	for bytes.Contains(data, []byte(nan)) {
+		nan += "7"
+	}
+	out := make([]byte, 0, len(data)+16)
+	inString := false
+	for len(data) > 0 {
+		size := 1
+		switch rest := data; {
+		case inString && data[0] == '\\' && len(data) > 1:
+			size = 2
+		case data[0] == '"':
+			inString = !inString
+		case inString:
+		case bytes.HasPrefix(rest, []byte("NaN")):
+			out, data = append(out, " "+nan+" "...), data[3:]
+			continue
+		case bytes.HasPrefix(rest, []byte("Infinity")):
+			out, data = append(out, " 1e999 "...), data[8:]
+			continue
+		case bytes.HasPrefix(rest, []byte("-Infinity")):
+			out, data = append(out, " -1e999 "...), data[9:]
+			continue
+		}
+		out, data = append(out, data[:size]...), data[size:]
+	}
+	return out, json.Number(nan)
+}
+
+// Members returns the raw value of each member of a JSON object, however deeply the values
+// are nested, or an error if the data is not one well-formed object, or if it holds a whole
+// number that is too long. Go's own decoder gives up at 10,000 levels, before it can say
+// whether what follows is well formed.
+func Members(data []byte) (map[string][]byte, error) {
+	data, _ = constants(data)
+	malformed := errors.New("not a JSON object")
+	const space = " \t\r\n"
+	// What may come next: a value, a name, a colon, or what follows a value.
+	const value, name, colon, after = 0, 1, 2, 3
+	next, opened := value, false // opened: a bracket was just opened, and may close at once
+	var open []byte              // the brackets not yet closed
+	members := map[string][]byte{}
+	member, start := "", 0
+	for at := 0; ; {
+		at += len(data[at:]) - len(bytes.TrimLeft(data[at:], space))
+		if at == len(data) {
+			return nil, malformed
+		}
+		c, first, ended := data[at], opened, false
+		opened = false
+		if len(open) == 1 && next == value {
+			start = at
+		}
+		switch {
+		case (c == '{' || c == '[') && next == value:
+			if len(open) == 0 && c == '[' {
+				return nil, malformed
+			}
+			open, opened = append(open, c), true
+			if c == '{' {
+				next = name
+			}
+			at++
+		case (c == '}' || c == ']') && len(open) > 0 && open[len(open)-1] == c-2 && (next == after || first):
+			open, ended = open[:len(open)-1], true
+			at++
+		case c == ',' && next == after:
+			next = value
+			if open[len(open)-1] == '{' {
+				next = name
+			}
+			at++
+		case c == ':' && next == colon:
+			next = value
+			at++
+		case next == value || (next == name && c == '"'):
+			size := tokenLength(data[at:])
+			token := data[at : at+size]
+			if len(open) == 0 || !json.Valid(token) {
+				return nil, malformed
+			}
+			if token[0] != '"' && errors.Is(checkLength(token), ErrLongInteger) {
+				return nil, ErrLongInteger
+			}
+			at += size
+			if ended = next == value; !ended {
+				next = colon
+				if len(open) == 1 {
+					_ = json.Unmarshal(token, &member) // a valid string, as just checked
+				}
+			}
+		default:
+			return nil, malformed
+		}
+		if !ended {
+			continue
+		}
+		next = after
+		switch len(open) {
+		case 0:
+			if len(bytes.TrimLeft(data[at:], space)) > 0 {
+				return nil, malformed
+			}
+			return members, nil
+		case 1:
+			members[member] = data[start:at]
+		}
+	}
+}
+
+// tokenLength is the length of the string, number or word that data starts with.
+func tokenLength(data []byte) int {
+	if data[0] != '"' {
+		if end := bytes.IndexAny(data, " \t\r\n,:[]{}\""); end > 0 {
+			return end
+		}
+		return len(data)
+	}
+	for at := 1; at < len(data); at++ {
+		switch data[at] {
+		case '\\':
+			at++
+		case '"':
+			return at + 1
+		}
+	}
+	return len(data)
 }
 
 // LoneSurrogate reports whether raw JSON escapes half of a surrogate pair on its own.

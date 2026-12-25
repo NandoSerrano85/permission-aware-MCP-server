@@ -8,12 +8,8 @@ package mcpserver
 import (
 	"crypto/sha256"
 	"encoding/hex"
-	"encoding/json"
-	"errors"
 	"slices"
 	"strings"
-
-	"github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"github.com/NandoSerrano85/permission-aware-MCP-server/internal/domain"
 )
@@ -26,111 +22,79 @@ const Instructions = "Tools for reading support tickets and knowledge articles, 
 
 // All four hints are set on every tool, so no client has to fall back on a default: the
 // specification's defaults assume the worst.
-func hints(readOnly, destructive, idempotent bool) *mcp.ToolAnnotations {
-	openWorld := false
-	return &mcp.ToolAnnotations{ReadOnlyHint: readOnly, DestructiveHint: &destructive,
-		IdempotentHint: idempotent, OpenWorldHint: &openWorld}
+func hints(readOnly, destructive, idempotent bool) domain.Object {
+	return domain.Object{{Key: "readOnlyHint", Value: readOnly}, {Key: "destructiveHint", Value: destructive},
+		{Key: "idempotentHint", Value: idempotent}, {Key: "openWorldHint", Value: false}}
 }
 
 // optional is the schema of a parameter that may be a string or null.
 const optional = `{"anyOf":[{"type":"string"},{"type":"null"}],"default":null}`
 
-func definitions() []*mcp.Tool {
-	read := func() *mcp.ToolAnnotations { return hints(true, false, true) }
-	schema := func(text string) json.RawMessage {
-		return json.RawMessage(strings.ReplaceAll(text, "OPTIONAL", optional))
+// tool is one definition, its members in the order the Python server sends them.
+func tool(name, title, description, schema string, hints domain.Object) domain.Object {
+	parsed, err := domain.Decode([]byte(strings.ReplaceAll(schema, "OPTIONAL", optional)))
+	if err != nil {
+		panic(err) // the schemas are constants, and every test reads them
 	}
-	return []*mcp.Tool{
-		{
-			Name:  domain.SearchTickets,
-			Title: "Search tickets",
-			Description: "Search tickets by words in the short description. Returns at most `limit`\n" +
-				"(1 to 20) summaries of tickets you are allowed to see. Use get_ticket for a\n" +
-				"ticket's description. If the result has `next_cursor`, pass it as `cursor`\n" +
-				"with the same `text` for the next page.",
-			InputSchema: schema(`{"properties":{"text":{"type":"string"},"limit":{"default":10,"type":"integer"},` +
-				`"cursor":OPTIONAL},"required":["text"],"type":"object"}`),
-			Annotations: read(),
-		},
-		{
-			Name:        domain.GetTicket,
-			Title:       "Read a ticket",
-			Description: "Read one ticket, with its description, by its number, for example INC0010001.",
-			InputSchema: schema(`{"properties":{"number":{"type":"string"}},"required":["number"],"type":"object"}`),
-			Annotations: read(),
-		},
-		{
-			Name:        domain.SearchKnowledge,
-			Title:       "Search knowledge articles",
-			Description: "Search published knowledge articles by words in the title.",
-			InputSchema: schema(`{"properties":{"text":{"type":"string"},"limit":{"default":5,"type":"integer"}},` +
-				`"required":["text"],"type":"object"}`),
-			Annotations: read(),
-		},
-		{
-			Name:  domain.WriteTool,
-			Title: "Propose or apply a ticket change",
-			Description: "Propose or apply a change to a ticket. Always two calls.\n\n" +
-				"1. mode \"dry_run\" with `number` and a `work_note`, a `state`, or both. Nothing is\n" +
-				"   written. Returns a preview and a `change_id` that expires in a few minutes.\n" +
-				"2. mode \"commit\" with that `change_id` and the `approval_token` a human operator\n" +
-				"   gives you after approving the change in their terminal. You cannot obtain the\n" +
-				"   token yourself; ask the user for it. The ticket is read again after the\n" +
-				"   write; report it as done only if the result says \"confirmed\": true. Repeating\n" +
-				"   a commit writes nothing and returns the first commit's result.",
-			InputSchema: schema(`{"properties":{"mode":{"enum":["dry_run","commit"],"type":"string"},` +
-				`"number":OPTIONAL,"work_note":OPTIONAL,"state":OPTIONAL,"change_id":OPTIONAL,` +
-				`"approval_token":OPTIONAL},"required":["mode"],"type":"object"}`),
-			// A state change overwrites the old state, and a second commit is refused.
-			Annotations: hints(false, true, false),
-		},
-	}
+	return domain.Object{{Key: "name", Value: name}, {Key: "title", Value: title},
+		{Key: "description", Value: description}, {Key: "inputSchema", Value: parsed},
+		{Key: "annotations", Value: hints}}
 }
 
-// ordered returns object's members with those named first, in that order.
-func ordered(object domain.Object, keys ...string) domain.Object {
-	rank := func(key string) int {
-		if i := slices.Index(keys, key); i >= 0 {
-			return i
-		}
-		return len(keys)
+// definitions are the tools in the order they are listed.
+func definitions() []domain.Object {
+	read := hints(true, false, true)
+	return []domain.Object{
+		tool(domain.SearchTickets,
+			"Search tickets",
+			"Search tickets by words in the short description. Returns at most `limit`\n"+
+				"(1 to 20) summaries of tickets you are allowed to see. Use get_ticket for a\n"+
+				"ticket's description. If the result has `next_cursor`, pass it as `cursor`\n"+
+				"with the same `text` for the next page.",
+			`{"properties":{"text":{"type":"string"},"limit":{"default":10,"type":"integer"},`+
+				`"cursor":OPTIONAL},"required":["text"],"type":"object"}`,
+			read),
+		tool(domain.GetTicket,
+			"Read a ticket",
+			"Read one ticket, with its description, by its number, for example INC0010001.",
+			`{"properties":{"number":{"type":"string"}},"required":["number"],"type":"object"}`,
+			read),
+		tool(domain.SearchKnowledge,
+			"Search knowledge articles",
+			"Search published knowledge articles by words in the title.",
+			`{"properties":{"text":{"type":"string"},"limit":{"default":5,"type":"integer"}},`+
+				`"required":["text"],"type":"object"}`,
+			read),
+		tool(domain.WriteTool,
+			"Propose or apply a ticket change",
+			"Propose or apply a change to a ticket. Always two calls.\n\n"+
+				"1. mode \"dry_run\" with `number` and a `work_note`, a `state`, or both. Nothing is\n"+
+				"   written. Returns a preview and a `change_id` that expires in a few minutes.\n"+
+				"2. mode \"commit\" with that `change_id` and the `approval_token` a human operator\n"+
+				"   gives you after approving the change in their terminal. You cannot obtain the\n"+
+				"   token yourself; ask the user for it. The ticket is read again after the\n"+
+				"   write; report it as done only if the result says \"confirmed\": true. Repeating\n"+
+				"   a commit writes nothing and returns the first commit's result.",
+			`{"properties":{"mode":{"enum":["dry_run","commit"],"type":"string"},`+
+				`"number":OPTIONAL,"work_note":OPTIONAL,"state":OPTIONAL,"change_id":OPTIONAL,`+
+				`"approval_token":OPTIONAL},"required":["mode"],"type":"object"}`,
+			// A state change overwrites the old state, and a second commit is refused.
+			hints(false, true, false)),
 	}
-	sorted := slices.Clone(object)
-	slices.SortStableFunc(sorted, func(a, b domain.Field) int { return rank(a.Key) - rank(b.Key) })
-	return sorted
 }
 
 // Manifest is every tool definition and the instructions, with a SHA-256 over both, so
 // that a client or reviewer can tell when a tool's name, description, schema or hints
 // change.
-func Manifest() (domain.Object, error) {
+func Manifest() domain.Object {
 	tools := definitions()
-	slices.SortFunc(tools, func(a, b *mcp.Tool) int { return strings.Compare(a.Name, b.Name) })
+	name := func(tool domain.Object) string { v, _ := tool.Get("name"); return v.(string) }
+	slices.SortFunc(tools, func(a, b domain.Object) int { return strings.Compare(name(a), name(b)) })
 	list := make([]any, len(tools))
 	for i, tool := range tools {
-		encoded, err := json.Marshal(tool)
-		if err != nil {
-			return nil, err
-		}
-		decoded, err := domain.Decode(encoded)
-		if err != nil {
-			return nil, err
-		}
-		// The order the Python server prints, so that the two outputs can be compared.
-		object, ok := decoded.(domain.Object)
-		if !ok {
-			return nil, errors.New("a tool is not an object")
-		}
-		object = ordered(object, "name", "title", "description", "inputSchema", "annotations")
-		if hinted, ok := object.Get("annotations"); ok {
-			if annotations, ok := hinted.(domain.Object); ok {
-				object.Set("annotations", ordered(annotations,
-					"readOnlyHint", "destructiveHint", "idempotentHint", "openWorldHint"))
-			}
-		}
-		list[i] = object
+		list[i] = tool
 	}
 	body := domain.Object{{Key: "instructions", Value: Instructions}, {Key: "tools", Value: list}}
 	sum := sha256.Sum256([]byte(domain.Format{SortKeys: true}.Encode(body)))
-	return append(domain.Object{{Key: "sha256", Value: hex.EncodeToString(sum[:])}}, body...), nil
+	return append(domain.Object{{Key: "sha256", Value: hex.EncodeToString(sum[:])}}, body...)
 }

@@ -1,83 +1,85 @@
 package mcpserver
 
 import (
-	"bufio"
 	"bytes"
 	"encoding/json"
 	"strings"
 	"testing"
+
+	"github.com/NandoSerrano85/permission-aware-MCP-server/internal/domain"
 )
 
-func TestOnlyWellFormedMessagesReachTheSDK(t *testing.T) {
+func TestOnlyWellFormedMessagesAreActedOn(t *testing.T) {
+	const ping = `{"jsonrpc":"2.0","id":1,"method":"ping"`
 	for _, test := range []struct {
-		line    string
-		forward bool
-		code    int // of the answer, when there is one
+		line   string
+		method string // of the message read, when there is one
+		code   int    // of the answer, when there is one
+		id     string // in that answer
 	}{
-		{`{"jsonrpc":"2.0","id":1,"method":"ping"}`, true, 0},
-		{`{"jsonrpc":"2.0","method":"notifications/initialized"}`, true, 0},
-		{`not json`, false, 0},
-		{`{}`, false, 0},
-		{`[]`, false, 0},
-		{`[{"jsonrpc":"2.0","id":1,"method":"ping"}]`, false, 0},
-		{`{"jsonrpc":"2.0","id":1,"method":"ping"} {}`, false, 0},
-		{`{"jsonrpc":"2.0","id":1,"result":{}}`, false, 0},
-		{`{"jsonrpc":"1.0","id":1,"method":"ping"}`, false, -32600},
-		{`{"jsonrpc":"2.0","id":1.5,"method":"ping"}`, false, -32600},
-		{`{"jsonrpc":"2.0","id":true,"method":"ping"}`, false, -32600},
-		{`{"jsonrpc":"2.0","id":1,"method":5}`, false, -32600},
-		{`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":5}`, false, -32600},
-		{`{"jsonrpc":"2.0","id":1,"method":""}`, false, -32601},
-		{`{"jsonrpc":"2.0","id":1,"method":"tools/call"}`, false, -32602},
-		{`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":5}}`, false, -32602},
-		{`{"jsonrpc":"2.0","method":"tools/call","params":{"name":"get_ticket"}}`, false, 0},
-		{`{"jsonrpc":"2.0","id":1,"method":"ping","params":{"x":"\ud800"}}`, false, -32700},
-		// Each of these ended the session, or was dropped unanswered.
-		{`{"jsonrpc":"2.0","id":1,"method":"ping"} ` + "\t", true, 0},
-		{`{"jsonrpc":"2.0","id":1,"method":"ping","error":1}`, true, 0},
-		{`{"jsonrpc":5,"jsonrpc":"2.0","id":1,"method":"ping"}`, true, 0},
-		{`{"jsonrpc":"2.0","id":1,"method":"ping","params":null,"x":1e400}`, true, 0},
-		{`{"jsonrpc":"2.0","id":1,"method":"ping","params":{"x":[NaN,Infinity,-Infinity,"NaN \" Infinity"]}}`, true, 0},
-		{`{"jsonrpc":"2.0","id":1,"method":"ping","params":NaN}`, false, -32600},
-		{`{"jsonrpc":"2.0","id":NaN,"method":"ping"}`, false, -32600},
-		{nested(198), true, 0},
-		{strings.Replace(nested(198), "[]", "[1]", 1), false, -32700}, // a value counts too
-		{nested(199), false, -32700},
-		{nested(20000), false, -32700},
+		{ping + `}`, "ping", 0, ""},
+		{`{"jsonrpc":"2.0","method":"notifications/initialized"}`, "notifications/initialized", 0, ""},
+		{`not json`, "", 0, ""},
+		{`{}`, "", 0, ""},
+		{`[]`, "", 0, ""},
+		{`[` + ping + `}]`, "", 0, ""},
+		{ping + `} {}`, "", 0, ""},
+		{`{"jsonrpc":"2.0","id":1,"result":{}}`, "", 0, ""},
+		{`{"jsonrpc":"1.0","id":1,"method":"ping"}`, "", codeInvalidRequest, "1"},
+		{`{"jsonrpc":"2.0","id":1.5,"method":"ping"}`, "", codeInvalidRequest, "null"},
+		{`{"jsonrpc":"2.0","id":true,"method":"ping"}`, "", codeInvalidRequest, "null"},
+		{`{"jsonrpc":"2.0","id":NaN,"method":"ping"}`, "", codeInvalidRequest, "null"},
+		{`{"jsonrpc":"2.0","id":1,"method":5}`, "", codeInvalidRequest, "1"},
+		{`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":5}`, "", codeInvalidRequest, "1"},
+		{ping + `,"params":NaN}`, "", codeInvalidRequest, "1"},
+		{ping + `,"params":{"x":"\ud800"}}`, "", codeParse, "1"},
+		{ping + `,"params":{"x":[NaN,Infinity,-Infinity,"NaN \" Infinity"]}}`, "ping", 0, ""},
+		{ping + `,"params":{"x":1NaN}}`, "", 0, ""},
+		{ping + `,"params":null,"x":1e400}`, "ping", 0, ""},
+		{ping + `,"error":1}`, "ping", 0, ""},
+		{`{"jsonrpc":5,"jsonrpc":"2.0","id":1,"method":"ping"} ` + "\t", "ping", 0, ""},
+		{nested(198, "]"), "tools/call", 0, ""},
+		{strings.Replace(nested(198, "]"), "[]", "[1]", 1), "", codeParse, "1"}, // a value counts too
+		{nested(199, "]"), "", codeParse, "1"},
+		// Past the 10,000 levels at which Go's own decoder gives up.
+		{nested(20_000, "]"), "", codeParse, "1"},
+		{nested(20_000, "}"), "", 0, ""},
+		{ping + `,"x":` + strings.Repeat("9", domain.MaxDigits) + `}`, "ping", 0, ""},
+		{ping + `,"x":1` + strings.Repeat("9", domain.MaxDigits) + `}`, "", codeParse, "null"},
+		{ping + `,"x":1` + strings.Repeat("9", domain.MaxDigits) + `.5}`, "", codeParse, "1"},
 	} {
-		forward, answer := screen([]byte(test.line))
-		var said struct {
-			Error struct{ Code int }
+		message, answer := parse([]byte(test.line))
+		method, code, id := "", 0, ""
+		if message != nil {
+			method = message.method
 		}
 		if answer != nil {
-			if err := json.Unmarshal(answer, &said); err != nil {
+			var said struct {
+				ID    json.RawMessage
+				Error struct{ Code int }
+			}
+			if err := json.Unmarshal([]byte(domain.Result.Encode(answer)), &said); err != nil {
 				t.Fatal(test.line, err)
 			}
+			code, id = said.Error.Code, string(said.ID)
 		}
-		if (forward != nil) != test.forward || said.Error.Code != test.code {
-			t.Errorf("%.120s: forwarded %.120q, answered %s", test.line, forward, answer)
-		}
-		var message map[string]json.RawMessage
-		if forward != nil && json.Unmarshal(forward, &message) == nil {
-			for member := range message {
-				if member != "jsonrpc" && member != "id" && member != "method" && member != "params" {
-					t.Errorf("%s: passed on %q", test.line, member)
-				}
-			}
+		if method != test.method || code != test.code || id != test.id {
+			t.Errorf("%.120s: read %q, answered %d to %s", test.line, method, code, id)
 		}
 	}
 }
 
-func TestAnOverlongLineIsAnsweredAndNotRead(t *testing.T) {
-	ping := `{"jsonrpc":"2.0","id":1,"method":"ping"}`
-	in := bufio.NewReader(strings.NewReader(
-		`{"jsonrpc":"2.0","id":2,"method":"` + strings.Repeat("x", maxLine) + "\"}\n" + ping + "\r" + ping + "\n"))
-	var sdk, out bytes.Buffer
-	if err := filter(in, &sdk, &out); err != nil {
+// Neither SDK rule holds here: a line may be of any length, and a carriage return ends one.
+func TestALongLineIsRead(t *testing.T) {
+	const ping = `{"jsonrpc":"2.0","id":1,"method":"ping"}`
+	long := `{"jsonrpc":"2.0","id":2,"method":"ping","params":{"x":"` + strings.Repeat("x", 17<<20) + `"}}`
+	var out bytes.Buffer
+	if err := (&Server{}).Serve(strings.NewReader(long+"\n"+ping+"\r"+ping), &out); err != nil {
 		t.Fatal(err)
 	}
-	if sdk.String() != ping+"\n"+ping+"\n" || !strings.Contains(out.String(), `"id":null`) {
-		t.Fatalf("%.80q %q", sdk.String(), out.String())
+	const pong = `{"jsonrpc":"2.0","id":1,"result":{}}` + "\n"
+	if want := strings.Replace(pong, "1", "2", 1) + pong + pong; out.String() != want {
+		t.Fatalf("%q", out.String())
 	}
 }
 
@@ -96,22 +98,55 @@ func TestBrokenTextIsReadAsPythonReadsIt(t *testing.T) {
 }
 
 // nested is a call whose arguments hold this many lists, one inside another.
-func nested(lists int) string {
+func nested(lists int, closing string) string {
 	return `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"get_ticket","arguments":{"x":` +
-		strings.Repeat("[", lists) + strings.Repeat("]", lists) + `}}}`
+		strings.Repeat("[", lists) + strings.Repeat(closing, lists) + `}}}`
 }
 
-func FuzzScreen(f *testing.F) {
+func FuzzParse(f *testing.F) {
 	f.Add([]byte(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"x"}}`))
-	f.Add([]byte(`{"jsonrpc":"2.0","id":1,"method":"ping","params":null}`))
+	f.Add([]byte(`{"jsonrpc":"2.0","id":1,"method":"ping","params":null,"x":[NaN,-Infinity]}`))
+	f.Add([]byte(`{"jsonrpc":"2.0","id":"\ud800","method":"ping"}`))
 	f.Fuzz(func(t *testing.T, line []byte) {
-		if bytes.ContainsAny(line, "\r\n") {
-			return
+		message, answer := parse(line)
+		if message != nil && answer != nil {
+			t.Fatalf("%q: read and refused", line)
 		}
-		forward, answer := screen(line)
-		for _, message := range [][]byte{forward, answer} {
-			if message != nil && (!json.Valid(message) || bytes.ContainsRune(message, '\n')) {
-				t.Fatalf("%q: not one line of JSON: %q", line, message)
+		if message != nil && message.params != nil && !isObject(message.params) {
+			t.Fatalf("%q: params %T", line, message.params)
+		}
+		if answer != nil {
+			if said := domain.Result.Encode(answer); !json.Valid([]byte(said)) || strings.Contains(said, "\n") {
+				t.Fatalf("%q: not one line of JSON: %q", line, said)
+			}
+		}
+	})
+}
+
+// FuzzServe sends whole conversations, which must end, answer in JSON and never crash.
+func FuzzServe(f *testing.F) {
+	const envelope = `"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28",` +
+		`"io.modelcontextprotocol/clientCapabilities":{}}`
+	f.Add([]byte(`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25",` +
+		`"capabilities":{},"clientInfo":{"name":"x","version":"1"}}}` + "\n" +
+		`{"jsonrpc":"2.0","id":2,"method":"resources/read","params":{"uri":"x"}}`))
+	f.Add([]byte(`{"jsonrpc":"2.0","id":1,"method":"subscriptions/listen","params":{"notifications":` +
+		`{"toolsListChanged":true,"resourceSubscriptions":["x"]},` + envelope + "}}\n" +
+		`{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":1}}`))
+	f.Fuzz(func(t *testing.T, sent []byte) {
+		// These two reach the service, which has fuzz tests of its own.
+		if bytes.Contains(sent, []byte("tools")) || bytes.Contains(sent, []byte(`\u`)) {
+			if !bytes.Contains(sent, []byte("toolsListChanged")) || bytes.Contains(sent, []byte("tools/")) {
+				return
+			}
+		}
+		var out bytes.Buffer
+		if err := (&Server{}).Serve(bytes.NewReader(sent), &out); err != nil {
+			t.Fatal(err)
+		}
+		for line := range bytes.Lines(out.Bytes()) {
+			if !json.Valid(line) {
+				t.Fatalf("%q: answered %q", sent, line)
 			}
 		}
 	})

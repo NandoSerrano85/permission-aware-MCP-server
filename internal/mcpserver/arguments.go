@@ -9,7 +9,6 @@ import (
 	"math"
 	"math/big"
 	"regexp"
-	"slices"
 	"strconv"
 	"strings"
 	"unicode"
@@ -67,23 +66,55 @@ func (v values) text(name string) string {
 	return ""
 }
 
-// convert checks a call's arguments against the tool's parameters. It returns the names
-// of those that do not fit, sorted. Arguments a tool does not have are ignored.
-func convert(params []parameter, arguments domain.Object) (values, []string) {
+// problem is an argument that does not fit, and the Python library's name for why.
+type problem struct{ field, kind string }
+
+// What the Python server's validation library, pydantic, says of each kind of problem.
+var problemText = map[string]string{
+	"missing":          "Field required",
+	"string_type":      "Input should be a valid string",
+	"literal_error":    "Input should be 'dry_run' or 'commit'",
+	"int_type":         "Input should be a valid integer",
+	"int_parsing":      "Input should be a valid integer, unable to parse string as an integer",
+	"int_parsing_size": "Unable to parse input string as an integer, exceeded maximum size",
+	"int_from_float":   "Input should be a valid integer, got a number with a fractional part",
+	"finite_number":    "Input should be a finite number",
+}
+
+// The version of pydantic the text above and its links follow.
+const pydanticVersion = "2.14"
+
+// explain words the problems as the Python server does. It never says what the values were.
+func explain(tool string, problems []problem) string {
+	plural := "s"
+	if len(problems) == 1 {
+		plural = ""
+	}
+	out := strconv.Itoa(len(problems)) + " validation error" + plural + " for " + tool + "Arguments"
+	for _, p := range problems {
+		out += "\n" + p.field + "\n  " + problemText[p.kind] + " [type=" + p.kind + "]\n" +
+			"    For further information visit https://errors.pydantic.dev/" + pydanticVersion + "/v/" + p.kind
+	}
+	return out
+}
+
+// convert checks a call's arguments against the tool's parameters. It returns those that
+// do not fit, in the tool's order. Arguments a tool does not have are ignored.
+func convert(params []parameter, arguments domain.Object) (values, []problem) {
 	out := values{map[string]*string{}, map[string]json.Number{}}
-	var bad []string
+	var problems []problem
 	for _, p := range params {
 		value, present := arguments.Get(p.name)
 		if !present {
 			switch {
 			case p.required:
-				bad = append(bad, p.name)
+				problems = append(problems, problem{p.name, "missing"})
 			case p.kind == wholeNumber:
 				out.numbers[p.name] = p.fallback
 			}
 			continue
 		}
-		ok := true
+		wrong := ""
 		switch p.kind {
 		case text, optionalText, mode:
 			s, isText := value.(string)
@@ -91,18 +122,19 @@ func convert(params []parameter, arguments domain.Object) (values, []string) {
 			case isText && (p.kind != mode || s == "dry_run" || s == "commit"):
 				out.texts[p.name] = &s
 			case value == nil && p.kind == optionalText:
+			case p.kind == mode:
+				wrong = "literal_error"
 			default:
-				ok = false
+				wrong = "string_type"
 			}
 		case wholeNumber:
-			out.numbers[p.name], ok = whole(value)
+			out.numbers[p.name], wrong = whole(value)
 		}
-		if !ok {
-			bad = append(bad, p.name)
+		if wrong != "" {
+			problems = append(problems, problem{p.name, wrong})
 		}
 	}
-	slices.Sort(bad)
-	return out, bad
+	return out, problems
 }
 
 // The text of a whole number: a sign, digits with single underscores between them, and
@@ -110,49 +142,55 @@ func convert(params []parameter, arguments domain.Object) (values, []string) {
 var numberText = regexp.MustCompile(`^([+-]?)([0-9](?:_?[0-9])*)(?:\.0+)?$`)
 
 // The most digits Python will turn into a number.
-const maxDigits = 4300
 
-// whole converts a value to a whole number as the Python server's library does.
-func whole(value any) (json.Number, bool) {
+// whole converts a value to a whole number as the Python server's library does, or says
+// what is wrong with it.
+func whole(value any) (n json.Number, problem string) {
 	switch v := value.(type) {
 	case bool:
 		if v {
-			return "1", true
+			return "1", ""
 		}
-		return "0", true
+		return "0", ""
+	case float64: // NaN, the one number Decode returns this way
+		return "", "finite_number"
 	case json.Number:
 		if !strings.ContainsAny(string(v), ".eE") {
 			return integer(string(v))
 		}
 		f, err := strconv.ParseFloat(string(v), 64)
-		// A float is taken only if it is whole and fits in 64 bits.
-		if err != nil || f != math.Trunc(f) || f < math.MinInt64 || f >= math.MaxInt64 {
-			return "", false
+		switch {
+		case err != nil:
+			return "", "finite_number"
+		case f != math.Trunc(f):
+			return "", "int_from_float"
+		case f < math.MinInt64 || f >= math.MaxInt64: // a float must fit in 64 bits
+			return "", "int_parsing_size"
 		}
-		return json.Number(strconv.FormatInt(int64(f), 10)), true
+		return json.Number(strconv.FormatInt(int64(f), 10)), ""
 	case string:
 		parts := numberText.FindStringSubmatch(strings.TrimFunc(v, unicode.IsSpace))
 		if parts == nil {
-			return "", false
+			return "", "int_parsing"
 		}
 		return integer(strings.TrimPrefix(parts[1], "+") + strings.ReplaceAll(parts[2], "_", ""))
 	}
-	return "", false
+	return "", "int_type"
 }
 
 // integer is the canonical text of a whole number of any size.
-func integer(digits string) (json.Number, bool) {
+func integer(digits string) (n json.Number, problem string) {
 	sign := ""
 	if strings.HasPrefix(digits, "-") {
 		sign, digits = "-", digits[1:]
 	}
 	digits = strings.TrimLeft(digits, "0")
-	if len(digits) > maxDigits {
-		return "", false
+	if len(digits) > domain.MaxDigits {
+		return "", "int_parsing_size"
 	}
-	n, ok := new(big.Int).SetString(sign+"0"+digits, 10)
+	parsed, ok := new(big.Int).SetString(sign+"0"+digits, 10)
 	if !ok {
-		return "", false
+		return "", "int_parsing"
 	}
-	return json.Number(n.String()), true
+	return json.Number(parsed.String()), ""
 }
