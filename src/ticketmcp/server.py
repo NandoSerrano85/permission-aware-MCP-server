@@ -13,6 +13,7 @@ from __future__ import annotations
 import hashlib
 import inspect
 import json
+import logging
 from collections.abc import Callable
 from typing import Any, Literal, NoReturn
 
@@ -21,13 +22,24 @@ from mcp.server.context import CallNext, HandlerResult, ServerRequestContext
 from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.context import Context
 from mcp.server.mcpserver.exceptions import ToolError, UnexpectedToolError
+from mcp.server.stdio import stdio_server
 from mcp.shared.exceptions import MCPError
-from mcp.types import INVALID_PARAMS, CallToolResult, InputRequiredResult, Tool, ToolAnnotations
+from mcp.types import (
+    INTERNAL_ERROR,
+    INVALID_PARAMS,
+    CallToolResult,
+    InputRequiredResult,
+    Tool,
+    ToolAnnotations,
+)
 from opentelemetry.trace import SpanKind
 from pydantic import ValidationError
 
 from ticketmcp import __version__, telemetry
 from ticketmcp.service import Denied, TicketService
+from ticketmcp.stdio import AuditedLines, is_text, take_over_stdin
+
+log = logging.getLogger(__name__)
 
 INSTRUCTIONS = (
     "Tools for reading support tickets and knowledge articles, and for proposing a change "
@@ -81,6 +93,46 @@ class _ScopedServer(MCPServer):
             else m
             for m in self.middleware
         ]
+        # Inside the span, and outside the SDK's own check of requestState.
+        self.middleware.insert(1, self._audit_refused_calls)
+
+    async def run_stdio_async(self) -> None:
+        """As the SDK's, but for how standard input is read: see ``ticketmcp.stdio``."""
+        with take_over_stdin() as wire:
+            async with stdio_server(stdin=AuditedLines(wire, self._refused)) as (read, write):
+                server = self._lowlevel_server
+                await server.run(read, write, server.create_initialization_options())
+
+    async def _audit_refused_calls(
+        self, ctx: ServerRequestContext[Any, Any], call_next: CallNext
+    ) -> HandlerResult:
+        """Audit a tool call the SDK refuses for its shape, or for coming before the
+        handshake. ``call_tool`` never sees it."""
+        try:
+            return await call_next(ctx)
+        except (MCPError, ValidationError) as exc:
+            # One with no id is no request: it is dropped, and gets no answer.
+            if ctx.method == "tools/call" and ctx.request_id is not None:
+                params = ctx.params or {}
+                if isinstance(exc, ValidationError):
+                    said = "Invalid request parameters"  # what the SDK answers
+                    self._refused(params.get("name"), params.get("arguments"), said)
+                elif exc.error.code != INTERNAL_ERROR:
+                    self._refused(params.get("name"), params.get("arguments"), exc.error.message)
+            raise
+
+    def _refused(self, name: object, arguments: object, said: str) -> None:
+        """Audit a call that was answered with a protocol error. ``said`` is the error's
+        message, which never holds anything the caller sent."""
+        try:
+            self._service().reject_malformed(
+                name if isinstance(name, str) and is_text(name) else None,
+                arguments if isinstance(arguments, dict) else {},
+                said,
+            )
+        except Exception:
+            # The call is refused all the same.
+            log.exception("could not audit the refused call")
 
     async def list_tools(self) -> list[Tool]:
         service = self._service()

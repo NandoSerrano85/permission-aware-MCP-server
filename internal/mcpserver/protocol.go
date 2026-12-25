@@ -74,6 +74,11 @@ func (c *conversation) receive(line []byte) {
 	m, refusal := parse(line)
 	switch {
 	case refusal != nil:
+		if name, isCall := malformedCall(line); isCall {
+			fault, _ := refusal.Get("error")
+			// Its arguments may not be readable, so none are passed on.
+			c.server.malformed(name, nil, fault.(domain.Object))
+		}
 		c.send(refusal)
 	case m == nil:
 	case m.id == nil:
@@ -89,6 +94,11 @@ func (c *conversation) requested(m *message) {
 		c.opened, c.modern = true, m.method != "initialize" && enveloped(params)
 	}
 	if refused := c.gate(m, params); refused != nil {
+		if m.method == "tools/call" {
+			name, _ := params.Get("name")
+			arguments, _ := params.Get("arguments")
+			c.server.malformed(name, arguments, refused)
+		}
 		c.send(failure(m.id, refused))
 		return
 	}

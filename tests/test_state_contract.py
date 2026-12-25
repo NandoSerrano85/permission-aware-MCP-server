@@ -436,6 +436,26 @@ def test_concurrent_appends_from_processes_keep_one_chain(
     assert first_problem(entries, head) is None
 
 
+def test_a_call_refused_for_its_shape_is_audited_and_counted_on_the_store(
+    store: StateStore,
+) -> None:
+    policy = load_policy(ROOT / "config/scopes.toml")
+    policy = replace(policy, limits=replace(policy.limits, calls_per_minute=2))
+    backend = FakeBackend.from_file(ROOT / "src/ticketmcp/samples/tickets.json")
+    service = TicketService(backend, policy, store, "alice", lambda: 1_000.0)
+    service.reject_malformed(None, {}, "Parse error")
+    service.reject_malformed("x\x00\u202e", {"number": "\x00"}, "Invalid request parameters")
+    service.reject_malformed("get_ticket", {}, "Parse error")
+    entries, head = store.audit_snapshot()
+    said = "refused before reaching a tool: "
+    assert [(e.tool, e.outcome, e.detail) for e in entries] == [
+        ("(no name)", "denied", f"{said}Parse error"),
+        ("x\\x00\\u202e", "denied", f"{said}Invalid request parameters"),
+        ("get_ticket", "denied", "rate limit exceeded"),
+    ]
+    assert first_problem(entries, head) is None
+
+
 def test_a_whole_approved_change_runs_on_the_store(store: StateStore) -> None:
     policy = load_policy(ROOT / "config/scopes.toml")
     backend = FakeBackend.from_file(ROOT / "src/ticketmcp/samples/tickets.json")

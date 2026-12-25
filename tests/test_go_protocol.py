@@ -275,6 +275,56 @@ RAW = (
 )
 
 
+# Tool calls refused before they reach a tool. Each that has an id and can be read as a call
+# is audited; the ids of the others say why they are not.
+CALLS: tuple[Any, ...] = (
+    None,
+    [],
+    {},
+    {"name": 5},
+    {"name": ""},
+    {"name": "\x1b[2J" + "y" * 100, "arguments": []},
+    {"name": "get_ticket", "arguments": ["INC0010001"]},
+    {"name": "get_ticket", "arguments": "INC0010001"},
+    {"name": "get_ticket", "arguments": {"number": "\ud800"}},
+    {"name": "\ud800", "arguments": {}},
+    {"name": "update_ticket", "arguments": {"approval_token": "t", "n": 1.0}, "requestState": 5},
+    {"name": "get_ticket", "arguments": {}, "requestState": ""},
+    {"name": "get_ticket", "arguments": {}, "task": 5},
+    {"name": "get_ticket", "arguments": {}, "task": {"ttl": "x"}},
+    {"name": "get_ticket", "arguments": {}, "_meta": 5},
+    {"name": "get_ticket", "arguments": {}, "_meta": {"progressToken": {}}},
+    {"name": "get_ticket", "arguments": {}, "_meta": {**ENVELOPE, "progressToken": []}},
+    {"name": "get_ticket", "arguments": {}, "_meta": ENVELOPE},
+)
+CALL = '"method":"tools/call","params":{"name":"get_ticket","arguments":{'
+REFUSED_CALLS = (
+    *(request(f"call {n}", "tools/call", params) for n, params in enumerate(CALLS)),
+    f'{{"jsonrpc":"1.0","id":"old",{CALL}}}}}}}',
+    f'{{"id":"no version",{CALL}}}}}}}',
+    f'{{"jsonrpc":"2.0","id":7,{CALL}"x":{"[" * 300}{"]" * 300}}}}}}}',
+    f'{{"jsonrpc":"2.0","id":"long number",{CALL}"x":{"9" * 4301}.5}}}}}}',
+    f'{{"jsonrpc":"2.0","id":"longer than any id is read",{CALL}"x":{"9" * 4301}}}}}}}',
+    '{"jsonrpc":"2.0","id":"escaped","method":"tools\\/call","params":[]}',
+    f'{{"jsonrpc":"2.0",{CALL}}}}}}}',
+    *(
+        f'{{"jsonrpc":"2.0","id":{ident},{CALL}}}}}}}'
+        for ident in ("1.5", "null", "[]", '"\\ud800"')
+    ),
+)
+HIDDEN = tool("hidden", "get_ticket", '{"number":"INC0010001"}')
+CARRIAGE_RETURNS = (
+    f'{{"jsonrpc":"2.0","id":"inside","method":"ping","params":{{"x":[\r{HIDDEN}\r]}}}}',
+    f"{request('beside', 'ping')}\r{HIDDEN}",
+    f"{request('at the end', 'ping')}\r",
+    f"\r{request('at the start', 'ping')}\r\r",
+    '{"jsonrpc":"2.0",\r"id":"between",\r"method":"ping"}',
+    '{"jsonrpc":"2.0","id":"in text","method":"ping","params":{"x":"a\rb"}}',
+    "\r",
+    "",
+)
+
+
 def numbered(prefix: str = "m", meta: Any = None) -> list[str]:
     def with_meta(params: Any) -> Any:
         return params if meta is None else {**(params or {}), "_meta": meta}
@@ -320,6 +370,19 @@ SESSIONS: dict[str, Sequence[str]] = {
         request(5, "initialize", {**INITIALIZE, "clientInfo": {"name": "x"}}),
         request(6, "initialize", {**INITIALIZE, "x": 1}),
         request(7, "tools/list"),
+    ),
+    "carriage returns": (*OPENED, *CARRIAGE_RETURNS),
+    "refused calls": (*OPENED, *REFUSED_CALLS),
+    "refused calls before the handshake": (request("p", "ping"), *REFUSED_CALLS),
+    "2026 refused calls": (
+        request("first", "tools/list", {"_meta": ENVELOPE}),
+        *REFUSED_CALLS,
+        *(
+            request(f"call {n}", "tools/call", {**params, "_meta": {**ENVELOPE, **meta}})
+            for n, params in enumerate(CALLS)
+            if isinstance(params, dict)
+            for meta in ({}, {"io.modelcontextprotocol/protocolVersion": 5})
+        ),
     ),
     "2026 methods": numbered(meta=ENVELOPE),
     "2026 arguments": [
@@ -444,7 +507,10 @@ class Session:
         except (ValueError, RecursionError):  # not one well-formed message
             return []
         if isinstance(message, dict) and message.get("method") == "tools/call":
-            return [message["id"]] if "id" in message else []
+            ident = message.get("id")
+            # Any other id is answered with null.
+            if type(ident) is int or (isinstance(ident, str) and ident.isprintable()):
+                return [ident]
         return []
 
 

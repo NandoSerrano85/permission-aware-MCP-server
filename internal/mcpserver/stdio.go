@@ -86,11 +86,11 @@ func (s *Server) Serve(in io.Reader, out io.Writer) error {
 			s.Log.Warn("refused a message that is too long", "limit", limit)
 			c.send(failure(nil, fault(codeInvalidRequest, fmt.Sprintf("Message longer than %d bytes", limit))))
 		}
-		// Python reads text with universal newlines, where a carriage return ends a line.
-		for line := range bytes.SplitSeq(bytes.TrimRight(next.line, "\r\n"), []byte{'\r'}) {
-			if len(bytes.TrimSpace(line)) > 0 && !c.gone() {
-				c.receive(line)
-			}
+		// Only a newline ends a message. A carriage return is white space, as it is in JSON:
+		// were it to end one too, a proxy that splits on newlines would see one message here
+		// where the server runs two.
+		if len(bytes.TrimSpace(next.line)) > 0 && !c.gone() {
+			c.receive(next.line)
 		}
 		if next.err != nil {
 			err := c.finish()
@@ -189,6 +189,29 @@ func unreadable(line []byte) domain.Object {
 		id = nil
 	}
 	return failure(id, fault(codeParse, "Parse error"))
+}
+
+// malformedCall reports whether a line that parse refused is a tool call with an id that can
+// be sent back, and what it gives as the tool's name. Any other is not known to be a call.
+func malformedCall(line []byte) (name any, isCall bool) {
+	members, err := domain.Members(replaceInvalid(line))
+	if err != nil {
+		return nil, false
+	}
+	method, err := domain.Decode(members["method"])
+	if err != nil || method != "tools/call" {
+		return nil, false
+	}
+	id, err := domain.Decode(members["id"])
+	if err != nil || !usableID(id) || domain.LoneSurrogate(members["id"]) {
+		return nil, false
+	}
+	params, err := domain.Members(members["params"])
+	if err != nil || domain.LoneSurrogate(params["name"]) {
+		return nil, true
+	}
+	name, _ = domain.Decode(params["name"])
+	return name, true
 }
 
 // usableID reports a string or a whole number.

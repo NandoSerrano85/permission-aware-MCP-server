@@ -87,6 +87,10 @@ IN_FLIGHT = (
 )
 
 
+# Stands in the audit log for the tool of a call that names none, or not in text.
+UNNAMED = "(no name)"
+
+
 class Denied(Exception):  # noqa: N818
     """The call was refused. The message is safe to show to the model."""
 
@@ -300,6 +304,20 @@ class TicketService:
         arguments = _without_token(arguments)
         self._enter(tool, arguments)
         return self._deny(tool, arguments, f"invalid input: {reason}", f"invalid input: {reason}")
+
+    def reject_malformed(self, tool: str | None, arguments: Mapping[str, Any], said: str) -> None:
+        """Audit a call that the protocol layer refused before anything could look at the
+        tool, and count it against the rate limit. The caller is told what the protocol
+        says, ``said``, whatever the limit. The tool scope is not checked: the call may
+        not even name a tool.
+        """
+        tool = UNNAMED if tool is None else _tool_name(tool)
+        arguments = _without_token(arguments)
+        try:
+            self._check_rate(tool, arguments)
+        except Denied:
+            return  # audited as over the limit
+        self._audit(tool, arguments, "denied", f"refused before reaching a tool: {said}")
 
     def record_crash(self, tool: str, arguments: Mapping[str, Any]) -> None:
         """Audit a call that failed unexpectedly. The cause stays in the server log."""

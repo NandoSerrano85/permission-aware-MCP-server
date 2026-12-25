@@ -72,8 +72,7 @@ func TestOnlyWellFormedMessagesAreActedOn(t *testing.T) {
 	}
 }
 
-// A line longer than the limit is refused, not kept, and the next one is read as usual. A
-// carriage return ends a line too, as in Python.
+// A line longer than the limit is refused, not kept, and the next one is read as usual.
 func TestAMessageMayBeAsLongAsTheLimit(t *testing.T) {
 	const ping = `{"jsonrpc":"2.0","id":1,"method":"ping"}`
 	const pong = `{"jsonrpc":"2.0","id":1,"result":{}}` + "\n"
@@ -92,7 +91,8 @@ func TestAMessageMayBeAsLongAsTheLimit(t *testing.T) {
 		"past it, and the end": {70_000, long(70_001), refused},
 		"by default":           {0, long(DefaultMaxMessage) + "\n", pong},
 		"raised":               {17 << 20, long(17 << 20), pong},
-		"carriage returns":     {0, ping + "\r" + ping + "\r\n" + ping, pong + pong + pong},
+		// White space, wherever they are: two messages on one line are none.
+		"carriage returns": {0, ping + "\r\n\r\n{\r" + ping[1:] + "\n" + ping + "\r" + ping, pong + pong},
 	} {
 		var out bytes.Buffer
 		server := &Server{MaxMessage: test.limit, Log: slog.New(slog.DiscardHandler)}

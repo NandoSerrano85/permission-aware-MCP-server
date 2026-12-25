@@ -63,6 +63,20 @@ func (s *Server) crashed(name string, arguments domain.Object, cause any) string
 	return "Error executing tool " + service.ToolName(name)
 }
 
+// malformed audits a tool call that was answered with a protocol error. name and arguments
+// are what was sent, whatever that is. The error's message never holds anything of it.
+func (s *Server) malformed(name, arguments any, fault domain.Object) {
+	tool, isText := name.(string)
+	if !isText {
+		tool = service.Unnamed
+	}
+	object, _ := arguments.(domain.Object)
+	message, _ := fault.Get("message")
+	if err := s.Service.RejectMalformed(tool, object, message.(string)); err != nil {
+		s.Log.Error("could not audit the refused call", "error", err) // it is refused all the same
+	}
+}
+
 // refusal is a refusal whose text is the whole result, with no tool name before it.
 type refusal string
 

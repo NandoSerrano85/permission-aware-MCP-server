@@ -246,6 +246,26 @@ func (s *Service) Reject(tool string, arguments domain.Object, reason string) (a
 	return false, s.deny(tool, arguments, text, text, "denied")
 }
 
+// Unnamed stands in the audit log for the tool of a call that names none, or not in text.
+const Unnamed = "(no name)"
+
+// RejectMalformed audits a call that the protocol layer refused before anything could look
+// at the tool, and counts it against the rate limit. The caller is told what the protocol
+// says, said, whatever the limit. The tool scope is not checked: the call may not even name
+// a tool.
+func (s *Service) RejectMalformed(tool string, arguments domain.Object, said string) error {
+	tool, arguments = ToolName(tool), without(arguments)
+	err := s.checkRate(tool, arguments)
+	var over Denied
+	if errors.As(err, &over) {
+		return nil // audited as over the limit
+	}
+	if err != nil {
+		return err
+	}
+	return s.audit(tool, arguments, "denied", "refused before reaching a tool: "+said)
+}
+
 // RecordCrash audits a call that failed unexpectedly. The cause stays in the server log.
 func (s *Service) RecordCrash(tool string, arguments domain.Object) error {
 	return s.audit(ToolName(tool), without(arguments), "error", "unexpected error; see the server log")
