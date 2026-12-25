@@ -3,8 +3,11 @@ package mcpserver
 import (
 	"bytes"
 	"encoding/json"
+	"log/slog"
+	"runtime"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/NandoSerrano85/permission-aware-MCP-server/internal/domain"
 )
@@ -69,17 +72,44 @@ func TestOnlyWellFormedMessagesAreActedOn(t *testing.T) {
 	}
 }
 
-// Neither SDK rule holds here: a line may be of any length, and a carriage return ends one.
-func TestALongLineIsRead(t *testing.T) {
+// A line longer than the limit is refused, not kept, and the next one is read as usual. A
+// carriage return ends a line too, as in Python.
+func TestAMessageMayBeAsLongAsTheLimit(t *testing.T) {
 	const ping = `{"jsonrpc":"2.0","id":1,"method":"ping"}`
-	long := `{"jsonrpc":"2.0","id":2,"method":"ping","params":{"x":"` + strings.Repeat("x", 17<<20) + `"}}`
-	var out bytes.Buffer
-	if err := (&Server{}).Serve(strings.NewReader(long+"\n"+ping+"\r"+ping), &out); err != nil {
-		t.Fatal(err)
-	}
 	const pong = `{"jsonrpc":"2.0","id":1,"result":{}}` + "\n"
-	if want := strings.Replace(pong, "1", "2", 1) + pong + pong; out.String() != want {
-		t.Fatalf("%q", out.String())
+	const refused = `{"jsonrpc":"2.0","id":null,"error":{"code":-32600,"message":"Message longer than 70000 bytes"}}` + "\n"
+	long := func(length int) string {
+		const before, after = `{"jsonrpc":"2.0","id":1,"method":"ping","params":{"x":"`, `"}}`
+		return before + strings.Repeat("x", length-len(before)-len(after)) + after
+	}
+	for name, test := range map[string]struct {
+		limit      int
+		sent, want string
+	}{
+		"at the limit":         {70_000, long(70_000) + "\n" + ping, pong + pong},
+		"past the limit":       {70_000, long(70_001) + "\n" + ping, refused + pong},
+		"far past the limit":   {70_000, long(5_000_000) + "\n" + ping, refused + pong},
+		"past it, and the end": {70_000, long(70_001), refused},
+		"by default":           {0, long(DefaultMaxMessage) + "\n", pong},
+		"raised":               {17 << 20, long(17 << 20), pong},
+		"carriage returns":     {0, ping + "\r" + ping + "\r\n" + ping, pong + pong + pong},
+	} {
+		var out bytes.Buffer
+		server := &Server{MaxMessage: test.limit, Log: slog.New(slog.DiscardHandler)}
+		if err := server.Serve(strings.NewReader(test.sent), &out); err != nil {
+			t.Fatal(name, err)
+		}
+		if out.String() != test.want {
+			t.Errorf("%s: %q", name, out.String())
+		}
+	}
+}
+
+// The setting cannot be so low that a call the tools accept is refused.
+func TestTheLeastLimitFitsTheLongestCall(t *testing.T) {
+	note := strings.Repeat(`\ud83d\ude00`, domain.MaxNoteChars)
+	if len(note)*2 > LeastMaxMessage {
+		t.Errorf("a note may take %d bytes of the %d", len(note), LeastMaxMessage)
 	}
 }
 
@@ -103,7 +133,24 @@ func nested(lists int, closing string) string {
 		strings.Repeat("[", lists) + strings.Repeat(closing, lists) + `}}}`
 }
 
+// These once took minutes and gigabytes: a stand-in for NaN was made longer until the line
+// did not hold it, and then written once for every NaN.
+func TestAShortLineIsReadQuickly(t *testing.T) {
+	line := []byte(`{"jsonrpc":"2.0","id":1,"method":"ping","params":{"y":"0e` + strings.Repeat("7", 400_000) +
+		`","x":[` + strings.Repeat("NaN,", 100_000) + `0]}}`)
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	start := time.Now()
+	message, _ := parse(line)
+	took := time.Since(start)
+	runtime.ReadMemStats(&after)
+	if used := (after.TotalAlloc - before.TotalAlloc) >> 20; message == nil || took > 2*time.Second || used > 200 {
+		t.Errorf("read: %v, in %v and %d MiB", message != nil, took, used)
+	}
+}
+
 func FuzzParse(f *testing.F) {
+	f.Add([]byte(`{"jsonrpc":"2.0","id":1,"method":"ping","params":{"y":"0e7777","x":[NaN,NaN]}}`))
 	f.Add([]byte(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"x"}}`))
 	f.Add([]byte(`{"jsonrpc":"2.0","id":1,"method":"ping","params":null,"x":[NaN,-Infinity]}`))
 	f.Add([]byte(`{"jsonrpc":"2.0","id":"\ud800","method":"ping"}`))

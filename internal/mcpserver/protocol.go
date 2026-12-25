@@ -33,6 +33,10 @@ const (
 	metaSubscription = "io.modelcontextprotocol/subscriptionId"
 
 	maxSubscriptions = 1024
+
+	// Calls take turns at the state store, so more at once would only wait in memory. While
+	// this many run, no further message is read.
+	maxCalls = 64
 )
 
 var handshakeVersions = []string{"2024-11-05", "2025-03-26", "2025-06-18", latestHandshake}
@@ -50,10 +54,12 @@ type conversation struct {
 	subscriptions []*pending
 
 	calls sync.WaitGroup
+	slots chan struct{} // holds one for each call under way
 
 	mu      sync.Mutex // guards what follows
 	out     io.Writer
 	failed  error
+	broken  chan struct{}       // closed when out can no longer be written
 	running map[string]*pending // by id, the newest if several share one
 }
 
@@ -276,8 +282,14 @@ func (c *conversation) callTool(id any, params domain.Object) {
 	if arguments == nil {
 		arguments = domain.Object{}
 	}
+	select {
+	case c.slots <- struct{}{}:
+	case <-c.broken:
+		return
+	}
 	p := c.begin(id)
 	c.calls.Go(func() {
+		defer func() { <-c.slots }()
 		text, isError := c.server.call(tool, arguments)
 		// A cancelled call has still been made and audited; only its answer is dropped.
 		if c.end(p) {
@@ -372,11 +384,24 @@ func (c *conversation) end(p *pending) bool {
 }
 
 // finish waits for the calls under way, so that each is audited and answered, and ends the
-// subscriptions.
-func (c *conversation) finish() {
+// subscriptions. It returns what went wrong with writing, if anything did.
+func (c *conversation) finish() error {
 	c.calls.Wait()
 	for _, p := range c.subscriptions {
 		c.send(failure(p.id, fault(codeClosed, "Connection closed")))
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.failed
+}
+
+// gone reports that nobody can be answered any more, so nothing new is started.
+func (c *conversation) gone() bool {
+	select {
+	case <-c.broken:
+		return true
+	default:
+		return false
 	}
 }
 
@@ -392,7 +417,11 @@ func (c *conversation) send(message domain.Object) {
 	line := append([]byte(domain.Result.Encode(message)), '\n')
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if _, err := c.out.Write(line); err != nil && c.failed == nil {
+	if c.failed != nil {
+		return
+	}
+	if _, err := c.out.Write(line); err != nil {
 		c.failed = err
+		close(c.broken)
 	}
 }

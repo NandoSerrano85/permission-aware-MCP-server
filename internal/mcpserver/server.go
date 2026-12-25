@@ -25,8 +25,9 @@ const toolListTTL = 5 * 60 * 1000
 
 // Server answers one user's calls.
 type Server struct {
-	Service *service.Service
-	Log     *slog.Logger
+	Service    *service.Service
+	Log        *slog.Logger
+	MaxMessage int // in bytes; DefaultMaxMessage when it is 0
 }
 
 // call runs one tool and returns the text of the result and whether it is an error.
@@ -50,10 +51,12 @@ func (s *Server) call(name string, arguments domain.Object) (result string, isEr
 	return s.crashed(name, arguments, err), true
 }
 
-// crashed audits a call that failed unexpectedly. The cause stays in the server's log.
+// crashed audits a call that failed unexpectedly. The cause stays in the server's log,
+// which comes second: a client that does not read it could hold the audit entry up.
 func (s *Server) crashed(name string, arguments domain.Object, cause any) string {
+	err := s.Service.RecordCrash(name, arguments)
 	s.Log.Error("tool raised an unexpected error", "tool", service.ToolName(name), "error", cause)
-	if err := s.Service.RecordCrash(name, arguments); err != nil {
+	if err != nil {
 		s.Log.Error("could not audit the failed call", "error", err)
 	}
 	// The caller chose the name: an unknown one never reaches here, as it is refused first.

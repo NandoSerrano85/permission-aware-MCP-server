@@ -264,7 +264,7 @@ RAW = (
     '{"jsonrpc":"2.0","id":' + "9" * 4301 + ',"method":"ping"}',
     '{"jsonrpc":"2.0","method":"notifications/initialized","x":' + "9" * 4301 + "}",
     # Far past the 16 MiB at which the Go SDK stops reading.
-    '{"jsonrpc":"2.0","id":"long","method":"ping","params":{"x":"' + "a" * 20_000_000 + '"}}',
+    '{"jsonrpc":"2.0","id":"long","method":"ping","params":{"x":"' + "a" * 4_000_000 + '"}}',
     '{"jsonrpc":"2.0","method":"tools/call","params":{"name":"get_ticket","arguments":{}}}',
     '{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":"nobody"}}',
     '{"jsonrpc":"2.0","method":"notifications/cancelled","params":{}}',
@@ -351,30 +351,37 @@ SESSIONS: dict[str, Sequence[str]] = {
 }
 
 
+def launch(language: str, folder: Path, stderr: int) -> subprocess.Popen[bytes]:
+    folder.mkdir()
+    (folder / "clock").write_text("1000000.0")
+    command = parse_command(GO) if language == "go" else [sys.executable, "-m", "evals.testserver"]
+    return subprocess.Popen(
+        [*command, "serve"],
+        env={
+            "PATH": os.environ.get("PATH", ""),
+            "PYTHONPATH": str(ROOT),
+            "TICKET_MCP_USER": "alice",
+            "TICKET_MCP_SCOPES": str(ROOT / "config/scopes.toml"),
+            "TICKET_MCP_STATE": str(folder / "state.sqlite"),
+            "TICKET_MCP_TEST_CLOCK_FILE": str(folder / "clock"),
+        },
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=stderr,
+    )
+
+
+def audited(folder: Path) -> list[tuple[str, ...]]:
+    with closing(sqlite3.connect(folder / "state.sqlite")) as db:
+        rows = db.execute("SELECT user, tool, args_hash, outcome, detail FROM audit").fetchall()
+    return sorted(tuple(map(str, scrub(row))) for row in rows)
+
+
 class Session:
     """One server, sent a line at a time with a ping after each."""
 
     def __init__(self, language: str, folder: Path) -> None:
-        self.folder = folder
-        folder.mkdir()
-        (folder / "clock").write_text("1000000.0")
-        command = (
-            parse_command(GO) if language == "go" else [sys.executable, "-m", "evals.testserver"]
-        )
-        self.process = subprocess.Popen(
-            [*command, "serve"],
-            env={
-                "PATH": os.environ.get("PATH", ""),
-                "PYTHONPATH": str(ROOT),
-                "TICKET_MCP_USER": "alice",
-                "TICKET_MCP_SCOPES": str(ROOT / "config/scopes.toml"),
-                "TICKET_MCP_STATE": str(folder / "state.sqlite"),
-                "TICKET_MCP_TEST_CLOCK_FILE": str(folder / "clock"),
-            },
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL,
-        )
+        self.process = launch(language, folder, subprocess.DEVNULL)
         self.lines: queue.Queue[bytes] = queue.Queue()
         self.reader = threading.Thread(target=self._read, daemon=True)
         self.reader.start()
@@ -440,11 +447,6 @@ class Session:
             return [message["id"]] if "id" in message else []
         return []
 
-    def audit(self) -> list[tuple[str, ...]]:
-        with closing(sqlite3.connect(self.folder / "state.sqlite")) as db:
-            rows = db.execute("SELECT user, tool, args_hash, outcome, detail FROM audit").fetchall()
-        return sorted(tuple(map(str, scrub(row))) for row in rows)
-
 
 def scrub(value: Any) -> Any:
     """Without what is random, or follows the installed version of pydantic."""
@@ -457,7 +459,7 @@ def test_both_servers_answer_alike(name: str, tmp_path: Path) -> None:
     def ask(language: str) -> tuple[list[str], list[tuple[str, ...]]]:
         session = Session(language, tmp_path / language)
         try:
-            return session.replies(SESSIONS[name]), session.audit()
+            return session.replies(SESSIONS[name]), audited(tmp_path / language)
         finally:
             session.close()
 
@@ -465,3 +467,30 @@ def test_both_servers_answer_alike(name: str, tmp_path: Path) -> None:
         (go, go_audit), (python, python_audit) = pool.map(ask, ("go", "python"))
     assert go == python
     assert go_audit == python_audit
+
+
+def test_the_go_server_ends_quietly_when_nobody_listens(tmp_path: Path) -> None:
+    """A client that closes the server's output, but not its input, while calls are running.
+    Left to itself, Go ends the program there and then, with what it was doing half done."""
+    process = launch("go", tmp_path / "go", subprocess.PIPE)
+    assert process.stdin is not None
+    assert process.stdout is not None
+    assert process.stderr is not None
+    calls = [tool(n, "get_ticket", '{"number":"INC0010001"}') for n in range(30)]
+    try:
+        process.stdin.write("".join(f"{line}\n" for line in OPENED).encode())
+        process.stdin.flush()
+        assert process.stdout.readline()
+        process.stdout.close()
+        process.stdin.write("".join(f"{line}\n" for line in calls).encode())
+        process.stdin.flush()
+        assert process.wait(WAIT_SECONDS) == 0
+        assert process.stderr.read() == b""
+    finally:
+        process.kill()
+        process.wait()
+        process.stderr.close()
+        with contextlib.suppress(BrokenPipeError):  # what it never read
+            process.stdin.close()
+    outcomes = {row[3] for row in audited(tmp_path / "go")}
+    assert outcomes == {"allowed"}

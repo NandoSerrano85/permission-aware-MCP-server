@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"math/rand/v2"
 	"slices"
 	"strconv"
 	"strings"
@@ -333,14 +334,15 @@ func decodeValue(decoder *json.Decoder, depth int, nan json.Number) (any, error)
 
 // constants puts numbers that Go's decoder reads in place of NaN and the infinities. It
 // returns the number that stands for NaN, which is one the data does not contain, or ""
-// if there is none. The spaces keep it from joining what is beside it: 1NaN stays an error.
+// if there is none. That number is drawn at random and has a fixed length: one that grew
+// until the data did not hold it let a short line take minutes and gigabytes. The spaces keep it from joining what is beside it: 1NaN stays an error.
 func constants(data []byte) ([]byte, json.Number) {
 	if !bytes.Contains(data, []byte("NaN")) && !bytes.Contains(data, []byte("Infinity")) {
 		return data, ""
 	}
-	nan := "0e7"
+	nan := standIn()
 	for bytes.Contains(data, []byte(nan)) {
-		nan += "7"
+		nan = standIn()
 	}
 	out := make([]byte, 0, len(data)+16)
 	inString := false
@@ -366,6 +368,8 @@ func constants(data []byte) ([]byte, json.Number) {
 	}
 	return out, json.Number(nan)
 }
+
+func standIn() string { return fmt.Sprintf("0e%019d", rand.Uint64N(1e19)) }
 
 // Members returns the raw value of each member of a JSON object, however deeply the values
 // are nested, or an error if the data is not one well-formed object, or if it holds a whole

@@ -10,6 +10,8 @@ import (
 	"slices"
 	"testing"
 	"unicode"
+
+	"golang.org/x/text/cases"
 )
 
 type vectors struct {
@@ -208,6 +210,14 @@ func in(runs [][2]rune, r rune) bool {
 }
 
 func surrogate(r rune) bool { return r >= 0xd800 && r <= 0xdfff }
+
+// Not a rule of ours: it says when Fold no longer needs its exception for Cherokee.
+func TestTheLibraryStillFoldsCherokeeWrongly(t *testing.T) {
+	if cases.Fold().String("\u13a0") == "\u13a0" {
+		t.Error("golang.org/x/text folds Cherokee capitals to themselves now (https://go.dev/issue/83513): " +
+			"drop the exception in Fold, and this test")
+	}
+}
 
 // Go's Unicode tables are newer than those of any Python the server runs on. The rules
 // that keep hidden text out must still agree on every code point. Printability may

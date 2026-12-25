@@ -23,7 +23,9 @@ change what tools return.
   `mode`, `tools` and `audit show` and `verify`. It is not released and is not a
   replacement yet. A setting for a part it lacks stops it. It is held to the same eval
   cases as the Python server, reads the same state file, and must answer the same raw
-  protocol messages with the same replies (`make go-check`).
+  protocol messages with the same replies (`make go-check`). One setting is its own:
+  `TICKET_MCP_MAX_MESSAGE_BYTES`, the longest message it reads, 4 MiB unless set and at
+  least 65536. The Python server has no limit over stdio.
 
 - Three eval cases, and invisible characters in two sample records, so that a server which
   returns ticket or article text uncleaned no longer passes the eval.

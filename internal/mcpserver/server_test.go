@@ -5,13 +5,17 @@ package mcpserver_test
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"os"
 	"path/filepath"
 	"regexp"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
@@ -30,7 +34,7 @@ type rig struct {
 	policy *domain.ScopePolicy
 }
 
-func start(t *testing.T, user string, backend ports.TicketBackend) rig {
+func build(t *testing.T, user string, backend ports.TicketBackend) (*mcpserver.Server, rig) {
 	t.Helper()
 	data, err := os.ReadFile("../../config/scopes.toml")
 	if err != nil {
@@ -50,11 +54,16 @@ func start(t *testing.T, user string, backend ports.TicketBackend) rig {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = state.Close() })
-	server := &mcpserver.Server{
+	return &mcpserver.Server{
 		Service: service.New(service.Config{Backend: backend, Policy: policy, State: state, User: user,
 			Clock: func() float64 { return 1_000_000 }, Session: "vectors"}),
 		Log: slog.New(slog.NewTextHandler(io.Discard, nil)),
-	}
+	}, rig{state: state, policy: policy}
+}
+
+func start(t *testing.T, user string, backend ports.TicketBackend) rig {
+	t.Helper()
+	server, r := build(t, user, backend)
 	fromClient, toServer := io.Pipe()
 	fromServer, toClient := io.Pipe()
 	ended := make(chan error, 1)
@@ -73,7 +82,69 @@ func start(t *testing.T, user string, backend ports.TicketBackend) rig {
 			t.Error(err)
 		}
 	})
-	return rig{client, state, policy}
+	r.client = client
+	return r
+}
+
+// slow answers a read only when it is let go.
+type slow struct {
+	ports.TicketBackend
+	asked, let chan struct{}
+}
+
+func (s slow) GetTicket(number string) (*domain.Ticket, error) {
+	s.asked <- struct{}{}
+	<-s.let
+	return s.TicketBackend.GetTicket(number)
+}
+
+// A client that stops listening, but does not close its other end, ends the session. The
+// call under way is finished and logged first, and one sent afterwards is not started.
+func TestACallIsFinishedAfterTheClientStopsListening(t *testing.T) {
+	tickets, err := fake.New(samples.Tickets)
+	if err != nil {
+		t.Fatal(err)
+	}
+	backend := slow{tickets, make(chan struct{}), make(chan struct{})}
+	server, r := build(t, "alice", backend)
+	fromClient, toServer := io.Pipe()
+	fromServer, toClient := io.Pipe()
+	ended := make(chan error, 1)
+	go func() { ended <- server.Serve(fromClient, toClient) }()
+	t.Cleanup(func() { _ = toServer.Close() })
+	send := func(line string) {
+		if _, err := io.WriteString(toServer, line+"\n"); err != nil {
+			t.Error(err)
+		}
+	}
+	const call = `{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"get_ticket",` +
+		`"arguments":{"number":"INC0010001"}}}`
+	send(`{"jsonrpc":"2.0","method":"notifications/initialized"}`)
+	send(call)
+	<-backend.asked
+	gone := errors.New("nobody is listening")
+	_ = fromServer.CloseWithError(gone)
+	// Its answer fails, and the call after it, on the same line, comes too late.
+	send(`{"jsonrpc":"2.0","id":1,"method":"ping"}` + "\r" + call)
+	select {
+	case err := <-ended:
+		t.Fatalf("ended with a call under way: %v", err)
+	case <-backend.asked:
+		t.Fatal("a call was started that nobody can hear the answer to")
+	case <-time.After(50 * time.Millisecond):
+	}
+	backend.let <- struct{}{}
+	select {
+	case err := <-ended:
+		if !errors.Is(err, gone) {
+			t.Errorf("ended with %v", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("still waiting for a client that is gone")
+	}
+	if logged := r.entries(t); len(logged) != 1 || logged[0].Outcome != "allowed" {
+		t.Errorf("logged %+v", logged)
+	}
 }
 
 func (r rig) call(t *testing.T, tool, arguments string) (isError bool, said string) {
@@ -98,6 +169,80 @@ func (r rig) entries(t *testing.T) []domain.AuditEntry {
 		t.Fatal(err)
 	}
 	return entries
+}
+
+// A flood of calls waits to be read, not in memory: only so many are under way at once.
+func TestOnlySoManyCallsRunAtOnce(t *testing.T) {
+	const most, sent = 64, 200
+	tickets, err := fake.New(samples.Tickets)
+	if err != nil {
+		t.Fatal(err)
+	}
+	backend := slow{tickets, make(chan struct{}, sent), make(chan struct{})}
+	server, r := build(t, "alice", backend)
+	r.policy.Limits.CallsPerMinute = sent
+	fromClient, toServer := io.Pipe()
+	ended := make(chan error, 1)
+	go func() { ended <- server.Serve(fromClient, io.Discard) }()
+	_, _ = io.WriteString(toServer, `{"jsonrpc":"2.0","method":"notifications/initialized"}`+"\n")
+	var read atomic.Int64
+	go func() {
+		for id := range sent {
+			_, _ = fmt.Fprintf(toServer, `{"jsonrpc":"2.0","id":%d,"method":"tools/call","params":`+
+				`{"name":"get_ticket","arguments":{"number":"INC0010001"}}}`+"\n", id)
+			read.Add(1)
+		}
+		_ = toServer.Close()
+	}()
+	<-backend.asked
+	time.Sleep(200 * time.Millisecond)
+	// One more is held by the reader, one by the loop that waits for a slot.
+	if n := read.Load(); n < most || n > most+3 {
+		t.Errorf("%d calls were read while none had finished", n)
+	}
+	close(backend.let)
+	if err := <-ended; err != nil {
+		t.Error(err)
+	}
+	if n := len(r.entries(t)); n != sent {
+		t.Errorf("%d calls logged of %d", n, sent)
+	}
+}
+
+// broken fails every read, as nothing expected would.
+type broken struct{ ports.TicketBackend }
+
+func (broken) GetTicket(string) (*domain.Ticket, error) { panic("out of order") }
+
+// audited is a log that notes how many audit entries there were at each line written to it.
+type audited struct {
+	slog.Handler
+	entries func() int
+	seen    *[]int
+}
+
+func (a audited) Handle(context.Context, slog.Record) error {
+	*a.seen = append(*a.seen, a.entries())
+	return nil
+}
+
+// The client reads the server's log, or does not: the audit entry must not wait for it.
+func TestACrashIsAuditedBeforeItIsLogged(t *testing.T) {
+	tickets, err := fake.New(samples.Tickets)
+	if err != nil {
+		t.Fatal(err)
+	}
+	server, r := build(t, "alice", broken{tickets})
+	var seen []int
+	server.Log = slog.New(audited{slog.NewTextHandler(io.Discard, nil), func() int { return len(r.entries(t)) }, &seen})
+	const sent = `{"jsonrpc":"2.0","method":"notifications/initialized"}` + "\n" +
+		`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"get_ticket","arguments":{"number":"INC0010001"}}}`
+	if err := server.Serve(strings.NewReader(sent), io.Discard); err != nil {
+		t.Fatal(err)
+	}
+	if len(seen) != 1 || seen[0] != 1 {
+		t.Errorf("entries at each line of the log: %v, want one", seen)
+	}
 }
 
 // The vectors leave out the links to the validation library, which hold its version.

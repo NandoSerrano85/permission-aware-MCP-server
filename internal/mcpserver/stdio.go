@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"strings"
 	"unicode/utf8"
@@ -30,25 +31,93 @@ type message struct {
 	params any // a domain.Object, or nil for none
 }
 
-// Serve answers the messages on in, one to a line, until it ends. Python sets no limit on
-// a line's length, and neither does this: the client is the process that started it.
+// The longest message read, in bytes, when Server.MaxMessage is not set, and the least it
+// may be set to. A message takes up to about thirty times its length in memory once read,
+// so an endless line from a broken client would otherwise take all there is. The longest
+// call the tools accept, a note of 2,000 escaped characters, is under the least.
+const (
+	DefaultMaxMessage = 4 << 20
+	LeastMaxMessage   = 64 << 10
+)
+
+// received is one line, or that one was too long, and the error that ended the reading.
+type received struct {
+	line    []byte
+	tooLong bool
+	err     error
+}
+
+// Serve answers the messages on in, one to a line, until it ends or out can no longer be
+// written. Either way the calls under way finish first, so that none is left half done or
+// out of the audit log. It returns while a read of in may still be waiting: a client can
+// stop listening and never close its other end.
 func (s *Server) Serve(in io.Reader, out io.Writer) error {
-	c := &conversation{server: s, out: out, version: latestHandshake, running: map[string]*pending{}}
-	reader := bufio.NewReader(in)
+	c := &conversation{
+		server: s, out: out, version: latestHandshake,
+		running: map[string]*pending{}, broken: make(chan struct{}), slots: make(chan struct{}, maxCalls),
+	}
+	limit := s.MaxMessage
+	if limit <= 0 {
+		limit = DefaultMaxMessage
+	}
+	lines := make(chan received)
+	go func() {
+		reader := bufio.NewReader(in)
+		for {
+			next := readLine(reader, limit)
+			select {
+			case lines <- next:
+			case <-c.broken:
+				return
+			}
+			if next.err != nil {
+				return
+			}
+		}
+	}()
 	for {
-		read, err := reader.ReadBytes('\n')
+		var next received
+		select {
+		case next = <-lines:
+		case <-c.broken:
+			return c.finish()
+		}
+		if next.tooLong {
+			s.Log.Warn("refused a message that is too long", "limit", limit)
+			c.send(failure(nil, fault(codeInvalidRequest, fmt.Sprintf("Message longer than %d bytes", limit))))
+		}
 		// Python reads text with universal newlines, where a carriage return ends a line.
-		for line := range bytes.SplitSeq(bytes.TrimRight(read, "\r\n"), []byte{'\r'}) {
-			if len(bytes.TrimSpace(line)) > 0 {
+		for line := range bytes.SplitSeq(bytes.TrimRight(next.line, "\r\n"), []byte{'\r'}) {
+			if len(bytes.TrimSpace(line)) > 0 && !c.gone() {
 				c.receive(line)
 			}
 		}
-		if err != nil {
-			c.finish()
-			if errors.Is(err, io.EOF) {
-				err = nil
+		if next.err != nil {
+			err := c.finish()
+			if !errors.Is(next.err, io.EOF) {
+				err = errors.Join(next.err, err)
 			}
-			return errors.Join(err, c.failed)
+			return err
+		}
+	}
+}
+
+// readLine reads up to the next newline. It reads past a line longer than limit without
+// keeping it.
+func readLine(reader *bufio.Reader, limit int) received {
+	var next received
+	for {
+		part, err := reader.ReadSlice('\n')
+		if !next.tooLong {
+			if len(next.line)+len(bytes.TrimSuffix(part, []byte{'\n'})) > limit {
+				next.line, next.tooLong = nil, true
+			} else {
+				next.line = append(next.line, part...)
+			}
+		}
+		if !errors.Is(err, bufio.ErrBufferFull) {
+			next.err = err
+			return next
 		}
 	}
 }

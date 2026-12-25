@@ -13,6 +13,7 @@ import (
 	"io/fs"
 	"log/slog"
 	"os"
+	"os/signal"
 	"os/user"
 	"path/filepath"
 	"slices"
@@ -315,6 +316,20 @@ func (a *App) readOnly() (bool, error) {
 	return false, problem("TICKET_MCP_READ_ONLY must be 1 or 0")
 }
 
+// maxMessage is the longest message to read. The Python server has no such setting.
+func (a *App) maxMessage() (int, error) {
+	const name = "TICKET_MCP_MAX_MESSAGE_BYTES"
+	raw := domain.Strip(a.Getenv(name))
+	if raw == "" {
+		return mcpserver.DefaultMaxMessage, nil
+	}
+	limit, err := strconv.Atoi(raw)
+	if err != nil || limit < mcpserver.LeastMaxMessage {
+		return 0, problem("%s must be a whole number of bytes, at least %d", name, mcpserver.LeastMaxMessage)
+	}
+	return limit, nil
+}
+
 // unportedServer refuses the server's settings for parts that are not ported yet.
 func (a *App) unportedServer() error {
 	if a.Getenv("TICKET_MCP_TENANTS") != "" {
@@ -367,6 +382,10 @@ func (a *App) serve() error {
 	if err != nil {
 		return err
 	}
+	longest, err := a.maxMessage()
+	if err != nil {
+		return err
+	}
 	state, err := a.openState()
 	if err != nil {
 		return err
@@ -376,16 +395,21 @@ func (a *App) serve() error {
 	if err != nil {
 		return err
 	}
+	// Go ends a program that writes to a standard output nobody reads, at once and without
+	// a word: calls under way would be cut off between a write and its audit entry. Ignored,
+	// the write fails instead, and Serve lets them finish.
+	signal.Ignore(syscall.SIGPIPE)
 	server := &mcpserver.Server{
 		Service: service.New(service.Config{
 			Backend: backend, Policy: policy, State: state, User: name, Clock: a.Clock,
 			EnabledTools: enabled, ReadOnly: readOnly,
 		}),
-		Log: slog.New(slog.NewTextHandler(a.Stderr, nil)),
+		Log:        slog.New(slog.NewTextHandler(a.Stderr, nil)),
+		MaxMessage: longest,
 	}
 	err = server.Serve(a.Stdin, a.Stdout)
-	// The client closing its end is how a session over stdio finishes.
-	if errors.Is(err, io.EOF) || errors.Is(err, fs.ErrClosed) {
+	// The client closing its end, or both, is how a session over stdio finishes.
+	if errors.Is(err, syscall.EPIPE) || errors.Is(err, fs.ErrClosed) {
 		return nil
 	}
 	return err
