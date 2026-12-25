@@ -1,0 +1,115 @@
+// Package ports says what the service needs from a ticketing system and a state store.
+package ports
+
+import (
+	"fmt"
+	"math"
+
+	"github.com/NandoSerrano85/permission-aware-MCP-server/internal/domain"
+)
+
+// BackendError means the ticketing system could not answer. The message must never hold a
+// credential.
+type BackendError string
+
+func (e BackendError) Error() string { return string(e) }
+
+// RateLimitedError means the ticketing system refused a request for coming too fast. It
+// asked the caller to wait RetryAfter seconds, and nothing the request asked for was done.
+type RateLimitedError struct{ RetryAfter float64 }
+
+func (e *RateLimitedError) Error() string {
+	return fmt.Sprintf("ticketing system is rate limiting requests (asked to wait %.0f s)", math.Ceil(e.RetryAfter))
+}
+
+// HalfWrittenError means part of a change was written, then the system turned the rest
+// away for coming too fast. The message says which part.
+type HalfWrittenError struct {
+	Message    string
+	RetryAfter float64
+}
+
+func (e *HalfWrittenError) Error() string { return e.Message }
+
+// TicketBackend is a ticketing system. Its methods return the errors above on failure.
+type TicketBackend interface {
+	// TicketNumber is a ticket number as this system writes it. It goes into a request's
+	// path or query, so anything else is a domain.InvalidInput.
+	TicketNumber(text string) (string, error)
+	// CheckNote refuses a note this system cannot store as it reads.
+	CheckNote(note string) error
+	// CheckChange refuses a change this ticket cannot take as it stands, before anyone is
+	// asked to approve it. It writes nothing.
+	CheckChange(ticket domain.Ticket, change domain.Change) error
+	// SearchTickets returns at most limit matches, all from groups, skipping the first
+	// offset. The group filter must apply before the limit and the offset, and the order
+	// must be the same from one call to the next.
+	SearchTickets(text string, limit int, groups []string, offset int) ([]domain.Ticket, error)
+	// GetTicket returns nil for a ticket that does not exist.
+	GetTicket(number string) (*domain.Ticket, error)
+	SearchKnowledge(text string, limit int) ([]domain.Article, error)
+	UpdateTicket(ticket domain.Ticket, change domain.Change) (domain.Ticket, error)
+	// ReadBack reads the ticket afresh and says whether a work note holds marker; nil if
+	// the ticket no longer exists. It must not trust what the write itself returned.
+	ReadBack(ticket domain.Ticket, marker string) (*domain.AfterWrite, error)
+}
+
+// RateKey is one rate limit counted on a call.
+type RateKey struct {
+	Key   string
+	Limit int
+}
+
+// StateStore holds pending changes and the audit log, shared by the server and the
+// operator's commands.
+type StateStore interface {
+	// Mode is the operating mode an operator set, or "normal".
+	Mode() (string, error)
+	// SetMode returns the mode it replaced.
+	SetMode(mode string) (string, error)
+
+	AddPending(pending domain.PendingChange) error
+	// Pending returns nil for an unknown id.
+	Pending(changeID string) (*domain.PendingChange, error)
+	PurgePending(expiredBefore float64) error
+
+	AddCursor(cursor domain.SearchCursor) error
+	Cursor(key string) (*domain.SearchCursor, error)
+	PurgeCursors(expiredBefore float64) error
+
+	// Approve attaches an approval; false if the change is unknown, used or approved.
+	Approve(changeID, tokenHash string, tokenExpiresAt float64, approvedBy string) (bool, error)
+	// MarkUsed claims the change for one commit; false if it was already used.
+	MarkUsed(changeID string, at float64) (bool, error)
+	// RecordOutcome keeps what a claimed change's commit returned, once.
+	RecordOutcome(changeID, outcome string) (bool, error)
+	// AddApproval records one operator's approval, and returns whether it was new and
+	// every approver so far, oldest first.
+	AddApproval(changeID, approver string, at float64) (bool, []string, error)
+	Approvals(changeID string) ([]string, error)
+
+	// NoteShown records that an operator was shown a change. Only the first time counts.
+	NoteShown(changeID, operator, channel, risk string, words int, at float64) error
+	// NoteDecided records that an operator approved it; it never moves a decision.
+	NoteDecided(changeID, operator, channel, risk string, words int, at float64) error
+	// Reviews are those begun at or after since, oldest first; one operator's if not "".
+	Reviews(since float64, operator string) ([]domain.Review, error)
+	PurgeReviews(before float64) error
+
+	Setting(key string) (value string, found bool, err error)
+	// SetSetting returns the value it replaced.
+	SetSetting(key, value string) (before string, err error)
+
+	// CountCalls counts one call under each key in turn, in the window starting at
+	// windowStart, and returns each count. It stops at the first key over its limit.
+	CountCalls(keys []RateKey, windowStart, forgetBefore float64) ([]int, error)
+	// Hold keeps key held until the later of until and any time it is already held to.
+	Hold(key string, until float64) error
+	HeldUntil(key string) (until float64, held bool, err error)
+
+	AppendAudit(at float64, session, user, tool, argsHash, outcome, detail string) (domain.AuditEntry, error)
+	// AuditEntries returns every entry, or one session's if session is not "".
+	AuditEntries(session string) ([]domain.AuditEntry, error)
+	// AuditSnapshot reads every entry and the recorded head at one instant.
+	AuditSnapshot() ([]domain.AuditEntry, *domain.AuditHead, error)
+}

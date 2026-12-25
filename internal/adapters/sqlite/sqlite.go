@@ -1,0 +1,604 @@
+// Package sqlite keeps pending changes and the audit log in one SQLite file, the same
+// file and schema the Python server uses, so that either can read what the other wrote.
+//
+// SQLite is used because two processes write here: the server and the operator's approve
+// command. Its transactions make "append the next audit entry" and "use this approval
+// exactly once" atomic across both.
+package sqlite
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"fmt"
+	"io/fs"
+	"net/url"
+	"os"
+	"path/filepath"
+
+	_ "modernc.org/sqlite" // the driver: SQLite in Go, so the binary needs no C library
+
+	"github.com/NandoSerrano85/permission-aware-MCP-server/internal/domain"
+	"github.com/NandoSerrano85/permission-aware-MCP-server/internal/ports"
+)
+
+const schema = `
+CREATE TABLE IF NOT EXISTS pending (
+    change_id TEXT PRIMARY KEY, user TEXT NOT NULL, ticket_number TEXT NOT NULL,
+    ticket_sys_id TEXT NOT NULL, ticket_version TEXT NOT NULL, work_note TEXT, state TEXT,
+    fingerprint TEXT NOT NULL, created_at REAL NOT NULL, expires_at REAL NOT NULL,
+    token_hash TEXT, token_expires_at REAL, approved_by TEXT, used_at REAL, outcome TEXT,
+    risk TEXT, approvals_needed INTEGER
+);
+CREATE TABLE IF NOT EXISTS approvals (
+    change_id TEXT NOT NULL, approver TEXT NOT NULL, at REAL NOT NULL,
+    PRIMARY KEY (change_id, approver)
+);
+CREATE TABLE IF NOT EXISTS audit (
+    seq INTEGER PRIMARY KEY, at REAL NOT NULL, session TEXT NOT NULL, user TEXT NOT NULL,
+    tool TEXT NOT NULL, args_hash TEXT NOT NULL, outcome TEXT NOT NULL, detail TEXT NOT NULL,
+    prev_hash TEXT NOT NULL, entry_hash TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS audit_head (
+    id INTEGER PRIMARY KEY CHECK (id = 1), seq INTEGER NOT NULL, entry_hash TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS cursors (
+    key TEXT PRIMARY KEY, user TEXT NOT NULL, binding TEXT NOT NULL,
+    position INTEGER NOT NULL, created_at REAL NOT NULL, expires_at REAL NOT NULL
+);
+CREATE TABLE IF NOT EXISTS rate_windows (
+    key TEXT NOT NULL, window_start REAL NOT NULL, calls INTEGER NOT NULL,
+    PRIMARY KEY (key, window_start)
+);
+CREATE INDEX IF NOT EXISTS rate_windows_start ON rate_windows (window_start);
+CREATE TABLE IF NOT EXISTS holds (key TEXT PRIMARY KEY, until REAL NOT NULL);
+CREATE INDEX IF NOT EXISTS audit_at ON audit (at);
+CREATE TABLE IF NOT EXISTS reviews (
+    change_id TEXT NOT NULL, operator TEXT NOT NULL, channel TEXT NOT NULL,
+    risk TEXT NOT NULL, words INTEGER NOT NULL, seen_at REAL NOT NULL,
+    shown_at REAL, decided_at REAL,
+    PRIMARY KEY (change_id, operator)
+);
+CREATE INDEX IF NOT EXISTS reviews_seen_at ON reviews (seen_at);
+`
+
+// version 0: no recorded head. 1: the head. 2: a commit's outcome. 3: a change's risk and
+// how many approvals it needs.
+const version = 3
+
+const pendingColumns = "change_id, user, ticket_number, ticket_sys_id, ticket_version, work_note, state, " +
+	"fingerprint, created_at, expires_at, token_hash, token_expires_at, approved_by, " +
+	"used_at, outcome, risk, approvals_needed"
+
+var errNoHead = errors.New("the audit log's head is missing")
+
+// State is the state store. Every statement binds its values; none is built from input.
+type State struct{ db *sql.DB }
+
+var _ ports.StateStore = (*State)(nil)
+
+// Open opens the state file, creating or upgrading it.
+func Open(path string) (*State, error) {
+	// Made absolute without being tidied: "link/../x" must mean what it means to the system,
+	// and to the Python server, or the two would keep their state in different files.
+	if !filepath.IsAbs(path) {
+		directory, err := os.Getwd()
+		if err != nil {
+			return nil, err
+		}
+		path = directory + string(filepath.Separator) + path
+	}
+	parent, _ := filepath.Split(path)
+	// The file holds work notes awaiting approval and the audit log. A new one is created
+	// readable by its owner only. An existing one keeps its permissions.
+	if err := os.MkdirAll(parent, 0o700); err != nil {
+		return nil, err
+	}
+	// O_EXCL, so that an existing file is never opened here. Closing any descriptor of a
+	// file drops every lock the process holds on it, which would include the locks of
+	// SQLite's own connections: another process would then take itself for the only user,
+	// and could discard what had just been written, audit entries included.
+	file, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_RDWR, 0o600)
+	switch {
+	case err == nil:
+		if err := file.Close(); err != nil {
+			return nil, err
+		}
+	case !errors.Is(err, fs.ErrExist):
+		return nil, err
+	}
+	// A URI, so that no character in the path is read as an option. Write-ahead logging
+	// with synchronous=FULL keeps every commit durable and lets readers not wait.
+	uri := (&url.URL{Scheme: "file", Path: path}).String() +
+		"?_pragma=busy_timeout(10000)&_pragma=journal_mode(WAL)&_pragma=synchronous(FULL)"
+	db, err := sql.Open("sqlite", uri)
+	if err != nil {
+		return nil, err
+	}
+	// One connection: SQLite takes one writer at a time, and one connection cannot hold
+	// two transactions, so calls within this process take turns.
+	db.SetMaxOpenConns(1)
+	state := &State{db}
+	if err := state.prepare(); err != nil {
+		_ = db.Close()
+		return nil, err
+	}
+	return state, nil
+}
+
+func (s *State) prepare() error {
+	if _, err := s.db.Exec(schema); err != nil {
+		return err
+	}
+	var found int
+	if err := s.db.QueryRow("PRAGMA user_version").Scan(&found); err != nil {
+		return err
+	}
+	if found >= version {
+		return nil
+	}
+	return s.transaction(s.upgrade)
+}
+
+// upgrade brings a new or older file to the current version, once.
+func (s *State) upgrade(c conn) error {
+	var found int
+	if err := c.row("PRAGMA user_version").Scan(&found); err != nil { // another process may be first
+		return err
+	}
+	if found < 1 {
+		// The head is recorded once per file: after that, a missing head is a sign of
+		// tampering and is never quietly recreated.
+		last := domain.AuditHead{Seq: 0, EntryHash: domain.Genesis}
+		err := c.row("SELECT seq, entry_hash FROM audit ORDER BY seq DESC LIMIT 1").Scan(&last.Seq, &last.EntryHash)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return err
+		}
+		if _, err := c.exec("INSERT INTO audit_head VALUES (1, ?, ?)", last.Seq, last.EntryHash); err != nil {
+			return err
+		}
+	}
+	for _, step := range []struct {
+		below    int
+		column   string
+		addition []string
+	}{
+		{2, "outcome", []string{"ALTER TABLE pending ADD COLUMN outcome TEXT"}},
+		{3, "risk", []string{
+			"ALTER TABLE pending ADD COLUMN risk TEXT",
+			"ALTER TABLE pending ADD COLUMN approvals_needed INTEGER",
+		}},
+	} {
+		if found >= step.below {
+			continue
+		}
+		var has int
+		if err := c.row("SELECT count(*) FROM pragma_table_info('pending') WHERE name = ?", step.column).Scan(&has); err != nil {
+			return err
+		}
+		if has > 0 {
+			continue
+		}
+		for _, statement := range step.addition {
+			if _, err := c.exec(statement); err != nil {
+				return err
+			}
+		}
+	}
+	_, err := c.exec(fmt.Sprintf("PRAGMA user_version = %d", version))
+	return err
+}
+
+// Close closes the file.
+func (s *State) Close() error { return s.db.Close() }
+
+// conn is the connection a transaction holds.
+type conn struct{ c *sql.Conn }
+
+func (c conn) exec(query string, args ...any) (sql.Result, error) {
+	return c.c.ExecContext(context.Background(), query, args...)
+}
+
+func (c conn) row(query string, args ...any) *sql.Row {
+	return c.c.QueryRowContext(context.Background(), query, args...)
+}
+
+func (c conn) query(query string, args ...any) (*sql.Rows, error) {
+	return c.c.QueryContext(context.Background(), query, args...)
+}
+
+// transaction runs work in a write transaction, taken at the start (BEGIN IMMEDIATE), so
+// that what is read in it cannot change before it is written.
+func (s *State) transaction(work func(conn) error) (err error) {
+	held, err := s.db.Conn(context.Background())
+	if err != nil {
+		return err
+	}
+	defer func() { _ = held.Close() }() // returns it to the pool
+	c := conn{held}
+	if _, err := c.exec("BEGIN IMMEDIATE"); err != nil {
+		return err
+	}
+	done := false
+	defer func() {
+		if !done {
+			_, _ = c.exec("ROLLBACK")
+		}
+	}()
+	if err := work(c); err != nil {
+		return err
+	}
+	if _, err := c.exec("COMMIT"); err != nil {
+		return err
+	}
+	done = true
+	return nil
+}
+
+func changedOne(result sql.Result, err error) (bool, error) {
+	if err != nil {
+		return false, err
+	}
+	n, err := result.RowsAffected()
+	return n == 1, err
+}
+
+// Mode is the operating mode an operator set, or "normal".
+func (s *State) Mode() (string, error) {
+	value, found, err := s.Setting("mode")
+	if err != nil || !found {
+		return "normal", err
+	}
+	return value, nil
+}
+
+// SetMode sets the mode and returns the one it replaced.
+func (s *State) SetMode(mode string) (string, error) {
+	before, err := s.setting("mode", mode)
+	if before == nil {
+		return "normal", err
+	}
+	return *before, err
+}
+
+// AddPending stores a previewed change.
+func (s *State) AddPending(p domain.PendingChange) error {
+	_, err := s.db.Exec(
+		"INSERT INTO pending (change_id, user, ticket_number, ticket_sys_id, ticket_version, work_note, "+
+			"state, fingerprint, created_at, expires_at, risk, approvals_needed) "+
+			"VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+		p.ChangeID, p.User, p.TicketNumber, p.TicketSysID, p.TicketVersion, p.Change.WorkNote, p.Change.State,
+		p.Fingerprint, p.CreatedAt, p.ExpiresAt, p.Risk, p.ApprovalsNeeded)
+	return err
+}
+
+// Pending returns the change with this id, or nil.
+func (s *State) Pending(changeID string) (*domain.PendingChange, error) {
+	var p domain.PendingChange
+	var risk sql.NullString
+	var needed sql.NullInt64
+	err := s.db.QueryRow("SELECT "+pendingColumns+" FROM pending WHERE change_id = ?", changeID).Scan(
+		&p.ChangeID, &p.User, &p.TicketNumber, &p.TicketSysID, &p.TicketVersion,
+		&p.Change.WorkNote, &p.Change.State, &p.Fingerprint, &p.CreatedAt, &p.ExpiresAt,
+		&p.TokenHash, &p.TokenExpiresAt, &p.ApprovedBy, &p.UsedAt, &p.Outcome, &risk, &needed)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	p.Risk, p.ApprovalsNeeded = domain.Normal, 1
+	if risk.String != "" {
+		p.Risk = risk.String
+	}
+	if needed.Int64 != 0 {
+		p.ApprovalsNeeded = int(needed.Int64)
+	}
+	return &p, nil
+}
+
+// PurgePending deletes changes that expired before the given time, with their approvals.
+func (s *State) PurgePending(expiredBefore float64) error {
+	return s.transaction(func(c conn) error {
+		if _, err := c.exec("DELETE FROM approvals WHERE change_id IN "+
+			"(SELECT change_id FROM pending WHERE expires_at < ?)", expiredBefore); err != nil {
+			return err
+		}
+		_, err := c.exec("DELETE FROM pending WHERE expires_at < ?", expiredBefore)
+		return err
+	})
+}
+
+// AddApproval records one approval and returns every approver so far.
+func (s *State) AddApproval(changeID, approver string, at float64) (added bool, approvers []string, err error) {
+	err = s.transaction(func(c conn) error {
+		if added, err = changedOne(c.exec(
+			"INSERT INTO approvals VALUES (?, ?, ?) ON CONFLICT DO NOTHING", changeID, approver, at)); err != nil {
+			return err
+		}
+		approvers, err = names(c.query(approversQuery, changeID))
+		return err
+	})
+	return added, approvers, err
+}
+
+const approversQuery = "SELECT approver FROM approvals WHERE change_id = ? ORDER BY at, approver"
+
+func names(rows *sql.Rows, err error) ([]string, error) {
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	out := []string{}
+	for rows.Next() {
+		var name string
+		if err := rows.Scan(&name); err != nil {
+			return nil, err
+		}
+		out = append(out, name)
+	}
+	return out, rows.Err()
+}
+
+// Approvals lists who has approved the change, oldest first.
+func (s *State) Approvals(changeID string) ([]string, error) {
+	return names(s.db.Query(approversQuery, changeID))
+}
+
+// NoteShown records the first time an operator was shown a change.
+func (s *State) NoteShown(changeID, operator, channel, risk string, words int, at float64) error {
+	_, err := s.db.Exec("INSERT INTO reviews VALUES (?, ?, ?, ?, ?, ?, ?, NULL) ON CONFLICT DO NOTHING",
+		changeID, operator, channel, risk, words, at, at)
+	return err
+}
+
+// NoteDecided records an operator's approval, never moving an earlier one.
+func (s *State) NoteDecided(changeID, operator, channel, risk string, words int, at float64) error {
+	_, err := s.db.Exec("INSERT INTO reviews VALUES (?, ?, ?, ?, ?, ?, NULL, ?) "+
+		"ON CONFLICT (change_id, operator) DO UPDATE SET decided_at = excluded.decided_at, "+
+		"channel = excluded.channel WHERE reviews.decided_at IS NULL",
+		changeID, operator, channel, risk, words, at, at)
+	return err
+}
+
+// Reviews are those begun at or after since, oldest first.
+func (s *State) Reviews(since float64, operator string) ([]domain.Review, error) {
+	rows, err := s.db.Query(
+		"SELECT change_id, operator, channel, risk, words, seen_at, shown_at, decided_at "+
+			"FROM reviews WHERE seen_at >= ? AND (? = '' OR operator = ?) "+
+			"ORDER BY seen_at, change_id, operator", since, operator, operator)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	var out []domain.Review
+	for rows.Next() {
+		var r domain.Review
+		if err := rows.Scan(&r.ChangeID, &r.Operator, &r.Channel, &r.Risk, &r.Words,
+			&r.SeenAt, &r.ShownAt, &r.DecidedAt); err != nil {
+			return nil, err
+		}
+		out = append(out, r)
+	}
+	return out, rows.Err()
+}
+
+// PurgeReviews deletes reviews begun before the given time.
+func (s *State) PurgeReviews(before float64) error {
+	_, err := s.db.Exec("DELETE FROM reviews WHERE seen_at < ?", before)
+	return err
+}
+
+// Setting returns a setting and whether it is set.
+func (s *State) Setting(key string) (string, bool, error) {
+	var value string
+	err := s.db.QueryRow("SELECT value FROM settings WHERE key = ?", key).Scan(&value)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", false, nil
+	}
+	return value, err == nil, err
+}
+
+func (s *State) setting(key, value string) (before *string, err error) {
+	err = s.transaction(func(c conn) error {
+		var old string
+		switch err := c.row("SELECT value FROM settings WHERE key = ?", key).Scan(&old); {
+		case err == nil:
+			before = &old
+		case !errors.Is(err, sql.ErrNoRows):
+			return err
+		}
+		_, err := c.exec("INSERT INTO settings VALUES (?, ?) "+
+			"ON CONFLICT (key) DO UPDATE SET value = excluded.value", key, value)
+		return err
+	})
+	return before, err
+}
+
+// SetSetting sets a setting and returns the value it replaced, or "".
+func (s *State) SetSetting(key, value string) (string, error) {
+	before, err := s.setting(key, value)
+	if before == nil {
+		return "", err
+	}
+	return *before, err
+}
+
+// AddCursor stores a search cursor.
+func (s *State) AddCursor(c domain.SearchCursor) error {
+	_, err := s.db.Exec("INSERT INTO cursors VALUES (?, ?, ?, ?, ?, ?)",
+		c.Key, c.User, c.Binding, c.Position, c.CreatedAt, c.ExpiresAt)
+	return err
+}
+
+// Cursor returns the cursor stored under key, or nil.
+func (s *State) Cursor(key string) (*domain.SearchCursor, error) {
+	var c domain.SearchCursor
+	err := s.db.QueryRow("SELECT key, user, binding, position, created_at, expires_at FROM cursors WHERE key = ?", key).
+		Scan(&c.Key, &c.User, &c.Binding, &c.Position, &c.CreatedAt, &c.ExpiresAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &c, nil
+}
+
+// PurgeCursors deletes cursors that expired before the given time.
+func (s *State) PurgeCursors(expiredBefore float64) error {
+	_, err := s.db.Exec("DELETE FROM cursors WHERE expires_at < ?", expiredBefore)
+	return err
+}
+
+// Approve attaches an approval. False if the change is unknown, used or already approved.
+func (s *State) Approve(changeID, tokenHash string, tokenExpiresAt float64, approvedBy string) (bool, error) {
+	return changedOne(s.db.Exec(
+		"UPDATE pending SET token_hash = ?, token_expires_at = ?, approved_by = ? "+
+			"WHERE change_id = ? AND used_at IS NULL AND token_hash IS NULL",
+		tokenHash, tokenExpiresAt, approvedBy, changeID))
+}
+
+// MarkUsed claims the change for one commit. The WHERE clause makes this single-use.
+func (s *State) MarkUsed(changeID string, at float64) (bool, error) {
+	return changedOne(s.db.Exec(
+		"UPDATE pending SET used_at = ? WHERE change_id = ? AND used_at IS NULL", at, changeID))
+}
+
+// RecordOutcome keeps a claimed change's outcome, once.
+func (s *State) RecordOutcome(changeID, outcome string) (bool, error) {
+	return changedOne(s.db.Exec(
+		"UPDATE pending SET outcome = ? WHERE change_id = ? AND used_at IS NOT NULL AND outcome IS NULL",
+		outcome, changeID))
+}
+
+// CountCalls counts one call. The write lock makes the counts exact across processes, and
+// one transaction for every key keeps it to one commit per call.
+func (s *State) CountCalls(keys []ports.RateKey, windowStart, forgetBefore float64) (counts []int, err error) {
+	err = s.transaction(func(c conn) error {
+		fresh := false
+		for _, key := range keys {
+			if _, err := c.exec("INSERT INTO rate_windows VALUES (?, ?, 1) "+
+				"ON CONFLICT (key, window_start) DO UPDATE SET calls = calls + 1", key.Key, windowStart); err != nil {
+				return err
+			}
+			var calls int
+			if err := c.row("SELECT calls FROM rate_windows WHERE key = ? AND window_start = ?",
+				key.Key, windowStart).Scan(&calls); err != nil {
+				return err
+			}
+			counts = append(counts, calls)
+			fresh = fresh || calls == 1
+			if calls > key.Limit {
+				break
+			}
+		}
+		if fresh {
+			_, err := c.exec("DELETE FROM rate_windows WHERE window_start < ?", forgetBefore)
+			return err
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return counts, nil
+}
+
+// Hold keeps key held until the later of until and any time it is already held to.
+func (s *State) Hold(key string, until float64) error {
+	_, err := s.db.Exec("INSERT INTO holds VALUES (?, ?) "+
+		"ON CONFLICT (key) DO UPDATE SET until = max(until, excluded.until)", key, until)
+	return err
+}
+
+// HeldUntil says when the hold on key ends, if it was ever held.
+func (s *State) HeldUntil(key string) (float64, bool, error) {
+	var until float64
+	err := s.db.QueryRow("SELECT until FROM holds WHERE key = ?", key).Scan(&until)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, false, nil
+	}
+	return until, err == nil, err
+}
+
+// AppendAudit appends one entry, chained to the recorded head. Chaining to the head and
+// not to the last line means that appending after the newest lines were deleted leaves a
+// visible gap instead of covering it.
+func (s *State) AppendAudit(at float64, session, user, tool, argsHash, outcome, detail string) (domain.AuditEntry, error) {
+	entry := domain.AuditEntry{At: at, Session: session, User: user, Tool: tool,
+		ArgsHash: argsHash, Outcome: outcome, Detail: detail}
+	err := s.transaction(func(c conn) error {
+		head, err := readHead(c.row(headQuery))
+		if err != nil {
+			return err
+		}
+		if head == nil {
+			return errNoHead
+		}
+		entry.Seq, entry.PrevHash = head.Seq+1, head.EntryHash
+		entry.EntryHash = domain.ChainHash(entry.PrevHash, entry.Seq, at, session, user, tool, argsHash, outcome, detail)
+		if _, err := c.exec("INSERT INTO audit VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+			entry.Seq, at, session, user, tool, argsHash, outcome, detail, entry.PrevHash, entry.EntryHash); err != nil {
+			return err
+		}
+		_, err = c.exec("UPDATE audit_head SET seq = ?, entry_hash = ?", entry.Seq, entry.EntryHash)
+		return err
+	})
+	if err != nil {
+		return domain.AuditEntry{}, err
+	}
+	return entry, nil
+}
+
+const headQuery = "SELECT seq, entry_hash FROM audit_head"
+
+func readHead(row *sql.Row) (*domain.AuditHead, error) {
+	var head domain.AuditHead
+	err := row.Scan(&head.Seq, &head.EntryHash)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &head, nil
+}
+
+const auditColumns = "seq, at, session, user, tool, args_hash, outcome, detail, prev_hash, entry_hash"
+
+func entries(rows *sql.Rows, err error) ([]domain.AuditEntry, error) {
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	var out []domain.AuditEntry
+	for rows.Next() {
+		var e domain.AuditEntry
+		if err := rows.Scan(&e.Seq, &e.At, &e.Session, &e.User, &e.Tool, &e.ArgsHash,
+			&e.Outcome, &e.Detail, &e.PrevHash, &e.EntryHash); err != nil {
+			return nil, err
+		}
+		out = append(out, e)
+	}
+	return out, rows.Err()
+}
+
+// AuditEntries returns every entry, or one session's.
+func (s *State) AuditEntries(session string) ([]domain.AuditEntry, error) {
+	return entries(s.db.Query(
+		"SELECT "+auditColumns+" FROM audit WHERE (? = '' OR session = ?) ORDER BY seq", session, session))
+}
+
+// AuditSnapshot reads every entry and the recorded head at one instant.
+func (s *State) AuditSnapshot() (all []domain.AuditEntry, head *domain.AuditHead, err error) {
+	err = s.transaction(func(c conn) error {
+		if all, err = entries(c.query("SELECT " + auditColumns + " FROM audit ORDER BY seq")); err != nil {
+			return err
+		}
+		head, err = readHead(c.row(headQuery))
+		return err
+	})
+	return all, head, err
+}

@@ -2,7 +2,7 @@
 PY := .venv/bin/python
 BIN := .venv/bin
 
-.PHONY: setup demo serve test lint check eval eval-gate quality quality-full agent-eval agent-eval-claude readme tools-snapshot live-check clean
+.PHONY: setup demo serve test lint check eval eval-gate quality quality-full agent-eval agent-eval-claude readme tools-snapshot live-check clean go-build go-check go-fuzz
 
 .venv/.installed: pyproject.toml
 	python3 -m venv .venv
@@ -61,8 +61,34 @@ agent-eval-claude: setup
 	$(BIN)/pip install -q -e ".[agent]"
 	$(PY) -m evals agents --agent claude --model $(or $(MODEL),claude-opus-5-5) --effort $(or $(EFFORT),medium) --out results/agents/claude.jsonl --summary results/agents/claude.md
 
+## The Go port: the release build, and the test build the eval drives (never shipped).
+GO ?= go
+GO_TEST_SERVER := $(CURDIR)/build/ticket-mcp-testserver
+
+go-build:
+	$(GO) build -o build/ticket-mcp ./cmd/ticket-mcp
+	$(GO) build -tags testserver -o $(GO_TEST_SERVER) ./internal/testserver
+
+## The Go port's gate: its tests, every eval case, and one state file shared with Python.
+go-check: setup go-build
+	test -z "$$(gofmt -l cmd internal)"
+	$(GO) vet ./...
+	$(GO) vet -tags testserver ./...
+	$(GO) test ./...
+	$(PY) -m evals run --server "$(GO_TEST_SERVER)" --out results/eval/go.jsonl --summary results/eval/go.md
+	$(PY) -m evals gate --candidate results/eval/go.jsonl
+	TICKET_MCP_TEST_GO_SERVER="$(GO_TEST_SERVER)" $(BIN)/pytest -q tests/test_go_port.py
+
+## Each Go fuzz target in turn, FUZZTIME apiece.
+go-fuzz:
+	@for package in $$($(GO) list ./...); do \
+	  for target in $$($(GO) test -list '^Fuzz' $$package | grep '^Fuzz'); do \
+	    $(GO) test -run '^$$' -fuzz "^$$target$$" -fuzztime $(or $(FUZZTIME),10s) $$package || exit 1; \
+	  done; \
+	done
+
 ## Everything CI runs.
-check: lint test eval quality agent-eval
+check: lint test eval quality agent-eval go-check
 
 readme: setup
 	$(PY) scripts/sync_readme.py

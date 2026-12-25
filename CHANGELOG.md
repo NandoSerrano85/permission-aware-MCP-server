@@ -18,6 +18,12 @@ change what tools return.
 
 ### Added
 
+- For developers: the first part of a port of the server to Go, in `cmd/` and `internal/`:
+  the four tools over stdio, on SQLite state and the sample tickets, with `approve`,
+  `mode`, `tools` and `audit show` and `verify`. It is not released and is not a
+  replacement yet. A setting for a part it lacks stops it. It is held to the same eval
+  cases as the Python server and reads the same state file (`make go-check`).
+
 - For developers: the eval can test a server run as a separate program
   (`python -m evals run --server ...`), and `evals/vectors.json` pins the hashes, input
   rules, risk levels and argument handling another implementation must reproduce.

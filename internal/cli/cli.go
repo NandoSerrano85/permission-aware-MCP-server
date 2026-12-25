@@ -1,0 +1,566 @@
+// Package cli is the command line: run the server, approve a change, read the audit log.
+//
+// Configuration comes from environment variables only, the same ones the Python server
+// reads. A setting for a part that has not been ported yet stops the command: ignoring it
+// could widen what the agent may do, or split the audit log between two stores.
+package cli
+
+import (
+	"bufio"
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"io/fs"
+	"log/slog"
+	"os"
+	"os/user"
+	"path/filepath"
+	"slices"
+	"strconv"
+	"strings"
+	"syscall"
+	"time"
+
+	"github.com/NandoSerrano85/permission-aware-MCP-server/internal/adapters/fake"
+	"github.com/NandoSerrano85/permission-aware-MCP-server/internal/adapters/sqlite"
+	"github.com/NandoSerrano85/permission-aware-MCP-server/internal/domain"
+	"github.com/NandoSerrano85/permission-aware-MCP-server/internal/mcpserver"
+	"github.com/NandoSerrano85/permission-aware-MCP-server/internal/samples"
+	"github.com/NandoSerrano85/permission-aware-MCP-server/internal/service"
+)
+
+// Exit codes.
+const (
+	exitOK     = 0
+	exitBroken = 1
+	exitError  = 2
+)
+
+// App is one run of the command line.
+type App struct {
+	Getenv         func(string) string
+	Stdin          io.Reader
+	Stdout, Stderr io.Writer
+
+	// Clock and AnyUser are for the test build (internal/testserver) alone: no setting,
+	// variable or flag sets them. Clock tells the time to the server and the operator
+	// commands. AnyUser starts the server for a user the scope file does not list, who is
+	// then offered nothing and refused everything, so that a test can prove it.
+	Clock   service.Clock
+	AnyUser bool
+}
+
+// New is the release build's App: the real clock, and only listed users.
+func New() *App {
+	return &App{
+		Getenv: os.Getenv, Stdin: os.Stdin, Stdout: os.Stdout, Stderr: os.Stderr,
+		Clock: func() float64 { return float64(time.Now().UnixMicro()) / 1e6 },
+	}
+}
+
+// cliError is a problem the user can fix; printed without a trace.
+type cliError string
+
+func (e cliError) Error() string { return string(e) }
+
+func problem(format string, args ...any) error { return cliError(fmt.Sprintf(format, args...)) }
+
+var errBroken = errors.New("the audit chain is broken")
+
+const usage = `usage: ticket-mcp {serve,approve,mode,tools,audit} ...
+
+  serve                          run the MCP server on stdio
+  approve CHANGE_ID [--yes]      review and approve one pending change
+  mode [normal|read-only|paused] show or change what the server may do
+  tools [--json]                 print the SHA-256 of the tool definitions
+  audit {show,verify}            show or verify the audit log
+        [--session NAME]         show: one session only
+        [--expect-head SEQ:HASH] verify: also require this head, recorded earlier
+
+This is the Go port's first slice. Settings come from TICKET_MCP_* environment variables.
+`
+
+// Run runs one command and returns its exit code.
+func (a *App) Run(args []string) int {
+	err := a.run(args)
+	var known cliError
+	switch {
+	case err == nil:
+		return exitOK
+	case errors.Is(err, errBroken):
+		return exitBroken
+	case errors.As(err, &known):
+		fmt.Fprintf(a.Stderr, "error: %s\n", known)
+		return exitError
+	}
+	fmt.Fprintf(a.Stderr, "error: %v\n", err)
+	return exitError
+}
+
+// parsed is a command's arguments: what stands alone, and the options given.
+type parsed struct {
+	positional []string
+	options    map[string]string
+}
+
+// parse reads arguments, in any order. takesValue names the options that need one.
+func parse(args []string, flags, takesValue []string) (parsed, error) {
+	out := parsed{options: map[string]string{}}
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		if !strings.HasPrefix(arg, "--") {
+			out.positional = append(out.positional, arg)
+			continue
+		}
+		name, value, joined := strings.Cut(arg, "=")
+		switch {
+		case slices.Contains(flags, name) && !joined:
+			out.options[name] = ""
+		case slices.Contains(takesValue, name):
+			if !joined {
+				if i++; i >= len(args) {
+					return out, problem("argument %s: expected one argument", name)
+				}
+				value = args[i]
+			}
+			out.options[name] = value
+		default:
+			return out, problem("unrecognized arguments: %s", arg)
+		}
+	}
+	return out, nil
+}
+
+func (a *App) run(args []string) error {
+	if len(args) == 0 {
+		args = []string{"serve"}
+	}
+	command, rest := args[0], args[1:]
+	switch command {
+	case "-h", "--help", "help":
+		fmt.Fprint(a.Stdout, usage)
+		return nil
+	case "serve":
+		if _, err := a.arguments(rest, 0, nil, nil); err != nil {
+			return err
+		}
+		return a.serve()
+	case "approve":
+		p, err := a.arguments(rest, 1, []string{"--yes"}, nil)
+		if err != nil {
+			return err
+		}
+		if len(p.positional) != 1 {
+			return problem("approve needs a change id")
+		}
+		_, yes := p.options["--yes"]
+		return a.approve(p.positional[0], yes)
+	case "mode":
+		p, err := a.arguments(rest, 1, nil, nil)
+		if err != nil {
+			return err
+		}
+		return a.mode(p.positional)
+	case "tools":
+		p, err := a.arguments(rest, 0, []string{"--json"}, nil)
+		if err != nil {
+			return err
+		}
+		_, full := p.options["--json"]
+		return a.tools(full)
+	case "audit":
+		p, err := a.arguments(rest, 1, nil, []string{"--session", "--expect-head"})
+		if err != nil {
+			return err
+		}
+		return a.audit(p)
+	}
+	return problem("unknown command %s; this build has serve, approve, mode, tools and audit", domain.Repr(command))
+}
+
+func (a *App) arguments(args []string, positional int, flags, takesValue []string) (parsed, error) {
+	p, err := parse(args, flags, takesValue)
+	if err == nil && len(p.positional) > positional {
+		err = problem("unrecognized arguments: %s", strings.Join(p.positional[positional:], " "))
+	}
+	return p, err
+}
+
+// --- settings ----------------------------------------------------------------------
+
+// refuseUnported stops a command whose settings ask for a part that is not ported yet.
+func (a *App) refuseUnported() error {
+	for _, name := range []string{"TICKET_MCP_TENANT", "TICKET_MCP_STATE_URL"} {
+		if a.Getenv(name) != "" {
+			return problem("%s is set, and the Go server does not have it yet: use the Python server", name)
+		}
+	}
+	return nil
+}
+
+func inCheckout() bool {
+	_, err := os.Stat("config/scopes.toml")
+	return err == nil
+}
+
+func (a *App) backendKind() string {
+	// An empty value, as an installer may pass for an unset option, means the default.
+	if kind := a.Getenv("TICKET_MCP_BACKEND"); kind != "" {
+		return kind
+	}
+	return "fake"
+}
+
+func capitalize(s string) string {
+	if s == "" {
+		return s
+	}
+	return strings.ToUpper(s[:1]) + s[1:]
+}
+
+func (a *App) policy() (*domain.ScopePolicy, error) {
+	path := a.Getenv("TICKET_MCP_SCOPES")
+	if path == "" {
+		path = "config/scopes.toml"
+		if !inCheckout() && a.backendKind() == "fake" {
+			// Installed without a checkout, on sample data: the sample users are enough.
+			return domain.ParsePolicy(samples.Scopes)
+		}
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		var cause syscall.Errno
+		if errors.As(err, &cause) {
+			return nil, problem("%s: cannot read scope file (%s)", path, capitalize(cause.Error()))
+		}
+		return nil, problem("%s: cannot read scope file (%v)", path, err)
+	}
+	policy, err := domain.ParsePolicy(data)
+	if err != nil {
+		return nil, problem("%s: invalid scope file (%v)", path, err)
+	}
+	return policy, nil
+}
+
+func (a *App) statePath() (string, error) {
+	if path := a.Getenv("TICKET_MCP_STATE"); path != "" {
+		return path, nil
+	}
+	if inCheckout() {
+		return "state/ticketmcp.sqlite", nil
+	}
+	// Started by a desktop app, the working directory may be anywhere. The server and
+	// `ticket-mcp approve` must agree on the file, so it is a fixed place.
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(home, ".ticketmcp", "ticketmcp.sqlite"), nil
+}
+
+func (a *App) openState() (*sqlite.State, error) {
+	if err := a.refuseUnported(); err != nil {
+		return nil, err
+	}
+	path, err := a.statePath()
+	if err != nil {
+		return nil, err
+	}
+	return sqlite.Open(path)
+}
+
+// operator is the account the command runs as, found as Python's getpass finds it.
+func (a *App) operator() (string, error) {
+	for _, name := range []string{"LOGNAME", "USER", "LNAME", "USERNAME"} {
+		if value := a.Getenv(name); value != "" {
+			return value, nil
+		}
+	}
+	current, err := user.Current()
+	if err != nil {
+		return "", problem("cannot tell which account is approving: %v", err)
+	}
+	return current.Username, nil
+}
+
+func (a *App) enabledTools() ([]string, error) {
+	raw := domain.Strip(a.Getenv("TICKET_MCP_TOOLS"))
+	if raw == "" {
+		return nil, nil
+	}
+	names, unknown := []string{}, []string{}
+	for _, name := range strings.Split(raw, ",") {
+		switch name = domain.Strip(name); {
+		case name == "" || slices.Contains(names, name) || slices.Contains(unknown, name):
+		case slices.Contains(domain.Tools, name):
+			names = append(names, name)
+		default:
+			unknown = append(unknown, name)
+		}
+	}
+	if len(unknown) > 0 {
+		slices.Sort(unknown)
+		return nil, problem("TICKET_MCP_TOOLS names unknown tools: %s", strings.Join(unknown, ", "))
+	}
+	return names, nil
+}
+
+func (a *App) readOnly() (bool, error) {
+	switch domain.Lower(domain.Strip(a.Getenv("TICKET_MCP_READ_ONLY"))) {
+	case "", "0", "false", "no":
+		return false, nil
+	case "1", "true", "yes":
+		return true, nil
+	}
+	return false, problem("TICKET_MCP_READ_ONLY must be 1 or 0")
+}
+
+// unportedServer refuses the server's settings for parts that are not ported yet.
+func (a *App) unportedServer() error {
+	if a.Getenv("TICKET_MCP_TENANTS") != "" {
+		return problem("TICKET_MCP_TENANTS is for remote mode (serve --http), where each request's token " +
+			"is checked against its tenant")
+	}
+	for _, name := range []string{"SLACK_BOT_TOKEN", "SLACK_SIGNING_SECRET", "TICKET_MCP_SLACK_CHANNEL",
+		"TICKET_MCP_SLACK_TEAM_ID", "TICKET_MCP_CIBA_CLIENT_ID", "TICKET_MCP_CIBA_CLIENT_SECRET",
+		"TICKET_MCP_CIBA_SHOWS_DETAILS", "TICKET_MCP_CEDAR_POLICIES"} {
+		if domain.Strip(a.Getenv(name)) != "" {
+			return problem("%s is set, and the Go server does not have it yet: use the Python server", name)
+		}
+	}
+	if engine := a.Getenv("TICKET_MCP_POLICY_ENGINE"); engine != "" && engine != "scopes" {
+		return problem("the Go server has only the scopes policy engine yet: use the Python server for " +
+			"TICKET_MCP_POLICY_ENGINE")
+	}
+	if tracing := domain.Lower(domain.Strip(a.Getenv("TICKET_MCP_TRACING"))); tracing != "" && tracing != "off" {
+		return problem("the Go server has no tracing yet: unset TICKET_MCP_TRACING or use the Python server")
+	}
+	if a.backendKind() != "fake" {
+		return problem("the Go server has only the sample backend yet: use the Python server for " +
+			"TICKET_MCP_BACKEND")
+	}
+	return nil
+}
+
+// --- commands ----------------------------------------------------------------------
+
+func (a *App) serve() error {
+	if err := a.unportedServer(); err != nil {
+		return err
+	}
+	if err := a.refuseUnported(); err != nil {
+		return err
+	}
+	policy, err := a.policy()
+	if err != nil {
+		return err
+	}
+	name := a.Getenv("TICKET_MCP_USER")
+	if _, listed := policy.Users[name]; !listed && !(a.AnyUser && name != "") {
+		return problem("TICKET_MCP_USER must name a user in the scope file")
+	}
+	enabled, err := a.enabledTools()
+	if err != nil {
+		return err
+	}
+	readOnly, err := a.readOnly()
+	if err != nil {
+		return err
+	}
+	state, err := a.openState()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = state.Close() }()
+	backend, err := fake.New(samples.Tickets)
+	if err != nil {
+		return err
+	}
+	server := &mcpserver.Server{
+		Service: service.New(service.Config{
+			Backend: backend, Policy: policy, State: state, User: name, Clock: a.Clock,
+			EnabledTools: enabled, ReadOnly: readOnly,
+		}),
+		Log: slog.New(slog.NewTextHandler(a.Stderr, nil)),
+	}
+	err = server.MCP().Run(context.Background(), mcpserver.Stdio(a.Stdin, a.Stdout))
+	// The client closing its end is how a session over stdio finishes.
+	if errors.Is(err, io.EOF) || errors.Is(err, fs.ErrClosed) {
+		return nil
+	}
+	return err
+}
+
+func (a *App) approve(changeID string, yes bool) error {
+	policy, err := a.policy()
+	if err != nil {
+		return err
+	}
+	operator, err := a.operator()
+	if err != nil {
+		return err
+	}
+	state, err := a.openState()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = state.Close() }()
+	pending, err := state.Pending(changeID)
+	if err != nil {
+		return err
+	}
+	if pending == nil {
+		return problem("no pending change with this id")
+	}
+	approvers, err := state.Approvals(changeID)
+	if err != nil {
+		return err
+	}
+	fmt.Fprintln(a.Stdout, service.Describe(*pending, approvers))
+	if err := service.ShowTo(state, *pending, operator, "terminal", a.Clock()); err != nil {
+		return err
+	}
+	if !yes {
+		fmt.Fprint(a.Stdout, "\nApprove exactly this change? Type 'yes' to approve: ")
+		answer, err := bufio.NewReader(a.Stdin).ReadString('\n')
+		if err != nil && !errors.Is(err, io.EOF) {
+			return err
+		}
+		if domain.Lower(domain.Strip(answer)) != "yes" {
+			fmt.Fprintln(a.Stdout, "Not approved. Nothing was written.")
+			return nil
+		}
+	}
+	progress, err := service.RecordApproval(state, changeID, operator, policy.Limits, a.Clock, pending, "terminal")
+	var refused service.ApprovalError
+	if errors.As(err, &refused) {
+		return cliError(refused)
+	}
+	if err != nil {
+		return err
+	}
+	if progress.Token == "" {
+		done := len(progress.Approvers)
+		fmt.Fprintf(a.Stdout, "\nYour approval is recorded (%d of %d). %d more operator(s) must approve it with: "+
+			"ticket-mcp approve %s\n", done, progress.Needed, progress.Needed-done, changeID)
+		fmt.Fprintln(a.Stdout, "The last of them is given the token. Nothing has been written.")
+		return nil
+	}
+	fmt.Fprintf(a.Stdout, "\nApproved. One-time token, valid %d minutes:\n\n  %s\n\n",
+		policy.Limits.ApprovalTokenMinutes, progress.Token)
+	fmt.Fprintln(a.Stdout, "Give this token to the agent. It works once, for this change only.")
+	return nil
+}
+
+func (a *App) mode(positional []string) error {
+	if len(positional) == 1 && !domain.KnownMode(positional[0]) {
+		return problem("argument mode: invalid choice: %s (choose from 'normal', 'read-only', 'paused')",
+			domain.Repr(positional[0]))
+	}
+	operator, err := a.operator()
+	if err != nil {
+		return err
+	}
+	state, err := a.openState()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = state.Close() }()
+	if len(positional) == 0 {
+		mode, err := state.Mode()
+		if err != nil {
+			return err
+		}
+		fmt.Fprintln(a.Stdout, mode)
+		return nil
+	}
+	before, err := service.SetMode(state, positional[0], operator, a.Clock)
+	if err != nil {
+		return err
+	}
+	fmt.Fprintf(a.Stdout, "mode: %s -> %s. Takes effect on the next call.\n", domain.Visible(before), positional[0])
+	return nil
+}
+
+func (a *App) tools(full bool) error {
+	manifest, err := mcpserver.Manifest()
+	if err != nil {
+		return err
+	}
+	if full {
+		fmt.Fprintln(a.Stdout, domain.Format{Indent: 2}.Encode(manifest))
+		return nil
+	}
+	sum, _ := manifest.Get("sha256")
+	fmt.Fprintln(a.Stdout, sum)
+	return nil
+}
+
+// formatEntry is one audit line for a terminal.
+func formatEntry(e domain.AuditEntry) string {
+	when := time.UnixMicro(int64(e.At * 1e6)).UTC().Format("15:04:05")
+	return fmt.Sprintf("%3d  %s  %-12s  %-8s  %-16s  %-10s  args %s  %s", e.Seq, when,
+		domain.Visible(e.Session), domain.Visible(e.User), e.Tool, e.Outcome,
+		domain.Truncate(e.ArgsHash, 10), domain.Visible(e.Detail))
+}
+
+func (a *App) audit(p parsed) error {
+	if len(p.positional) != 1 || (p.positional[0] != "show" && p.positional[0] != "verify") {
+		return problem("audit needs show or verify; this build does not export or sign the log yet")
+	}
+	expected, err := expectedHead(p.options)
+	if err != nil {
+		return err
+	}
+	state, err := a.openState()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = state.Close() }()
+	entries, head, err := state.AuditSnapshot()
+	if err != nil {
+		return err
+	}
+	if p.positional[0] == "show" {
+		session, one := p.options["--session"]
+		for _, e := range entries {
+			if !one || e.Session == session {
+				fmt.Fprintln(a.Stdout, formatEntry(e))
+			}
+		}
+		return nil
+	}
+	if head == nil {
+		// A state file always records its head, so a missing one was removed.
+		head = &domain.AuditHead{Seq: -1}
+	}
+	if seq, broken := domain.FirstProblem(entries, head); broken {
+		fmt.Fprintf(a.Stdout, "AUDIT LOG BROKEN at entry %d: it was edited, removed or reordered\n", seq)
+		return errBroken
+	}
+	if expected != nil && !slices.ContainsFunc(entries, func(e domain.AuditEntry) bool {
+		return e.Seq == expected.Seq && e.EntryHash == expected.EntryHash
+	}) {
+		fmt.Fprintf(a.Stdout, "AUDIT LOG BROKEN: it no longer contains entry %d as recorded\n", expected.Seq)
+		return errBroken
+	}
+	fmt.Fprintf(a.Stdout, "audit log intact: %d entries, hash chain verified\n", len(entries))
+	if n := len(entries); n > 0 {
+		fmt.Fprintf(a.Stdout, "head %d:%s\n", entries[n-1].Seq, entries[n-1].EntryHash)
+	}
+	return nil
+}
+
+func expectedHead(options map[string]string) (*domain.AuditHead, error) {
+	text, given := options["--expect-head"]
+	if !given || text == "" {
+		return nil, nil
+	}
+	seq, hash, _ := strings.Cut(text, ":")
+	n, err := strconv.Atoi(seq)
+	if err != nil || n < 1 || hash == "" || strings.HasPrefix(seq, "+") {
+		return nil, problem("--expect-head must look like 12:<hash>, as printed by audit verify")
+	}
+	return &domain.AuditHead{Seq: n, EntryHash: hash}, nil
+}

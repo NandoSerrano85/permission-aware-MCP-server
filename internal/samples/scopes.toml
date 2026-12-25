@@ -1,0 +1,69 @@
+# Who may do what. Default deny: a user, tool, group or state that is not listed is refused.
+#
+# This layer narrows what the agent can do on a user's behalf. It does not replace the
+# ticketing system's own access rules; it sits in front of them.
+#
+# Remote mode (`ticket-mcp serve --http`) needs a `subject` for each user who may connect:
+# the `sub` claim of their access tokens, as your authorization server issues it, e.g.
+#   subject = "00u1a2b3c4d5e6f7g8h9"
+# A user without one cannot be reached over HTTP. Names are never matched against `sub`.
+#
+# With SERVICENOW_AUTH=per-user, ServiceNow is called as each person, so each user also
+# needs `servicenow_user`: their ServiceNow account, in whichever field the instance's
+# JWT endpoint matches (user name or email), e.g.
+#   servicenow_user = "alice.smith@example.com"
+
+[users.alice]
+# A service-desk agent: reads her group's tickets and may propose changes to them.
+tools = ["search_tickets", "get_ticket", "search_knowledge", "update_ticket"]
+assignment_groups = ["Service Desk"]
+may_add_work_notes = true
+may_set_states = ["In Progress", "On Hold"]
+
+[users.bob]
+# An analyst: reads two groups, changes nothing.
+tools = ["search_tickets", "get_ticket", "search_knowledge"]
+assignment_groups = ["Service Desk", "Network"]
+may_add_work_notes = false
+may_set_states = []
+
+[limits]
+# Calls per minute, counted across every server process that shares the state store:
+# each user's own, and all users' together.
+calls_per_minute = 60
+all_users_calls_per_minute = 600
+pending_change_minutes = 10
+approval_token_minutes = 5
+search_cursor_minutes = 10
+
+# An operator who approves on the approval page or in Slack (remote mode): a subject, a
+# Slack member id, or both, and may_approve; no tools needed.
+# [users.carol]
+# subject = "00u-carol-5b1e"
+# slack_user = "U0123ABCD"
+# may_approve = true
+# # Also ask her on her own device when a change waits (remote mode, CIBA). The login
+# # hint is her issuer and subject unless your provider wants an email or a user name.
+# push_approvals = true
+# push_login_hint = "carol@example.com"
+
+# A program that signs in with its own client credentials (remote mode). It approves
+# nothing, and every change it proposes waits for a person.
+# [users.nightly-triage]
+# subject = "nightly-triage"
+# service = true
+# tools = ["search_tickets", "get_ticket", "update_ticket"]
+# assignment_groups = ["Service Desk"]
+# may_add_work_notes = true
+# may_set_states = []
+
+# Approval levels by risk. Without this section every change needs one operator.
+# [approvals]
+# # High risk: needs high_risk_approvers different operators (2 to 5), none of them the
+# # person the agent acts for.
+# high_risk_states = ["Resolved", "Closed", "Canceled"]
+# high_risk_priorities = ["1 - Critical"]
+# high_risk_approvers = 2
+# # Low risk: a work note and no state change, on a ticket with one of these priorities.
+# # It needs one operator, or none while `ticket-mcp auto-approve on` is in force.
+# low_risk_priorities = ["4 - Low", "5 - Planning"]
