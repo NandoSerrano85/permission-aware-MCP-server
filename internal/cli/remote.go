@@ -1,0 +1,153 @@
+package cli
+
+import (
+	"context"
+	"errors"
+	"log/slog"
+	"net"
+	"net/http"
+	"os/signal"
+	"strconv"
+	"strings"
+	"syscall"
+	"time"
+
+	"github.com/NandoSerrano85/permission-aware-MCP-server/internal/domain"
+	"github.com/NandoSerrano85/permission-aware-MCP-server/internal/remote"
+)
+
+// How long requests under way may take to finish once the server is told to stop.
+const stopWithin = 30 * time.Second
+
+// list reads a setting that holds several values, with commas between them.
+func (a *App) list(name string) []string {
+	var items []string
+	for _, item := range strings.Split(a.Getenv(name), ",") {
+		if item = domain.Strip(item); item != "" {
+			items = append(items, item)
+		}
+	}
+	return items
+}
+
+func (a *App) remoteConfig() (remote.Config, error) {
+	var missing []string
+	for _, name := range []string{"TICKET_MCP_PUBLIC_URL", "TICKET_MCP_ISSUER", "TICKET_MCP_JWKS_URL"} {
+		if a.Getenv(name) == "" {
+			missing = append(missing, name)
+		}
+	}
+	if missing != nil {
+		return remote.Config{}, problem("remote mode needs %s", strings.Join(missing, ", "))
+	}
+	config := remote.Config{
+		PublicURL: a.Getenv("TICKET_MCP_PUBLIC_URL"), Issuer: a.Getenv("TICKET_MCP_ISSUER"),
+		JWKSURL:    a.Getenv("TICKET_MCP_JWKS_URL"),
+		Algorithms: a.list("TICKET_MCP_ALGORITHMS"), AllowedOrigins: a.list("TICKET_MCP_ALLOWED_ORIGINS"),
+	}
+	if err := config.Check(); err != nil {
+		return remote.Config{}, cliError(err.Error())
+	}
+	return config, nil
+}
+
+// address is where to listen: this machine only, unless told otherwise.
+func address(options map[string]string) (string, error) {
+	host, port := "127.0.0.1", 8000
+	if given, set := options["--host"]; set {
+		host = given
+	}
+	if given, set := options["--port"]; set {
+		var err error
+		if port, err = strconv.Atoi(given); err != nil {
+			return "", problem("argument --port: invalid int value: %s", domain.Repr(given))
+		}
+	}
+	if port < 1 || port > 65535 {
+		return "", problem("the port must be between 1 and 65535")
+	}
+	return net.JoinHostPort(host, strconv.Itoa(port)), nil
+}
+
+// serveHTTP serves every user whose requests carry an access token, until it is told to stop.
+func (a *App) serveHTTP(options map[string]string) error {
+	if a.Getenv("TICKET_MCP_USER") != "" {
+		return problem("TICKET_MCP_USER is not used in remote mode, where each request's token names its user; unset it")
+	}
+	for _, name := range []string{"TICKET_MCP_TENANTS", "TICKET_MCP_APPROVAL_CLIENT_ID", "TICKET_MCP_APPROVAL_CONNECT_ORIGINS"} {
+		if domain.Strip(a.Getenv(name)) != "" {
+			return problem("%s is set, and the Go server does not have it yet: use the Python server", name)
+		}
+	}
+	if err := a.unportedServer(); err != nil {
+		return err
+	}
+	if err := a.refuseUnported(); err != nil {
+		return err
+	}
+	at, err := address(options)
+	if err != nil {
+		return err
+	}
+	config, err := a.remoteConfig()
+	if err != nil {
+		return err
+	}
+	policy, err := a.policy()
+	if err != nil {
+		return err
+	}
+	if !policy.HasSubjects() {
+		return problem("no user in the scope file has a subject, so no token could be accepted")
+	}
+	base, longest, closeState, err := a.service(policy)
+	if err != nil {
+		return err
+	}
+	defer closeState()
+	log := slog.New(slog.NewTextHandler(a.Stderr, nil))
+	handler, err := remote.New(config, base, log, longest)
+	if err != nil {
+		return err
+	}
+	// From here on a signal to stop lets the requests under way finish.
+	stopping, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+	listener, err := net.Listen("tcp", at)
+	if err != nil {
+		return problem("cannot listen on %s: %v", at, err)
+	}
+	server := remote.NewServer(handler)
+	server.ErrorLog = slog.NewLogLogger(log.Handler(), slog.LevelWarn)
+	log.Info("serving", "address", listener.Addr().String(), "public_url", config.PublicURL)
+	return serveUntil(stopping, server, listener, stopWithin, func() {
+		stop() // a second signal ends it at once
+		log.Info("stopping once the requests under way are answered")
+		handler.Close()
+	})
+}
+
+// serveUntil serves until stopping is done. Then it calls release, which ends what would
+// never end by itself, and gives the requests under way no longer than within to be
+// answered. Those that take longer are cut off, and it says so.
+func serveUntil(stopping context.Context, server *http.Server, listener net.Listener, within time.Duration, release func()) error {
+	failed := make(chan error, 1)
+	go func() { failed <- server.Serve(listener) }()
+	select {
+	case err := <-failed:
+		return err
+	case <-stopping.Done():
+	}
+	release()
+	limit, cancel := context.WithTimeout(context.Background(), within)
+	defer cancel()
+	if err := server.Shutdown(limit); err != nil {
+		_ = server.Close()
+		<-failed
+		return problem("stopped with requests still under way: %v", err)
+	}
+	if err := <-failed; !errors.Is(err, http.ErrServerClosed) {
+		return err
+	}
+	return nil
+}

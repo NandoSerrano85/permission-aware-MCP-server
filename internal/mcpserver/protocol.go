@@ -1,7 +1,9 @@
 package mcpserver
 
-// The part of the Model Context Protocol this server speaks over stdio, answered as the
-// Python server's SDK answers it. tests/test_go_protocol.py sends both the same lines.
+// The part of the Model Context Protocol this server speaks, answered as the Python
+// server's SDK answers it. http.go has what only Streamable HTTP needs, stdio.go what only
+// stdio does. tests/test_go_protocol.py sends both servers the same lines, and
+// tests/test_go_remote.py the same HTTP requests.
 //
 // The Go SDK is not used for this. It speaks the protocol by rules of its own: it runs one
 // of several calls that share an id, rounds ids past 64 bits, sorts the tool list, refuses
@@ -56,6 +58,8 @@ type conversation struct {
 	calls sync.WaitGroup
 	slots chan struct{} // holds one for each call under way
 
+	answered func(domain.Object) // takes what is sent, over HTTP, in place of out
+
 	mu      sync.Mutex // guards what follows
 	out     io.Writer
 	failed  error
@@ -93,7 +97,12 @@ func (c *conversation) requested(m *message) {
 	if !c.opened {
 		c.opened, c.modern = true, m.method != "initialize" && enveloped(params)
 	}
-	if refused := c.gate(m, params); refused != nil {
+	c.serve(m, params, c.gate(m, params))
+}
+
+// serve answers a request, with a refusal if there is one.
+func (c *conversation) serve(m *message, params, refused domain.Object) {
+	if refused != nil {
 		if m.method == "tools/call" {
 			name, _ := params.Get("name")
 			arguments, _ := params.Get("arguments")
@@ -118,7 +127,7 @@ func (c *conversation) requested(m *message) {
 	c.reply(m.id, result)
 }
 
-// gate refuses a request of the wrong era, version, method, shape or moment.
+// gate refuses a request of the wrong era, or that admit refuses.
 func (c *conversation) gate(m *message, params domain.Object) domain.Object {
 	version := c.version
 	if c.modern {
@@ -130,6 +139,11 @@ func (c *conversation) gate(m *message, params domain.Object) domain.Object {
 		return fault(codeInvalidRequest, "this connection serves the handshake protocol era; "+
 			"requests carrying the 2026-07-28 envelope are not accepted on it")
 	}
+	return c.admit(m, params, version)
+}
+
+// admit refuses a request of the wrong version, method, shape or moment.
+func (c *conversation) admit(m *message, params domain.Object, version string) domain.Object {
 	// State a server hands out when it needs another round. This one never does, so any that
 	// comes back is made up.
 	if state, _ := params.Get("requestState"); state != nil && carriesState(m.method) {
@@ -172,20 +186,35 @@ func enveloped(params domain.Object) bool {
 	return found
 }
 
+var supportedVersions = domain.Field{Key: "supported", Value: []string{modernVersion}}
+
+func unsupported(version any) domain.Object {
+	return fault(codeUnsupportedVersion, "Unsupported protocol version",
+		domain.Object{supportedVersions, {Key: "requested", Value: version}})
+}
+
 func checkEnvelope(method string, params domain.Object) domain.Object {
-	supported := domain.Field{Key: "supported", Value: []string{modernVersion}}
 	if method == "initialize" {
-		data := domain.Object{supported}
+		data := domain.Object{supportedVersions}
 		if requested, _ := params.Get("protocolVersion"); isText(requested) {
 			data = append(data, domain.Field{Key: "requested", Value: requested})
 		}
 		return fault(codeUnsupportedVersion, "connection is serving the 2026-07-28 protocol; "+
 			"the initialize handshake is not accepted", data)
 	}
+	meta, refused := envelope(params)
+	if refused != nil {
+		return refused
+	}
+	return checkVersion(meta)
+}
+
+// envelope is what a request of 2026 carries about itself, or why it is not one.
+func envelope(params domain.Object) (meta, refused domain.Object) {
 	given, _ := params.Get("_meta")
 	meta, ok := given.(domain.Object)
 	if !ok {
-		return fault(codeInvalidParams, "params._meta must be an object carrying the required '"+
+		return nil, fault(codeInvalidParams, "params._meta must be an object carrying the required '"+
 			metaVersion+"' and '"+metaCapabilities+"' envelope keys")
 	}
 	var missing []string
@@ -195,16 +224,19 @@ func checkEnvelope(method string, params domain.Object) domain.Object {
 		}
 	}
 	if missing != nil {
-		return fault(codeInvalidParams,
+		return nil, fault(codeInvalidParams,
 			"params._meta is missing the required envelope key(s): "+strings.Join(missing, ", "))
 	}
+	return meta, nil
+}
+
+func checkVersion(meta domain.Object) domain.Object {
 	version, _ := meta.Get(metaVersion)
 	switch {
 	case !isText(version):
 		return fault(codeInvalidParams, "the protocol-version envelope value must be a string")
 	case version != modernVersion:
-		return fault(codeUnsupportedVersion, "Unsupported protocol version",
-			domain.Object{supported, {Key: "requested", Value: version}})
+		return unsupported(version)
 	}
 	return nil
 }
@@ -319,6 +351,11 @@ func (c *conversation) listen(id any, params domain.Object) {
 		return
 	}
 	c.subscriptions = append(c.subscriptions, c.begin(id))
+	c.send(acknowledgement(id, params))
+}
+
+// acknowledgement says which of the changes a client asked to hear of it will hear of.
+func acknowledgement(id any, params domain.Object) domain.Object {
 	given, _ := params.Get("notifications")
 	filter, _ := given.(domain.Object)
 	honored := domain.Object{}
@@ -332,14 +369,14 @@ func (c *conversation) listen(id any, params domain.Object) {
 			honored = append(honored, domain.Field{Key: "resourceSubscriptions", Value: list})
 		}
 	}
-	c.send(domain.Object{
+	return domain.Object{
 		{Key: "jsonrpc", Value: "2.0"},
 		{Key: "method", Value: "notifications/subscriptions/acknowledged"},
 		{Key: "params", Value: domain.Object{
 			{Key: "notifications", Value: honored},
 			{Key: "_meta", Value: domain.Object{{Key: metaSubscription, Value: id}}},
 		}},
-	})
+	}
 }
 
 func (c *conversation) notified(m *message) {
@@ -424,6 +461,10 @@ func (c *conversation) reply(id any, result domain.Object) {
 }
 
 func (c *conversation) send(message domain.Object) {
+	if c.answered != nil {
+		c.answered(message)
+		return
+	}
 	line := append([]byte(domain.Result.Encode(message)), '\n')
 	c.mu.Lock()
 	defer c.mu.Unlock()

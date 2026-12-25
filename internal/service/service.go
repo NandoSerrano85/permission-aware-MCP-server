@@ -65,6 +65,9 @@ type Config struct {
 	// Account names the ticketing-system account this user's calls are made with. When
 	// the system says to slow down, every user of that account waits.
 	Account string
+	// TokenCheck is why the access token of the request at hand may not call a tool, or "".
+	// Nil where there is no token, over stdio.
+	TokenCheck func(tool string) string
 }
 
 // Service is scoped reads and approved writes for one user in one server session.
@@ -134,6 +137,9 @@ func (s *Service) enter(tool string, arguments domain.Object) error {
 	reason, err := s.reasonNotToCall(tool)
 	if err != nil {
 		return err
+	}
+	if reason == "" && s.TokenCheck != nil {
+		reason = s.TokenCheck(tool)
 	}
 	if reason != "" {
 		return s.deny(tool, arguments, "not permitted: "+reason, reason, "denied")
@@ -271,7 +277,14 @@ func (s *Service) RecordCrash(tool string, arguments domain.Object) error {
 	return s.audit(ToolName(tool), without(arguments), "error", "unexpected error; see the server log")
 }
 
-// MayUse says whether to offer a tool to this user. Every call is still checked.
+// RecordRefusal audits a call that was refused before its body was read, such as one whose
+// client is told to ask for more access.
+func (s *Service) RecordRefusal(tool, reason string) error {
+	return s.audit(ToolName(tool), domain.Object{}, "denied", reason)
+}
+
+// MayUse says whether to offer a tool to this user. Every call is still checked. What the
+// token allows is not considered, so that calling a tool can ask for a scope it lacks.
 func (s *Service) MayUse(tool string) (bool, error) {
 	reason, err := s.reasonNotToCall(tool)
 	return reason == "", err

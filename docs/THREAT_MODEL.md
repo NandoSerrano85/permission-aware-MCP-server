@@ -94,11 +94,12 @@ over an API with different ways to get them wrong. Both use one integration acco
 | | Threat | Answer |
 |---|---|---|
 | S | A token issued for another service, by another issuer, expired, or forged with `alg: none` or HS256 keyed with the public key | Signature, issuer, expiry and audience are checked; only asymmetric algorithms are accepted; any verifier error is a 401 (C15) |
+| S | A token signed with a key that leaked and was withdrawn | The issuer's key set is trusted for five minutes, then fetched again; a key it no longer lists is refused (C15) |
 | S | A token whose `sub` spells a user's name, or names no user | Users are matched on an explicit `subject` only; an unknown one is served as a user with no scope, refused and audited (C16) |
 | S | User B commits a change user A proposed | Changes, tokens and cursors are bound to the user who created them (C16, C04) |
 | E | A read-only token writes | `tickets:write` is required: a 403 step-up challenge, and the service refuses again on its own (C17) |
 | E | A web page in the user's browser reaches the server (DNS rebinding) | Host and Origin are checked on every request; headers that disagree with the body are refused (C17) |
-| R | A request refused at the HTTP layer leaves no trace | The step-up refusal is audited; a token that fails its checks is logged by the server without the token (C09, C15). A body or headers the HTTP layer cannot accept are answered with an error and not audited |
+| R | A request refused at the HTTP layer leaves no trace | The step-up refusal is audited; a token that fails its checks is logged by the server without the token (C09, C15). A tool call refused for its body or headers is audited and counted like any other. A foreign Host or Origin, a body that is too long, and anything that is not a tool call are answered with an error and not audited |
 | S | A token from one tenant's authorization server, or for one tenant's URL, used at another | Each tenant checks its own issuer, keys and audience (C29) |
 | I | One tenant's user or operator reads, approves or commits another's change, or a query misses its tenant filter | Every row carries its tenant; forced row-level security returns only the transaction's tenant; the server refuses a role that bypasses it, checked in every transaction (C29) |
 | E | A tenant with a setting missing runs on another's credentials, identity provider or rules | Settings are per tenant; an unprefixed one stops the server from starting (C29) |

@@ -55,6 +55,27 @@ type ScopePolicy struct {
 // IsService reports whether the user is a program.
 func (p *ScopePolicy) IsService(user string) bool { return p.Users[user].Service }
 
+// HasSubjects reports whether any user can be named by a token.
+func (p *ScopePolicy) HasSubjects() bool {
+	for _, scope := range p.Users {
+		if scope.Subject != "" {
+			return true
+		}
+	}
+	return false
+}
+
+// UserForSubject is the user a token's subject names. Never a name match: a token whose
+// subject happens to be "alice" is not alice.
+func (p *ScopePolicy) UserForSubject(subject string) (user string, found bool) {
+	for name, scope := range p.Users {
+		if subject != "" && scope.Subject == subject { // no two users have the same
+			return name, true
+		}
+	}
+	return "", false
+}
+
 // CheckTool says whether this user may call this tool at all.
 func (p *ScopePolicy) CheckTool(user, tool string) string {
 	scope, ok := p.Users[user]
