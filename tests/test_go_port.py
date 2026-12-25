@@ -298,10 +298,12 @@ def test_both_refuse_the_same_database_problems(
         code, words = pair.same("mode")
         assert code == 2
         assert "is at version 0; this server needs 7. Run `ticket-mcp state migrate`" in words
-        pair.settings["TICKET_MCP_STATE_SCHEMA"] = 'public"; DROP TABLE audit; --'
-        for arguments in (("mode",), ("state", "migrate")):
-            code, words = pair.same(*arguments)
-            assert (code, "schema name" in words) == (2, True), words
+        # Set but empty is a variable nobody filled in, and must not mean `public`.
+        for name in ('public"; DROP TABLE audit; --', ""):
+            pair.settings["TICKET_MCP_STATE_SCHEMA"] = name
+            for arguments in (("mode",), ("state", "migrate")):
+                code, words = pair.same(*arguments)
+                assert (code, "schema name" in words) == (2, True), words
         # The driver's own words differ, so only what must hold of them is compared.
         pair.settings["TICKET_MCP_STATE_SCHEMA"] = "public"
         pair.settings["TICKET_MCP_STATE_URL"] = (

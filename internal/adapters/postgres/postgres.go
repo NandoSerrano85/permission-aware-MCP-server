@@ -25,6 +25,7 @@ import (
 	"errors"
 	"fmt"
 	"regexp"
+	"slices"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -35,13 +36,23 @@ import (
 	"github.com/NandoSerrano85/permission-aware-MCP-server/internal/ports"
 )
 
+// Wait is how long a call waits for a connection: for one to be free, or for a database
+// that is restarting or failing over to come back.
+const Wait = 10 * time.Second
+
 const (
+	retryEvery     = 250 * time.Millisecond
 	defaultTenant  = "default"
 	maxConnections = 10
-	// How long a call waits for a connection, whether to be made or to be free.
-	connectionWait = 10 * time.Second
 	// Local to the transaction, so it cannot outlive it.
 	setTenant = "SELECT set_config('ticketmcp.tenant', $1, true)"
+	// Names the tenant, and says whether that is enough to keep it apart: row-level security
+	// holds this role back, or there is no other tenant. A role above it counts every
+	// tenant's head.
+	fence = "SELECT set_config('ticketmcp.tenant', $1, true) = $1 AND " +
+		"(row_security_active('audit_head') OR (SELECT count(*) FROM audit_head) <= 1)"
+	bypasses = UnavailableError("this database role bypasses row-level security, which is what keeps one " +
+		"tenant's data from another; connect as a role without SUPERUSER or BYPASSRLS")
 )
 
 // UnavailableError means the database cannot be used: unreachable, not migrated, or newer.
@@ -60,7 +71,12 @@ func describe(err error) string {
 	var said *pgconn.PgError
 	var badURL *pgconn.ParseConfigError
 	var unconnected *pgconn.ConnectError
+	var options optionError
 	switch {
+	case errors.As(err, &options):
+		return options.Error()
+	case errors.As(err, &said) && said.Code == "42704" && errors.As(err, &unconnected):
+		return "SQLSTATE 42704: the connection URL has an option PostgreSQL does not know"
 	case errors.As(err, &said):
 		return "SQLSTATE " + said.Code
 	case errors.As(err, &badURL):
@@ -78,8 +94,9 @@ func describe(err error) string {
 
 // failed is any other failure of a statement, described.
 func failed(err error) error {
-	var ours AuditIntegrityError
-	if err == nil || errors.As(err, &ours) {
+	var integrity AuditIntegrityError
+	var unavailable UnavailableError
+	if err == nil || errors.As(err, &integrity) || errors.As(err, &unavailable) {
 		return err
 	}
 	return errors.New("PostgreSQL state failed: " + describe(err))
@@ -95,26 +112,25 @@ func checkSchemaName(schema string) error {
 }
 
 // State is the state store. Every call takes a connection of its own from a pool.
-type State struct{ pool *pgxpool.Pool }
+type State struct {
+	pool *pgxpool.Pool
+	wait time.Duration
+}
 
 var _ ports.StateStore = (*State)(nil)
 
 // Open connects, and refuses a schema this server does not know or a role that row-level
-// security does not hold back.
-func Open(url, schema string) (*State, error) {
+// security does not hold back. wait is how long a call waits for a connection: Wait, but
+// in a test.
+func Open(url, schema string, wait time.Duration) (*State, error) {
 	if err := checkSchemaName(schema); err != nil {
 		return nil, err
 	}
-	config, err := pgxpool.ParseConfig(url)
+	config, err := configure(url)
 	if err != nil {
 		return nil, UnavailableError("cannot connect to PostgreSQL: " + describe(err))
 	}
 	config.MinConns, config.MaxConns = 1, maxConnections
-	if config.ConnConfig.ConnectTimeout == 0 {
-		config.ConnConfig.ConnectTimeout = connectionWait
-	}
-	// The driver sends and reads UTF-8, whatever the database's own default is.
-	config.ConnConfig.RuntimeParams["client_encoding"] = "UTF8"
 	path := pgx.Identifier{schema}.Sanitize()
 	config.AfterConnect = func(ctx context.Context, conn *pgx.Conn) error {
 		_, err := conn.Exec(ctx, "SET search_path TO "+path+"; SET statement_timeout = '15s'")
@@ -124,7 +140,7 @@ func Open(url, schema string) (*State, error) {
 	if err != nil {
 		return nil, UnavailableError("cannot connect to PostgreSQL: " + describe(err))
 	}
-	state := &State{pool: pool}
+	state := &State{pool: pool, wait: wait}
 	if err := state.check(schema); err != nil {
 		pool.Close()
 		return nil, err
@@ -135,9 +151,7 @@ func Open(url, schema string) (*State, error) {
 // check refuses to start on a schema at another version, or where row-level security would
 // not keep the other tenants' rows from this server.
 func (s *State) check(schema string) error {
-	ctx, cancel := context.WithTimeout(context.Background(), connectionWait)
-	defer cancel()
-	conn, err := s.pool.Acquire(ctx)
+	conn, err := s.acquire()
 	if err != nil {
 		return UnavailableError("cannot connect to PostgreSQL: " + describe(err))
 	}
@@ -150,24 +164,47 @@ func (s *State) check(schema string) error {
 		return UnavailableError(fmt.Sprintf("schema '%s' is at version %d; this server needs %d. "+
 			"Run `ticket-mcp state migrate` as the schema's owner", schema, version, SchemaVersion))
 	}
-	var bypasses bool
-	var heads int
-	err = s.within(pgx.TxOptions{}, func(tx tx) error {
-		if err := tx.row("SELECT rolsuper OR rolbypassrls FROM pg_roles WHERE rolname = current_user").Scan(&bypasses); err != nil {
-			return err
-		}
-		// A role that bypasses row-level security counts every tenant's head; any other
-		// counts only this tenant's.
-		return tx.row("SELECT count(*) FROM audit_head").Scan(&heads)
-	})
-	if err != nil {
+	err = s.within(pgx.TxOptions{}, func(tx) error { return nil })
+	if err != nil && !errors.Is(err, bypasses) {
 		return UnavailableError("cannot read the schema: " + describe(err))
 	}
-	if bypasses && heads > 1 {
-		return UnavailableError("this database role bypasses row-level security, which is what keeps one " +
-			"tenant's data from another; connect as a role without SUPERUSER or BYPASSRLS")
+	return err
+}
+
+// acquire takes a connection from the pool. While the database is away it tries again,
+// until the wait is over: nothing has been sent yet, so there is nothing to repeat. A
+// database that answers with a refusal, such as a wrong password, is not asked again.
+func (s *State) acquire() (*pgxpool.Conn, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), s.wait)
+	defer cancel()
+	var last error
+	for {
+		conn, err := s.pool.Acquire(ctx)
+		if err == nil {
+			return conn, nil
+		}
+		if last == nil || ctx.Err() == nil {
+			last = err // once the wait is over, the reason before it says more
+		}
+		if !passing(err) {
+			return nil, last
+		}
+		select {
+		case <-ctx.Done():
+			return nil, last
+		case <-time.After(retryEvery):
+		}
 	}
-	return nil
+}
+
+// passing says whether a failure to connect may be over soon.
+func passing(err error) bool {
+	var said *pgconn.PgError
+	if !errors.As(err, &said) {
+		return true
+	}
+	// Starting up, shutting down, or out of connections.
+	return slices.Contains([]string{"57P03", "57P01", "57P02", "53300"}, said.Code)
 }
 
 func schemaVersion(conn *pgxpool.Conn) (int, error) {
@@ -203,19 +240,22 @@ func (t tx) row(query string, args ...any) pgx.Row {
 }
 
 // within runs work in one transaction that sees the default tenant's rows and no other's.
-// Every read and write of a tenant's data goes through here.
+// Every read and write of a tenant's data goes through here. The fence is checked every
+// time, not only at startup: a tenant may be added, or the role changed, meanwhile.
 func (s *State) within(options pgx.TxOptions, work func(tx) error) error {
-	waiting, cancel := context.WithTimeout(context.Background(), connectionWait)
-	conn, err := s.pool.Acquire(waiting)
-	cancel()
+	conn, err := s.acquire()
 	if err != nil {
 		return err
 	}
 	defer conn.Release()
 	return pgx.BeginTxFunc(context.Background(), conn, options, func(begun pgx.Tx) error {
 		t := tx{begun}
-		if _, err := t.exec(setTenant, defaultTenant); err != nil {
+		var apart bool
+		if err := t.row(fence, defaultTenant).Scan(&apart); err != nil {
 			return err
+		}
+		if !apart {
+			return bypasses
 		}
 		return work(t)
 	})
@@ -550,8 +590,8 @@ func (s *State) AppendAudit(at float64, session, user, tool, argsHash, outcome, 
 		return err
 	})
 	var integrity AuditIntegrityError
-	if errors.As(err, &integrity) {
-		return domain.AuditEntry{}, integrity
+	if errors.As(err, &integrity) || errors.Is(err, bypasses) {
+		return domain.AuditEntry{}, err
 	}
 	if err != nil {
 		return domain.AuditEntry{}, AuditIntegrityError("the audit entry was refused: " + describe(err))

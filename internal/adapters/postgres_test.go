@@ -7,13 +7,20 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
+	"io"
+	"net"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/jackc/pgx/v5/pgproto3"
 
 	"github.com/NandoSerrano85/permission-aware-MCP-server/internal/adapters/postgres"
 	"github.com/NandoSerrano85/permission-aware-MCP-server/internal/ports"
@@ -91,7 +98,7 @@ func newRole(t *testing.T, schema string) string {
 func TestTheServerRoleHasOnlyItsGrants(t *testing.T) {
 	schema := newSchema(t)
 	url := newRole(t, schema)
-	state, err := postgres.Open(url, schema)
+	state, err := postgres.Open(url, schema, postgres.Wait)
 	must(t, err)
 	defer func() { _ = state.Close() }()
 	appended(t, state, "d")
@@ -128,7 +135,7 @@ const addTenant = "; SELECT set_config('ticketmcp.tenant', 'acme', false); " +
 func TestAnotherTenantsRowsAreNeitherSeenNorTouched(t *testing.T) {
 	schema := newSchema(t)
 	owner(t, "SET search_path TO "+schema+addTenant)
-	state, err := postgres.Open(newRole(t, schema), schema)
+	state, err := postgres.Open(newRole(t, schema), schema, postgres.Wait)
 	must(t, err)
 	defer func() { _ = state.Close() }()
 	mode, err := state.Mode()
@@ -152,12 +159,42 @@ func TestAnotherTenantsRowsAreNeitherSeenNorTouched(t *testing.T) {
 
 func TestARoleAboveRowLevelSecurityIsRefusedBesideAnotherTenant(t *testing.T) {
 	schema := newSchema(t)
-	state, err := postgres.Open(pgURL, schema) // a superuser, but there is no one to keep apart
+	state, err := postgres.Open(pgURL, schema, postgres.Wait) // a superuser, but there is no one to keep apart
 	must(t, err)
 	must(t, state.Close())
 	owner(t, "SET search_path TO "+schema+addTenant)
-	_, err = postgres.Open(pgURL, schema)
+	_, err = postgres.Open(pgURL, schema, postgres.Wait)
 	unavailable(t, err, "bypasses row-level security")
+}
+
+// The check at startup is not enough: `state add-tenant` can run beside the server.
+func TestATenantAddedWhileTheServerRunsIsKeptApart(t *testing.T) {
+	schema := newSchema(t)
+	above, held := opened(t, "postgres", schema), roleStore(t, schema)
+	appended(t, above, "alone")
+	owner(t, "SET search_path TO "+schema+addTenant)
+	const said = "bypasses row-level security"
+	_, err := above.Pending("chg_acme")
+	unavailable(t, err, said)
+	_, err = above.MarkUsed("chg_acme", 1)
+	unavailable(t, err, said)
+	_, err = above.AppendAudit(2, "s", "alice", "get_ticket", "h", "allowed", "d")
+	unavailable(t, err, said)
+	_, _, err = above.AuditSnapshot()
+	unavailable(t, err, said)
+	// A role that row-level security holds back goes on, and still sees only its own.
+	same(t, found(t, held, "chg_acme") == nil, true)
+	no(t)(held.MarkUsed("chg_acme", 1))
+	appended(t, held, "after")
+	same(t, len(intact(t, held)), 2)
+}
+
+func roleStore(t *testing.T, schema string) store {
+	t.Helper()
+	state, err := postgres.Open(newRole(t, schema), schema, postgres.Wait)
+	must(t, err)
+	t.Cleanup(func() { _ = state.Close() })
+	return state
 }
 
 func unavailable(t *testing.T, err error, part string) {
@@ -171,7 +208,7 @@ func unavailable(t *testing.T, err error, part string) {
 func TestAnOldOrMissingSchemaIsRefusedUntilMigratedAndKeepsItsRows(t *testing.T) {
 	needsPostgres(t)
 	schema := hexName("t_")
-	_, err := postgres.Open(pgURL, schema)
+	_, err := postgres.Open(pgURL, schema, postgres.Wait)
 	unavailable(t, err, "is at version 0; this server needs 7. Run `ticket-mcp state migrate`")
 	first, err := os.ReadFile("postgres/sql/001_initial.sql")
 	must(t, err)
@@ -179,7 +216,7 @@ func TestAnOldOrMissingSchemaIsRefusedUntilMigratedAndKeepsItsRows(t *testing.T)
 	owner(t, "CREATE SCHEMA "+schema, strings.ReplaceAll(string(first), "{schema}", schema),
 		"INSERT INTO "+schema+`.pending (change_id, "user", ticket_number, ticket_sys_id, ticket_version, `+
 			"fingerprint, created_at, expires_at) VALUES ('chg_old', 'alice', 'INC1', 's', '1', 'f', 1, 2)")
-	_, err = postgres.Open(pgURL, schema)
+	_, err = postgres.Open(pgURL, schema, postgres.Wait)
 	unavailable(t, err, "version 1; this server needs 7")
 	for range 2 { // migrating again changes nothing
 		version, err := postgres.Migrate(pgURL, schema, "")
@@ -190,7 +227,7 @@ func TestAnOldOrMissingSchemaIsRefusedUntilMigratedAndKeepsItsRows(t *testing.T)
 	old := found(t, state, "chg_old")
 	same(t, []any{old.Outcome == nil, old.Risk, old.ApprovalsNeeded}, []any{true, "normal", 1})
 	owner(t, "INSERT INTO "+schema+".schema_version (version) VALUES (8)")
-	_, err = postgres.Open(pgURL, schema)
+	_, err = postgres.Open(pgURL, schema, postgres.Wait)
 	unavailable(t, err, "version 8; this server needs 7")
 }
 
@@ -224,8 +261,194 @@ func TestTheStoreWorksAgainAfterItsConnectionsAreCut(t *testing.T) {
 	same(t, len(intact(t, state)), 2)
 }
 
+const secret = "s3cret-pw"
+
+// brief is a wait for the tests in which no database will come.
+const brief = 300 * time.Millisecond
+
+// listen serves TCP on this machine until the test ends or stop is called, and returns a
+// connection URL for it that holds a secret. An address may be used again after stop.
+func listen(t *testing.T, address string, serve func(net.Conn)) (url, at string, stop func()) {
+	t.Helper()
+	listener, err := net.Listen("tcp", address)
+	must(t, err)
+	var lock sync.Mutex
+	var open []net.Conn
+	go func() {
+		for {
+			conn, err := listener.Accept()
+			if err != nil {
+				return
+			}
+			lock.Lock()
+			open = append(open, conn)
+			lock.Unlock()
+			go serve(conn)
+		}
+	}()
+	stop = func() {
+		_ = listener.Close()
+		lock.Lock()
+		defer lock.Unlock()
+		for _, conn := range open {
+			_ = conn.Close()
+		}
+	}
+	t.Cleanup(stop)
+	at = listener.Addr().String()
+	real, err := pgx.ParseConfig(pgURL)
+	must(t, err)
+	return "postgresql://" + real.User + ":" + secret + "@" + at + "/" + real.Database + "?sslmode=disable", at, stop
+}
+
+// relay passes a connection on to the test database.
+func relay(conn net.Conn) {
+	defer func() { _ = conn.Close() }()
+	config, err := pgx.ParseConfig(pgURL)
+	if err != nil {
+		return
+	}
+	network, address := pgconn.NetworkAddress(config.Host, config.Port)
+	database, err := net.Dial(network, address)
+	if err != nil {
+		return
+	}
+	defer func() { _ = database.Close() }()
+	go func() { _, _ = io.Copy(database, conn) }()
+	_, _ = io.Copy(conn, database)
+}
+
+func TestADatabaseThatComesBackIsWaitedFor(t *testing.T) {
+	schema := newSchema(t)
+	url, at, stop := listen(t, "127.0.0.1:0", relay)
+	stop()
+	type result struct {
+		state *postgres.State
+		err   error
+	}
+	// At startup, with nothing there yet.
+	started := make(chan result, 1)
+	go func() {
+		state, err := postgres.Open(url, schema, postgres.Wait)
+		started <- result{state, err}
+	}()
+	time.Sleep(brief)
+	_, _, stop = listen(t, at, relay)
+	first := <-started
+	must(t, first.err)
+	defer func() { _ = first.state.Close() }()
+	appended(t, first.state, "before")
+
+	// And in the middle of a run, as in a failover.
+	stop()
+	done := make(chan error, 1)
+	go func() {
+		var err error
+		for range 2 { // the call that finds its connection cut fails, and says so
+			if _, err = first.state.AppendAudit(2, "s", "alice", "get_ticket", "h", "allowed", "after"); err == nil {
+				break
+			}
+		}
+		done <- err
+	}()
+	time.Sleep(brief)
+	listen(t, at, relay)
+	must(t, <-done)
+	same(t, len(intact(t, first.state)), 2)
+}
+
+// refuse answers every login as a database would that quotes the password.
+func refuse(code string, asked *atomic.Int32) func(net.Conn) {
+	return func(conn net.Conn) {
+		defer func() { _ = conn.Close() }()
+		server := pgproto3.NewBackend(conn, conn)
+		if _, err := server.ReceiveStartupMessage(); err != nil {
+			return
+		}
+		asked.Add(1)
+		server.Send(&pgproto3.ErrorResponse{Severity: "FATAL", Code: code, Message: "no: " + secret, Detail: secret})
+		_ = server.Flush()
+	}
+}
+
+func hides(t *testing.T, err error) {
+	t.Helper()
+	for ; err != nil; err = errors.Unwrap(err) {
+		if strings.Contains(fmt.Sprintf("%v %+v %#v", err, err, err), secret) {
+			t.Fatalf("the password shows in %#v", err)
+		}
+	}
+}
+
+func TestFailuresWhileConnectingHideThePassword(t *testing.T) {
+	needsPostgres(t)
+	silent := func(conn net.Conn) { _, _ = io.Copy(io.Discard, conn) }
+	for _, c := range []struct {
+		name, option, say string
+		serve             func(*atomic.Int32) func(net.Conn)
+		again             bool
+	}{
+		{"silence", "&connect_timeout=1", "timed out", func(*atomic.Int32) func(net.Conn) { return silent }, false},
+		{"wrong password", "", "SQLSTATE 28P01", func(n *atomic.Int32) func(net.Conn) { return refuse("28P01", n) }, false},
+		{"starting up", "", "SQLSTATE 57P03", func(n *atomic.Int32) func(net.Conn) { return refuse("57P03", n) }, true},
+		{"a misspelt option", "&aplication_name=x", "SQLSTATE 42704: the connection URL has an option PostgreSQL does not know",
+			func(n *atomic.Int32) func(net.Conn) { return refuse("42704", n) }, false},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			var asked atomic.Int32
+			url, _, _ := listen(t, "127.0.0.1:0", c.serve(&asked))
+			_, err := postgres.Open(url+c.option, "public", 3*brief)
+			unavailable(t, err, "cannot connect to PostgreSQL: "+c.say)
+			hides(t, err)
+			// The pool opens a connection of its own beside the call's, so up to two each time.
+			if tries := asked.Load(); c.again != (tries > 2) {
+				t.Errorf("asked %d times", tries)
+			}
+			_, err = postgres.Migrate(url+c.option, "public", "")
+			unavailable(t, err, "migration failed: "+c.say)
+			hides(t, err)
+		})
+	}
+}
+
+func TestFailuresOfARunningPoolHideThePassword(t *testing.T) {
+	schema := newSchema(t)
+	url, _, stop := listen(t, "127.0.0.1:0", relay)
+	state, err := postgres.Open(url, schema, brief)
+	must(t, err)
+	defer func() { _ = state.Close() }()
+	stop()
+	for range 3 {
+		_, err := state.Mode()
+		if err == nil || !strings.HasPrefix(err.Error(), "PostgreSQL state failed: ") {
+			t.Fatal(err)
+		}
+		hides(t, err)
+		_, err = state.AppendAudit(1, "s", "alice", "get_ticket", "h", "allowed", "d")
+		if err == nil || !strings.HasPrefix(err.Error(), "the audit entry was refused: ") {
+			t.Fatal(err)
+		}
+		hides(t, err)
+	}
+}
+
+func TestAnOptionOnlyLibpqHasIsNamedWithWhatToDo(t *testing.T) {
+	const base = "postgresql://ticketmcp:" + secret + "@127.0.0.1:1/nothing?sslmode=require"
+	for option, say := range map[string]string{
+		"&keepalives=1&keepalives_idle=" + secret: "keepalives (remove it: connections are kept alive without it), keepalives_idle (remove",
+		"&fallback_application_name=" + secret:    "fallback_application_name (use application_name)",
+		"&sslcrl=" + secret:                       "sslcrl (this server has no equivalent",
+	} {
+		_, err := postgres.Open(base+option, "public", brief)
+		unavailable(t, err, "cannot connect to PostgreSQL: the connection URL has options this server does not take: "+say)
+		hides(t, err)
+		_, err = postgres.Migrate(base+option, "public", "")
+		unavailable(t, err, say)
+		hides(t, err)
+	}
+}
+
 func TestNoErrorShowsTheConnectionURL(t *testing.T) {
-	const secret = "s3cret-pw"
 	for name, url := range map[string]string{
 		"unreachable":  "postgresql://ticketmcp:" + secret + "@127.0.0.1:1/nothing?connect_timeout=1",
 		"bad port":     "postgresql://ticketmcp:" + secret + "@127.0.0.1:port/nothing",
@@ -235,7 +458,7 @@ func TestNoErrorShowsTheConnectionURL(t *testing.T) {
 		"bad ssl mode": "postgresql://ticketmcp:" + secret + "@127.0.0.1/nothing?sslmode=maybe",
 	} {
 		t.Run(name, func(t *testing.T) {
-			_, err := postgres.Open(url, "public")
+			_, err := postgres.Open(url, "public", brief)
 			unavailable(t, err, "cannot connect to PostgreSQL: ")
 			_, other := postgres.Migrate(url, "public", "")
 			unavailable(t, other, "migration failed: ")
@@ -262,7 +485,7 @@ func TestAFailureNeverQuotesARow(t *testing.T) {
 
 func TestABadSchemaNameIsRefused(t *testing.T) {
 	for _, name := range []string{`public"; DROP TABLE audit; --`, "Public", "", "a b", "1a", "public\n", strings.Repeat("a", 64)} {
-		_, err := postgres.Open("postgresql://x@127.0.0.1:1/y", name)
+		_, err := postgres.Open("postgresql://x@127.0.0.1:1/y", name, brief)
 		unavailable(t, err, "schema name")
 		_, err = postgres.Migrate("postgresql://x@127.0.0.1:1/y", name, "")
 		unavailable(t, err, "schema name")

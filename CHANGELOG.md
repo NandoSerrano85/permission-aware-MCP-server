@@ -12,6 +12,12 @@ change what tools return.
   discard what it had written, audit entries included, and the hash chain still verified.
   The server now opens the file only to create it. If you ran an earlier build with
   SQLite state, do not take a verified chain from it as proof that no entry is missing.
+- PostgreSQL state: a server whose database role is a superuser or has `BYPASSRLS` checked
+  only at startup that it was the only tenant. If `state add-tenant` was run while it was
+  up, it could read and change the new tenant's rows until it was restarted. It now checks
+  in every transaction, and refuses every call from the moment there is a second tenant.
+  A server that already used a role without those two rights, as the README asks, was not
+  affected.
 - `audit verify` reported a log as intact when the state store's record of the newest
   entry had been removed, so that deleting the newest entries together with that record
   went unnoticed. It now reports the log as broken.

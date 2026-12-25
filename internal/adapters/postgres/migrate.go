@@ -43,15 +43,11 @@ func Migrate(url, schema, grantTo string) (int, error) {
 
 func migrate(url, schema, grantTo string) error {
 	ctx := context.Background()
-	config, err := pgx.ParseConfig(url)
+	config, err := configure(url)
 	if err != nil {
 		return err
 	}
-	if config.ConnectTimeout == 0 {
-		config.ConnectTimeout = connectionWait
-	}
-	config.RuntimeParams["client_encoding"] = "UTF8"
-	conn, err := pgx.ConnectConfig(ctx, config)
+	conn, err := pgx.ConnectConfig(ctx, config.ConnConfig)
 	if err != nil {
 		return err
 	}

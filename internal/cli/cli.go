@@ -42,6 +42,7 @@ const (
 // App is one run of the command line.
 type App struct {
 	Getenv         func(string) string
+	LookupEnv      func(string) (string, bool)
 	Stdin          io.Reader
 	Stdout, Stderr io.Writer
 
@@ -56,7 +57,7 @@ type App struct {
 // New is the release build's App: the real clock, and only listed users.
 func New() *App {
 	return &App{
-		Getenv: os.Getenv, Stdin: os.Stdin, Stdout: os.Stdout, Stderr: os.Stderr,
+		Getenv: os.Getenv, LookupEnv: os.LookupEnv, Stdin: os.Stdin, Stdout: os.Stdout, Stderr: os.Stderr,
 		Clock: func() float64 { return float64(time.Now().UnixMicro()) / 1e6 },
 	}
 }
@@ -278,7 +279,7 @@ func (a *App) openState() (stateStore, error) {
 		return nil, err
 	}
 	if url := a.Getenv("TICKET_MCP_STATE_URL"); url != "" {
-		state, err := postgres.Open(url, a.stateSchema())
+		state, err := postgres.Open(url, a.stateSchema(), postgres.Wait)
 		if err != nil {
 			return nil, err // not state: a nil *State would not be a nil stateStore
 		}
@@ -295,8 +296,10 @@ func (a *App) openState() (stateStore, error) {
 	return state, nil
 }
 
+// stateSchema is "public" unless set. Set and empty is a mistake, such as a deployment's
+// variable that was never filled in: it stays empty, and is refused as a schema name.
 func (a *App) stateSchema() string {
-	if schema := a.Getenv("TICKET_MCP_STATE_SCHEMA"); schema != "" {
+	if schema, set := a.LookupEnv("TICKET_MCP_STATE_SCHEMA"); set {
 		return schema
 	}
 	return "public"

@@ -45,7 +45,7 @@ func open(kind, where string) (store, error) {
 	if kind == "sqlite" {
 		return sqlite.Open(where)
 	}
-	return postgres.Open(pgURL, where)
+	return postgres.Open(pgURL, where, postgres.Wait)
 }
 
 // TestMain lets the tests run this binary as another process working on the same store.

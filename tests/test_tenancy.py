@@ -178,6 +178,29 @@ def test_a_role_above_row_level_security_cannot_serve_tenants(database: Database
 
 
 @needs_postgres
+def test_a_tenant_added_while_the_server_runs_is_kept_apart() -> None:
+    """The check at startup is not enough: ``state add-tenant`` can run beside the server."""
+    schema = f"t_{secrets.token_hex(6)}"
+    migrate(PG_URL, schema)
+    try:
+        # A superuser, which one tenant alone may be served with.
+        with PostgresState(PG_URL, schema, timeout_seconds=5) as running:
+            running.append_audit(1.0, "s", "alice", "get_ticket", "h", "allowed", "alone")
+            assert add_tenant(PG_URL, "acme", schema)
+            for act in (
+                lambda: running.get_pending("chg_acme"),
+                lambda: running.mark_used("chg_acme", 1.0),
+                lambda: running.append_audit(2.0, "s", "alice", "t", "h", "allowed", "d"),
+                running.audit_snapshot,
+            ):
+                with pytest.raises(StateUnavailableError, match="bypasses row-level security"):
+                    act()
+    finally:
+        with _connect() as conn:
+            conn.execute(f"DROP SCHEMA {schema} CASCADE")
+
+
+@needs_postgres
 def test_a_tenant_that_was_never_added_is_refused(database: Database) -> None:
     with pytest.raises(StateUnavailableError, match="state add-tenant initech"):
         database.store("initech")
