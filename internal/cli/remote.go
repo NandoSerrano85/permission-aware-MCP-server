@@ -100,11 +100,20 @@ func (a *App) serveHTTP(options map[string]string) error {
 	if !policy.HasSubjects() {
 		return problem("no user in the scope file has a subject, so no token could be accepted")
 	}
-	base, longest, closeState, err := a.service(policy)
+	var users []string // the ones a token can be for
+	for name, scope := range policy.Users {
+		if scope.Subject != "" {
+			users = append(users, name)
+		}
+	}
+	base, everyone, longest, closeAll, err := a.service(policy, users)
 	if err != nil {
 		return err
 	}
-	defer closeState()
+	defer closeAll()
+	if everyone != nil {
+		config.BackendFor = everyone.For
+	}
 	log := slog.New(slog.NewTextHandler(a.Stderr, nil))
 	handler, err := remote.New(config, base, log, longest)
 	if err != nil {

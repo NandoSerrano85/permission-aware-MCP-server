@@ -57,7 +57,7 @@ func New(config Config, base service.Config, log *slog.Logger, maxMessage int) (
 	h := &Handler{
 		verifier: verifier{issuer: config.Issuer, audience: config.resource(), clock: base.Clock,
 			find: NewKeys(config.JWKSURL, time.Now).Find},
-		users: &directory{base: base, sessions: map[string]string{}},
+		users: &directory{base: base, backendFor: config.BackendFor, sessions: map[string]string{}},
 		log:   log, maxMessage: maxMessage, metadata: metadata, posts: mcpserver.NewPosts(),
 		challenge: fmt.Sprintf(`resource_metadata="%s", scope="%s %s"`, config.metadataURL(), ReadScope, WriteScope),
 	}

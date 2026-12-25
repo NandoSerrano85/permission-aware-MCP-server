@@ -754,11 +754,12 @@ holds it to the same eval cases, raw protocol messages and HTTP requests as the 
 server.
 
 It has the four tools over stdio and in remote mode (`serve --http`), SQLite and
-PostgreSQL state, the sample tickets, and the commands `approve`, `mode`, `state migrate`,
-`tools`, `audit show` and `audit verify`.
+PostgreSQL state, the sample tickets, ServiceNow (with one shared account, or as each
+person with `SERVICENOW_AUTH=per-user`), and the commands `approve`, `mode`,
+`state migrate`, `tools`, `audit show` and `audit verify`.
 
 It does not have these yet: the approval page and console, Slack, approval by push
-(CIBA), tenants, Cedar, tracing, signed checkpoints, and ServiceNow, Jira and Zendesk.
+(CIBA), tenants, Cedar, tracing, signed checkpoints, and Jira and Zendesk.
 This is on purpose, one part at a time. A setting for a part it lacks stops it at startup
 with an error that names the setting. It never starts and ignores one, because that would
 leave off a protection its operator asked for. A test checks every setting the Python
@@ -777,6 +778,20 @@ In remote mode it has limits the Python server lacks:
 | Stopping (`SIGTERM`, `SIGINT`) | 30 seconds for requests under way | They are cut off, and the exit status is 2 |
 
 Stopping ends open subscriptions at once. A second signal ends the server at once.
+
+Its ServiceNow backend sends the same requests as the Python server's: a test replays the
+Python server's requests and answers, written down in `evals/vectors.json`, against it.
+No test reaches a real instance, so none shows that an instance accepts them. It differs
+in these ways:
+
+- It does not start with `SERVICENOW_AUTH=per-user` unless `SERVICENOW_CLIENT_ID`,
+  `SERVICENOW_CLIENT_SECRET` and `SERVICENOW_JWT_KEY_ID` are all set, and says which
+  are needed.
+- It gives ServiceNow 15 seconds to connect and to start answering, and 60 seconds for a
+  whole call. It reads at most 32 MiB of an answer.
+- An answer whose rows or fields are not in the shape of a ticket is refused as an
+  unexpected response. So is a ticket whose `sys_id` is not letters and digits, before
+  anything is written to it.
 
 It logs one line for each request: method, path, status, user, time taken and the
 client's address. It never logs a header or a query, so never a token. The user is a name

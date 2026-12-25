@@ -4,6 +4,7 @@ import (
 	"sync"
 
 	"github.com/NandoSerrano85/permission-aware-MCP-server/internal/domain"
+	"github.com/NandoSerrano85/permission-aware-MCP-server/internal/ports"
 	"github.com/NandoSerrano85/permission-aware-MCP-server/internal/service"
 )
 
@@ -11,6 +12,8 @@ import (
 // long as the server runs, so the audit log ties their calls together.
 type directory struct {
 	base service.Config // everything but the user
+	// backendFor, when set, is the ticketing system as a user's own account.
+	backendFor func(user string) ports.TicketBackend
 
 	mu       sync.Mutex
 	sessions map[string]string // by user
@@ -36,6 +39,9 @@ func (d *directory) user(t token) (name string, unmarked bool) {
 func (d *directory) service(user string, t token) *service.Service {
 	config := d.base
 	config.User = user
+	if d.backendFor != nil {
+		config.Backend, config.Account = d.backendFor(user), "user:"+user
+	}
 	config.TokenCheck = func(tool string) string {
 		switch {
 		case tool == domain.WriteTool && !t.has(WriteScope):
