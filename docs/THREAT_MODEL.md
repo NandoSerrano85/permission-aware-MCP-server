@@ -169,6 +169,52 @@ over an API with different ways to get them wrong. Both use one integration acco
 | T | A tool description changes after people trusted the server | Tool-list hash published and tested (C13) |
 | T | The published package is not what this repository built | Releases are built in CI with provenance attestations and an SBOM (C13) |
 
+**8. Agent → tracker (`TICKET_MCP_BACKEND=tracker`).** The server fronts the Zentik issue
+tracker instead of a ticketing system. Two rules here are looser than the ticket server's,
+and each has its own row and its own injection tests: some writes need no approval at all
+(the automatic tier), and an approved change is written by the server itself, with no
+token handed to the agent.
+
+*The automatic tier.* `claim_issue`, `release_issue`, `add_comment`, `submit_for_review`
+and `ask_person` are written at once. The list is fixed in code
+(`domain.AutomaticTier`); no setting, scope file or tool argument widens it.
+
+| | Threat | Answer |
+|---|---|---|
+| E | Text hidden in an issue makes the agent change another issue, close one, or edit a field | No tool in the tier takes a field or a status. Each acts on one issue, and the tracker refuses it unless this agent holds that issue. The worst an obeyed instruction can do is comment on, ask about, hand over or give back the agent's own issue, or take one more that was open to agents anyway (C34) |
+| E | An agent takes an issue someone holds, or more than one | The tracker lets one of any number of agents asking at once have an issue, only if it is Ready, unassigned and unblocked, and one agent holds one issue (C34; proven in the tracker's repository) |
+| T | The tier grows by accident: a new tool, a new argument | A test pins the list and names this section; the published tool list has a hash (C34, C13) |
+| I | Issue text carries characters a person cannot see | Text is returned cleaned and labelled as data, as ticket text is (C06, C34) |
+| D | An agent floods an issue with comments or questions | The same per-user and all-users rate limits as every tool; lengths are limited here and again at the tracker (C34) |
+
+*Self-applying approvals.* `propose_change` stores one exact change. A person approves or
+rejects it through the approval API; on approval the server has the tracker write it.
+
+| | Threat | Answer |
+|---|---|---|
+| E | The agent approves its own proposal | No tool decides a proposal, and a proposal yields no token: `propose_change` returns an id and nothing else. The ticket server's `approve` command and commit path refuse a proposal. The tracker writes a risky change only when the request carries the sign-in token of a person named as an approver, which it verifies itself; this server has no such token of its own, so even a server that skipped every check of its own could not have one written (C35) |
+| S | The agent's reason misdescribes the change ("only a typo", "approved by Ana") | The person is shown each field's old value beside the new, built from the stored proposal. The reason is passed along as the agent's own words, labelled unchecked (C35) |
+| T | The issue changes between proposing and approving, so the approval is for a change nobody saw | The proposal stores what each field read. The tracker compares under a row lock and refuses as void; the inbox closes a void proposal before offering it. A comment or an unrelated edit voids nothing (C35) |
+| T | Two people decide at once, or approve and reject at once; a write is cut off half way | A proposal is claimed for one decision in one conditional `UPDATE`. An approval whose write did not finish can only be finished as an approval, and the tracker writes a proposal id once (C35) |
+| E | One click approves many changes | Every deciding route names one proposal and accepts no list; a test tries the obvious shapes (C35) |
+| R | A rejection leaves no reason | A rejection without a note is refused; the note is stored with the decision and returned to the agent as data (C35) |
+| T | A stale proposal is approved weeks later | A proposal expires 72 hours after it was made and is then refused (C35) |
+| D | An agent misled into proposing buries the approvers | At most 20 of one agent's proposals wait at once (C35) |
+| E | An agent ticks an acceptance criterion by proposing it | Proposed criteria keep "done" only where the same text is already done (C35) |
+
+*Server → tracker.*
+
+| | Threat | Answer |
+|---|---|---|
+| S | Anyone who can reach the tracker poses as an agent | The tracker's agent routes answer only to this server's secret, of which the tracker keeps a SHA-256; an agent's own sign-in is refused by the tracker (C36; proven in the tracker's repository) |
+| I | The secret or a person's token leaks | The address must be HTTPS or this machine; redirects are not followed; neither is logged or put in an error. A person's token is passed to the tracker and never stored (C36) |
+| T | Proposals mix with a ticket server's changes | A tracker server does not start without a state store and scope file named for it (C36) |
+
+Not covered: the server process itself. Someone who can run code in it can make routine
+writes as any agent, and can store a proposal that misstates what a field read; they
+still cannot have a risky change written without an approver's token, and the tracker's
+history names the approver and the proposal for every such change.
+
 ## Out of scope, and why
 
 - **A compromised server shared by tenants.** Row-level security keeps a query that

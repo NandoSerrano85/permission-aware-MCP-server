@@ -231,7 +231,7 @@ func parseUser(name string, section map[string]any, others map[string]UserScope)
 	}
 	var unknown []string
 	for _, tool := range scope.Tools {
-		if !slices.Contains(Tools, tool) && !slices.Contains(unknown, tool) {
+		if !KnownTool(tool) && !slices.Contains(unknown, tool) {
 			unknown = append(unknown, tool)
 		}
 	}

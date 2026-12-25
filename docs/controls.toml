@@ -6,7 +6,8 @@
 #   owasp_mcp  OWASP MCP Top 10 (MCP01..MCP10)
 #   owasp_asi  OWASP Top 10 for Agentic Applications (ASI01..ASI10)
 #   cosai      CoSAI MCP security threat categories (T1..T12)
-# Evidence: "path/to/test_file.py::test_name" or "eval:<case id>" from evals/golden.jsonl.
+# Evidence: "path/to/test_file.py::test_name", "path/to/file_test.go::TestName" for the Go
+# server, or "eval:<case id>" from evals/golden.jsonl.
 
 [[control]]
 id = "C01"
@@ -537,4 +538,61 @@ evidence = [
   "tests/test_zendesk.py::test_a_group_zendesk_does_not_have_stops_the_server",
   "tests/test_zendesk.py::test_no_token_is_a_backend_error_that_names_no_secret",
   "tests/test_zendesk.py::test_an_approved_change_is_written_once_when_the_token_has_ended",
+]
+
+[[control]]
+id = "C34"
+threat = "Tracker: text hidden in an issue makes an agent write, with no approval, beyond the issue it holds."
+control = "The automatic tier is five tools fixed in code, none of which takes a field or a status; the tracker refuses each unless the agent holds the issue. Issue text is returned cleaned and labelled as data."
+owasp_mcp = ["MCP02", "MCP06"]
+owasp_asi = ["ASI01", "ASI03"]
+cosai = ["T2", "T4"]
+evidence = [
+  "internal/service/tracker_test.go::TestTheAutomaticTierIsExactlyTheseFiveTools",
+  "internal/service/tracker_test.go::TestInjectedTextCannotWriteBeyondTheAgentsOwnIssueThroughTheAutomaticTier",
+  "internal/service/tracker_test.go::TestRoutineWorkOnAnAgentsOwnIssueNeedsNoApproval",
+  "internal/service/tracker_test.go::TestTrackerToolsPassTheSameGateAsTicketTools",
+  "internal/mcpserver/tracker_test.go::TestIssueTextReachesTheModelLabelledAsData",
+  "internal/mcpserver/tracker_test.go::TestThePublishedTrackerToolListMatchesTheServer",
+]
+
+[[control]]
+id = "C35"
+threat = "Tracker: an agent gets its own proposal written, or a person approves a change other than the one they were shown."
+control = "A proposal yields no token and no tool decides one. The tracker writes it only with an approver's own sign-in token. The person is shown old beside new from the stored proposal; a proposal is void once a field it touches changes, expires after 72 hours, is decided once, one at a time, and a rejection needs a note."
+owasp_mcp = ["MCP01", "MCP06", "MCP07"]
+owasp_asi = ["ASI01", "ASI02", "ASI09"]
+cosai = ["T1", "T2", "T4"]
+evidence = [
+  "internal/service/tracker_test.go::TestAProposalGivesTheAgentNothingThatCouldApplyIt",
+  "internal/service/tracker_test.go::TestOnlyAnApproversOwnTokenAppliesAProposal",
+  "internal/service/tracker_test.go::TestTheTrackerRefusesAnApprovedChangeWithoutAnApproversToken",
+  "internal/service/tracker_test.go::TestThePersonSeesTheExactChangeBuiltFromTheStoredProposal",
+  "internal/service/tracker_test.go::TestEditingAProposedFieldVoidsTheProposalAndACommentDoesNot",
+  "internal/service/tracker_test.go::TestAProposalExpiresAfterSeventyTwoHours",
+  "internal/service/tracker_test.go::TestARejectionNeedsANoteAndTheAgentReadsIt",
+  "internal/service/tracker_test.go::TestAProposalIsDecidedOnceHoweverManyPressAtOnce",
+  "internal/service/tracker_test.go::TestAnApprovalWhoseWriteDidNotFinishCanBeTriedAgainAndIsWrittenOnce",
+  "internal/service/tracker_test.go::TestWhatAnAgentMayProposeIsLimited",
+  "internal/service/tracker_test.go::TestAnAgentCannotTickACriterionByProposingIt",
+  "internal/service/tracker_test.go::TestAnAgentSeesOnlyItsOwnProposals",
+  "internal/mcpserver/tracker_test.go::TestATrackerServerHasNoToolThatAppliesAProposal",
+  "internal/approvalapi/api_test.go::TestThereIsNoApproveAll",
+  "internal/approvalapi/api_test.go::TestDecisionsOverHTTP",
+  "internal/approvalapi/api_test.go::TestAPersonSeesTheChangeAndOnlyAnApproverIsOfferedTheDecision",
+]
+
+[[control]]
+id = "C36"
+threat = "Tracker: the server's secret or a person's token leaks, or proposals mix with a ticket server's state."
+control = "The tracker's address must be HTTPS or this machine, redirects are not followed, and no secret or token reaches a log or an error. A tracker server refuses to start without a state store and scope file named for it."
+owasp_mcp = ["MCP01"]
+owasp_asi = ["ASI03"]
+cosai = ["T1", "T12"]
+evidence = [
+  "internal/adapters/zentik/zentik_test.go::TestEveryAgentCallCarriesTheServersSecretAndNamesTheAgent",
+  "internal/adapters/zentik/zentik_test.go::TestAPersonsCallCarriesTheirTokenAndNeverTheSecret",
+  "internal/adapters/zentik/zentik_test.go::TestWhatTheTrackerRefusesIsARefusalAndWhatBreaksIsNot",
+  "internal/adapters/zentik/zentik_test.go::TestTheSecretAndTheAddressAreCheckedBeforeAnythingIsSent",
+  "internal/cli/tracker_test.go::TestATrackerServerDoesNotStartOnATicketServersDefaults",
 ]

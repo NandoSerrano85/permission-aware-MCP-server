@@ -213,6 +213,10 @@ func RecordApproval(state ports.StateStore, changeID, approver string, limits do
 	if pending == nil {
 		return none, ApprovalError("no pending change with this id")
 	}
+	if _, proposal := domain.DecodeProposal(pending.Change.WorkNote); proposal {
+		return none, refuse(changeID+" is a tracker proposal, which no token can apply",
+			"this is a proposal to the tracker: a person approves it in the tracker's own inbox")
+	}
 	if now >= pending.ExpiresAt {
 		return none, ApprovalError("this change has expired; ask the agent for a new preview")
 	}

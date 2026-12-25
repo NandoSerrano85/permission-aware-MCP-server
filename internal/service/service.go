@@ -53,6 +53,8 @@ func (d Denied) Error() string { return string(d) }
 // Config is what a Service is made of.
 type Config struct {
 	Backend ports.TicketBackend
+	// Tracker is set when the server fronts the Zentik tracker and not a ticketing system.
+	Tracker ports.Tracker
 	Policy  *domain.ScopePolicy
 	State   ports.StateStore
 	User    string
@@ -112,7 +114,7 @@ func (s *Service) switchedOff(tool string) (string, error) {
 	switch {
 	case !domain.KnownMode(mode) || mode == "paused":
 		return "the server is paused by an operator", nil
-	case tool == domain.WriteTool && (mode == "read-only" || s.ReadOnly):
+	case domain.Writes(tool) && (mode == "read-only" || s.ReadOnly):
 		return "the server is read-only", nil
 	case s.EnabledTools != nil && !slices.Contains(s.EnabledTools, tool):
 		return fmt.Sprintf("tool '%s' is turned off on this server", tool), nil
@@ -653,6 +655,12 @@ func (s *Service) CommitChange(changeID, approvalToken string) (domain.Object, e
 	pending, err := s.State.Pending(changeID)
 	if err != nil {
 		return nil, err
+	}
+	// A tracker proposal is decided by a person at the tracker, and by no token.
+	if pending != nil {
+		if _, proposal := domain.DecodeProposal(pending.Change.WorkNote); proposal {
+			pending = nil
+		}
 	}
 	// Say that an operator rejected this user's change.
 	if pending != nil && pending.User == s.User && domain.WasRejected(pending.Outcome) {
