@@ -553,6 +553,7 @@ evidence = [
   "internal/service/tracker_test.go::TestRoutineWorkOnAnAgentsOwnIssueNeedsNoApproval",
   "internal/service/tracker_test.go::TestTrackerToolsPassTheSameGateAsTicketTools",
   "internal/mcpserver/tracker_test.go::TestIssueTextReachesTheModelLabelledAsData",
+  "internal/service/tracker_test.go::TestEveryTextAnAgentReadsIsCleanedAndListsCarryNoDescription",
   "internal/mcpserver/tracker_test.go::TestThePublishedTrackerToolListMatchesTheServer",
 ]
 
