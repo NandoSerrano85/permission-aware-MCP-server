@@ -12,8 +12,23 @@ change what tools return.
   discard what it had written, audit entries included, and the hash chain still verified.
   The server now opens the file only to create it. If you ran an earlier build with
   SQLite state, do not take a verified chain from it as proof that no entry is missing.
+- `audit verify` reported a log as intact when the state store's record of the newest
+  entry had been removed, so that deleting the newest entries together with that record
+  went unnoticed. It now reports the log as broken.
 
 ### Added
+
+- For developers: the first part of a port of the server to Go, in `cmd/` and `internal/`:
+  the four tools over stdio, on SQLite state and the sample tickets, with `approve`,
+  `mode`, `tools` and `audit show` and `verify`. It is not released and is not a
+  replacement yet. A setting for a part it lacks stops it. It is held to the same eval
+  cases as the Python server, reads the same state file, and must answer the same raw
+  protocol messages with the same replies (`make go-check`). One setting is its own:
+  `TICKET_MCP_MAX_MESSAGE_BYTES`, the longest message it reads, 4 MiB unless set and at
+  least 65536. The Python server has no limit over stdio.
+
+- Three eval cases, and invisible characters in two sample records, so that a server which
+  returns ticket or article text uncleaned no longer passes the eval.
 
 - For developers: the eval can test a server run as a separate program
   (`python -m evals run --server ...`), and `evals/vectors.json` pins the hashes, input
@@ -218,6 +233,10 @@ change what tools return.
 
 - The HTTP library no longer logs each request's full address, which held the ticketing
   system's host, ticket numbers and search words.
+- SQLite state: when two processes started at once on a new state file, one could stop with
+  "database is locked". It now waits for the other, for up to ten seconds.
+- A tool call whose name is a list or an object gets an invalid parameters error, not an
+  internal one.
 
 
 ## 0.3.0

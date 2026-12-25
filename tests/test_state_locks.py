@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import sqlite3
 import subprocess
 import sys
 import threading
+import time
 from pathlib import Path
 
 import pytest
@@ -75,3 +77,19 @@ def test_entries_written_by_another_process_are_kept(tmp_path: Path) -> None:
         entries, head = state.audit_snapshot()
     assert [entry.outcome for entry in entries] == ["first", "second", "other", "third"]
     assert first_problem(entries, head) is None
+
+
+def test_a_new_file_in_use_by_another_process_is_waited_for(tmp_path: Path) -> None:
+    """Two servers starting at once on a new file: SQLite refuses the switch to write-ahead
+    logging at once, instead of waiting, while the other holds the write lock."""
+    path = tmp_path / "state.sqlite"
+    other = sqlite3.connect(path, isolation_level=None, check_same_thread=False)
+    other.execute("BEGIN IMMEDIATE")
+    release = threading.Timer(0.3, other.execute, args=("COMMIT",))
+    began = time.monotonic()
+    release.start()
+    with SqliteState(path) as state:
+        append(state, "first")
+    assert time.monotonic() - began >= 0.25
+    release.join()
+    other.close()

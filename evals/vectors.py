@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 import sys
 import tempfile
 import unicodedata
@@ -277,10 +278,11 @@ async def _tool_arguments() -> list[dict[str, Any]]:
                     if result.is_error:
                         said = "".join(b.text for b in result.content if isinstance(b, TextContent))
                         said = said.removeprefix(f"Error executing tool {tool}: ")
-                        # A type mismatch is worded by pydantic, down to its version
-                        # number: it changes with the library and no port can match it.
-                        ours = "validation error" not in said
-                        record["message" if ours else "library_message"] = said if ours else True
+                        # Where pydantic words a refusal it adds a link, which holds its
+                        # version number and so changes with every release.
+                        record["message"] = re.sub(
+                            r"\n +For further information visit \S+", "", said
+                        )
                     out.append(record)
         finally:
             state.close()

@@ -14,7 +14,8 @@ from typing import Any
 import httpx
 import pytest
 from conftest import World, call, run
-from mcp import Client
+from mcp import Client, MCPError
+from mcp.types import INVALID_PARAMS, CallToolRequest, CallToolRequestParams, CallToolResult
 from opentelemetry import trace
 from opentelemetry.sdk.trace import ReadableSpan, TracerProvider
 from opentelemetry.sdk.trace.export import SimpleSpanProcessor
@@ -118,6 +119,23 @@ def test_a_tool_call_is_one_server_span_that_names_its_audit_entry(
         "ticketmcp.outcome": "allowed",
     }
     assert server.status.status_code == StatusCode.UNSET
+
+
+@pytest.mark.filterwarnings("ignore:Pydantic serializer")
+@pytest.mark.parametrize("name", [{}, ["get_ticket"], 5, None])
+def test_a_tool_name_that_is_not_text_is_refused_as_invalid(world: World, name: Any) -> None:
+    """A list or an object once failed as an internal error, in the tracing."""
+
+    async def body() -> None:
+        async with Client(build_server(_service(world))) as client:
+            request = CallToolRequest.model_construct(
+                method="tools/call", params=CallToolRequestParams.model_construct(name=name)
+            )
+            with pytest.raises(MCPError) as refused:
+                await client.session.send_request(request, CallToolResult)
+            assert refused.value.error.code == INVALID_PARAMS
+
+    run(body())
 
 
 def test_a_refused_call_marks_its_span_failed(world: World, spans: InMemorySpanExporter) -> None:

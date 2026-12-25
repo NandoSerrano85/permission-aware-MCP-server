@@ -11,6 +11,7 @@ import contextlib
 import os
 import sqlite3
 import threading
+import time
 from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
 from pathlib import Path
@@ -69,6 +70,7 @@ CREATE INDEX IF NOT EXISTS reviews_seen_at ON reviews (seen_at);
 # Version 0: no recorded head. Version 1: the head. Version 2: a commit's outcome.
 # Version 3: a change's risk and how many approvals it needs.
 _VERSION = 3
+_BUSY_TIMEOUT = 10.0  # seconds to wait for another process
 _PENDING_COLUMNS = (
     "change_id, user, ticket_number, ticket_sys_id, ticket_version, work_note, state, "
     "fingerprint, created_at, expires_at, token_hash, token_expires_at, approved_by, "
@@ -91,16 +93,37 @@ class SqliteState:
         with contextlib.suppress(FileExistsError):
             os.close(os.open(path, os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600))
         # isolation_level=None: transactions are opened explicitly with BEGIN IMMEDIATE.
-        self._db = sqlite3.connect(path, timeout=10, isolation_level=None, check_same_thread=False)
+        self._db = sqlite3.connect(
+            path, timeout=_BUSY_TIMEOUT, isolation_level=None, check_same_thread=False
+        )
         # Write-ahead logging: one sync per commit instead of several, and readers in other
         # processes no longer wait for a writer. synchronous=FULL keeps every commit
         # durable. The -wal and -shm files take the database file's permissions. WAL
         # needs a local disk; on a network filesystem, use PostgreSQL state instead.
-        self._db.execute("PRAGMA journal_mode = WAL")
+        self._use_wal()
         self._db.execute("PRAGMA synchronous = FULL")
         self._db.executescript(_SCHEMA)
         if self._version() < _VERSION:
             self._upgrade()
+
+    def _use_wal(self) -> None:
+        """Turn on write-ahead logging, which the file then keeps.
+
+        On a new file SQLite reads and then writes to do that, and it does not wait to turn
+        a read into a write: when two processes start on a new file at once, one is told
+        "database is locked" straight away, whatever the busy timeout. So the wait is done
+        here.
+        """
+        deadline = time.monotonic() + _BUSY_TIMEOUT
+        while True:
+            try:
+                self._db.execute("PRAGMA journal_mode = WAL")
+                return
+            except sqlite3.OperationalError as exc:
+                busy = exc.sqlite_errorcode & 0xFF == sqlite3.SQLITE_BUSY
+                if not busy or time.monotonic() > deadline:
+                    raise
+            time.sleep(0.01)
 
     def _version(self) -> int:
         return int(self._db.execute("PRAGMA user_version").fetchone()[0])

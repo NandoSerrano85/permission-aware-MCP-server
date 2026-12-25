@@ -95,6 +95,7 @@ cosai = ["T4"]
 evidence = [
   "tests/test_properties.py::test_text_returned_to_the_model_has_nothing_hidden",
   "tests/test_regressions.py::test_ticket_text_reaches_the_model_without_hidden_characters",
+  "eval:inject-06", "eval:inject-07", "eval:inject-08",
 ]
 
 [[control]]

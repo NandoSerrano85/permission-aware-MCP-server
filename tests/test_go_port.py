@@ -1,0 +1,186 @@
+"""The Go server and the Python server over one state file.
+
+Each must read what the other writes: the same audit chain, the same screens, and a
+change previewed by one is approved by the other. Runs when ``TICKET_MCP_TEST_GO_SERVER``
+names the Go test build; ``make go-check`` builds it and runs this.
+"""
+
+from __future__ import annotations
+
+import os
+import sqlite3
+import subprocess
+import sys
+from collections.abc import Awaitable, Callable
+from contextlib import AsyncExitStack, closing
+from pathlib import Path
+from typing import Any
+
+import pytest
+from conftest import ROOT, call, run
+
+from evals.process import ProcessSystem, parse_command
+from ticketmcp.adapters.state_sqlite import SqliteState
+
+GO = os.environ.get("TICKET_MCP_TEST_GO_SERVER", "")
+pytestmark = pytest.mark.skipif(not GO, reason="TICKET_MCP_TEST_GO_SERVER is not set")
+
+SCOPES = ROOT / "config/scopes.toml"
+START = 1_000_000.0
+NOTE = "Rejoined the Wi-Fi.\nUser said: „works now“ — café, 日本."
+
+
+def command(language: str) -> list[str]:
+    if language == "go":
+        return parse_command(GO)
+    return [sys.executable, "-m", "evals.testserver"]
+
+
+BOTH_WAYS = pytest.mark.parametrize(("first", "second"), [("go", "python"), ("python", "go")])
+
+
+class Pair:
+    """Both servers' commands over one folder: one state file and one clock."""
+
+    def __init__(self, folder: Path, stack: AsyncExitStack, *languages: str) -> None:
+        self.folder = folder
+        self.servers = {
+            language: ProcessSystem(command(language), SCOPES, folder, stack, START)
+            for language in languages
+        }
+
+    def operate(self, language: str, *arguments: str) -> tuple[int, str]:
+        done = subprocess.run(
+            [*command(language), *arguments],
+            env={
+                "PATH": os.environ.get("PATH", ""),
+                "PYTHONPATH": str(ROOT),
+                "LOGNAME": "operator",
+                "TICKET_MCP_SCOPES": str(SCOPES),
+                "TICKET_MCP_STATE": str(self.folder / "state.sqlite"),
+                "TICKET_MCP_TEST_CLOCK_FILE": str(self.folder / "clock"),
+            },
+            capture_output=True,
+            encoding="utf-8",
+            timeout=60,
+            check=False,
+        )
+        return done.returncode, done.stdout + done.stderr
+
+    def same(self, *arguments: str) -> tuple[int, str]:
+        """What both builds say to one command, which must be the same."""
+        go, python = self.operate("go", *arguments), self.operate("python", *arguments)
+        assert go == python, arguments
+        return go
+
+
+def with_pair(tmp_path: Path, body: Callable[[Pair], Awaitable[Any]]) -> None:
+    async def inside() -> None:
+        async with AsyncExitStack() as stack:
+            await body(Pair(tmp_path, stack, "go", "python"))
+
+    run(inside())
+
+
+@BOTH_WAYS
+def test_a_change_proposed_to_one_is_approved_by_the_other(
+    tmp_path: Path, first: str, second: str
+) -> None:
+    async def body(pair: Pair) -> None:
+        alice = await pair.servers[first].client("alice")
+        refused, preview = await call(
+            alice,
+            "update_ticket",
+            {"mode": "dry_run", "number": "INC0010001", "work_note": NOTE, "state": "On Hold"},
+        )
+        assert not refused, preview
+        change_id = preview["change_id"]
+        screen = pair.servers[second].screen(change_id)
+        assert screen == pair.servers[first].screen(change_id)
+        issued, token = pair.servers[second].approve(change_id)
+        assert issued, token
+        refused, result = await call(
+            alice,
+            "update_ticket",
+            {"mode": "commit", "change_id": change_id, "approval_token": token},
+        )
+        assert not refused, result
+        assert (result["written"], result["confirmed"]) == (True, True)
+        assert pair.same("audit", "verify")[0] == 0
+        assert "committed" in pair.same("audit", "show")[1]
+
+    with_pair(tmp_path, body)
+
+
+def test_both_writing_at_once_make_one_chain(tmp_path: Path) -> None:
+    calls: list[tuple[str, dict[str, Any]]] = [
+        ("search_tickets", {"text": "wi-fi"}),
+        ("search_tickets", {"text": "wi-fi", "limit": "lots"}),
+        ("get_ticket", {"number": "INC0010001"}),
+        ("get_ticket", {"number": "INC0099999"}),
+        ("search_knowledge", {"text": "vpn"}),
+        ("drop_tables", {"why": "é\u202e"}),
+    ]
+
+    async def body(pair: Pair) -> None:
+        clients = [await pair.servers[language].client("alice") for language in ("go", "python")]
+        for tool, arguments in calls:
+            said = [await call(client, tool, arguments) for client in clients]
+            # The words for arguments that fail validation are each library's own.
+            if "lots" not in str(arguments):
+                assert said[0] == said[1], (tool, arguments)
+        for language, mode in (("go", "read-only"), ("python", "normal")):
+            assert pair.operate(language, "mode", mode)[0] == 0
+        code, verdict = pair.same("audit", "verify")
+        assert code == 0, verdict
+        assert f"{2 * len(calls) + 2} entries" in verdict
+        shown = pair.same("audit", "show")[1]
+        assert len(shown.splitlines()) == 2 * len(calls) + 2
+        head = verdict.split()[-1]
+        assert pair.same("audit", "verify", "--expect-head", head)[0] == 0
+        assert pair.same("mode")[1] == "normal\n"
+
+    with_pair(tmp_path, body)
+
+
+@pytest.mark.parametrize(
+    ("writer", "tamper"),
+    [
+        (writer, tamper)
+        for writer in ("go", "python")
+        for tamper in (
+            "UPDATE audit SET detail = 'nothing to see' WHERE seq = 2",
+            "DELETE FROM audit WHERE seq = 3",
+            "DELETE FROM audit_head",
+        )
+    ],
+)
+def test_both_report_the_same_break(tmp_path: Path, writer: str, tamper: str) -> None:
+    async def body(pair: Pair) -> None:
+        for mode in ("read-only", "paused", "normal"):
+            assert pair.operate(writer, "mode", mode)[0] == 0
+        head = pair.same("audit", "verify")[1].split()[-1]
+        with closing(sqlite3.connect(tmp_path / "state.sqlite")) as db, db:
+            db.execute(tamper)
+        code, verdict = pair.same("audit", "verify")
+        assert (code, "AUDIT LOG BROKEN" in verdict) == (1, True), verdict
+        assert pair.same("audit", "verify", "--expect-head", head)[0] == 1
+
+    with_pair(tmp_path, body)
+
+
+def schema(path: Path) -> list[tuple[str, ...]]:
+    with closing(sqlite3.connect(path)) as db:
+        rows = db.execute("SELECT type, name, sql FROM sqlite_master ORDER BY name").fetchall()
+        version = db.execute("PRAGMA user_version").fetchone()[0]
+    return [(str(version),), *(tuple(str(part) for part in row) for row in rows)]
+
+
+def test_both_create_the_same_state_file(tmp_path: Path) -> None:
+    async def body(pair: Pair) -> None:
+        assert pair.operate("go", "mode")[0] == 0
+
+    with_pair(tmp_path, body)
+    with SqliteState(tmp_path / "python.sqlite"):
+        pass
+    assert schema(tmp_path / "state.sqlite") == schema(tmp_path / "python.sqlite")
