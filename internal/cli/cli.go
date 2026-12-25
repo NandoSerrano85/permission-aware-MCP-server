@@ -74,6 +74,9 @@ var errBroken = errors.New("the audit chain is broken")
 const usage = `usage: ticket-mcp {serve,approve,mode,state,tools,audit} ...
 
   serve                          run the MCP server on stdio
+        [--http]                 serve over HTTP instead, with an access token on each request
+        [--host HOST]            with --http: address to listen on (127.0.0.1)
+        [--port PORT]            with --http: port to listen on (8000)
   approve CHANGE_ID [--yes]      review and approve one pending change
   mode [normal|read-only|paused] show or change what the server may do
   state migrate                  create or update the PostgreSQL schema, as its owner
@@ -147,8 +150,12 @@ func (a *App) run(args []string) error {
 		fmt.Fprint(a.Stdout, usage)
 		return nil
 	case "serve":
-		if _, err := a.arguments(rest, 0, nil, nil); err != nil {
+		p, err := a.arguments(rest, 0, []string{"--http"}, []string{"--host", "--port"})
+		if err != nil {
 			return err
+		}
+		if _, http := p.options["--http"]; http {
+			return a.serveHTTP(p.options)
 		}
 		return a.serve()
 	case "approve":
@@ -367,10 +374,6 @@ func (a *App) maxMessage() (int, error) {
 
 // unportedServer refuses the server's settings for parts that are not ported yet.
 func (a *App) unportedServer() error {
-	if a.Getenv("TICKET_MCP_TENANTS") != "" {
-		return problem("TICKET_MCP_TENANTS is for remote mode (serve --http), where each request's token " +
-			"is checked against its tenant")
-	}
 	for _, name := range []string{"SLACK_BOT_TOKEN", "SLACK_SIGNING_SECRET", "TICKET_MCP_SLACK_CHANNEL",
 		"TICKET_MCP_SLACK_TEAM_ID", "TICKET_MCP_CIBA_CLIENT_ID", "TICKET_MCP_CIBA_CLIENT_SECRET",
 		"TICKET_MCP_CIBA_SHOWS_DETAILS", "TICKET_MCP_CEDAR_POLICIES"} {
@@ -394,7 +397,39 @@ func (a *App) unportedServer() error {
 
 // --- commands ----------------------------------------------------------------------
 
+// service is what every user's service is made of, and the longest message to read.
+func (a *App) service(policy *domain.ScopePolicy) (config service.Config, longest int, closeState func(), err error) {
+	refuse := func(err error) (service.Config, int, func(), error) { return service.Config{}, 0, nil, err }
+	enabled, err := a.enabledTools()
+	if err != nil {
+		return refuse(err)
+	}
+	readOnly, err := a.readOnly()
+	if err != nil {
+		return refuse(err)
+	}
+	longest, err = a.maxMessage()
+	if err != nil {
+		return refuse(err)
+	}
+	backend, err := fake.New(samples.Tickets)
+	if err != nil {
+		return refuse(err)
+	}
+	state, err := a.openState()
+	if err != nil {
+		return refuse(err)
+	}
+	return service.Config{
+		Backend: backend, Policy: policy, State: state, Clock: a.Clock, EnabledTools: enabled, ReadOnly: readOnly,
+	}, longest, func() { _ = state.Close() }, nil
+}
+
 func (a *App) serve() error {
+	if a.Getenv("TICKET_MCP_TENANTS") != "" {
+		return problem("TICKET_MCP_TENANTS is for remote mode (serve --http), where each request's token " +
+			"is checked against its tenant")
+	}
 	if err := a.unportedServer(); err != nil {
 		return err
 	}
@@ -409,36 +444,18 @@ func (a *App) serve() error {
 	if _, listed := policy.Users[name]; !listed && !(a.AnyUser && name != "") {
 		return problem("TICKET_MCP_USER must name a user in the scope file")
 	}
-	enabled, err := a.enabledTools()
+	config, longest, closeState, err := a.service(policy)
 	if err != nil {
 		return err
 	}
-	readOnly, err := a.readOnly()
-	if err != nil {
-		return err
-	}
-	longest, err := a.maxMessage()
-	if err != nil {
-		return err
-	}
-	state, err := a.openState()
-	if err != nil {
-		return err
-	}
-	defer func() { _ = state.Close() }()
-	backend, err := fake.New(samples.Tickets)
-	if err != nil {
-		return err
-	}
+	defer closeState()
+	config.User = name
 	// Go ends a program that writes to a standard output nobody reads, at once and without
 	// a word: calls under way would be cut off between a write and its audit entry. Ignored,
 	// the write fails instead, and Serve lets them finish.
 	signal.Ignore(syscall.SIGPIPE)
 	server := &mcpserver.Server{
-		Service: service.New(service.Config{
-			Backend: backend, Policy: policy, State: state, User: name, Clock: a.Clock,
-			EnabledTools: enabled, ReadOnly: readOnly,
-		}),
+		Service:    service.New(config),
 		Log:        slog.New(slog.NewTextHandler(a.Stderr, nil)),
 		MaxMessage: longest,
 	}
