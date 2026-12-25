@@ -138,6 +138,13 @@ def test_a_refused_call_is_logged_with_the_hash_of_its_arguments_but_the_token(
     assert entry.args_hash == hash_arguments({"mode": "commit"})
 
 
+def test_a_client_may_end_its_lines_as_windows_does(root: Path, tmp_path: Path) -> None:
+    lines = [HANDSHAKE, request("read", "tools/call", READ), request("bad", "tools/call", {})]
+    replies, entries = serve(root, tmp_path, *(f"{line}\r" for line in lines))
+    assert sorted(reply["id"] for reply in replies) == ["bad", "open", "read"]
+    assert sorted(entry.outcome for entry in entries) == ["allowed", "denied"]
+
+
 def test_a_call_with_no_id_to_answer_is_not_logged(root: Path, tmp_path: Path) -> None:
     call = {"jsonrpc": "2.0", "method": "tools/call", "params": READ}
     lines = [json.dumps(call), json.dumps({**call, "id": 1.5}), json.dumps({**call, "id": None})]
@@ -159,14 +166,20 @@ def test_calls_refused_for_their_shape_count_against_the_rate_limit(
     assert 0 < len(over) <= limit + 1
 
 
-def test_standard_input_is_taken_over_and_given_back() -> None:
+def test_standard_input_is_taken_over_and_given_back_however_it_ends() -> None:
     program = """
 import os
+from contextlib import suppress
 from ticketmcp.stdio import take_over_stdin
 wire = os.fstat(0).st_ino
 with take_over_stdin() as lines:
     assert os.read(0, 1) == b"", "anything else reads nothing"
     assert list(lines) == ["a\\rb\\r\\n", "\\ufffd"]
 assert os.fstat(0).st_ino == wire
+for stop in (RuntimeError, KeyboardInterrupt):
+    with suppress(stop), take_over_stdin():
+        assert os.fstat(0).st_ino != wire
+        raise stop
+    assert os.fstat(0).st_ino == wire
 """
     subprocess.run([sys.executable, "-c", program], input=b"a\rb\r\n\xff", timeout=60, check=True)

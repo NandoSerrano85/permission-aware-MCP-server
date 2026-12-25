@@ -35,12 +35,13 @@ WRONG_ERA = (
 def take_over_stdin() -> Iterator[io.TextIOWrapper]:
     """Standard input as text whose lines end at ``\\n`` alone. Meanwhile descriptor 0 is
     the null device, as in the SDK, so that nothing else can read the client's messages."""
+    # Never closed, as in the SDK: a worker thread may still be waiting to read it at the
+    # end, and must not find another file under its number. The server does this once.
     wire = os.dup(0)
-    null = os.open(os.devnull, os.O_RDONLY)
-    os.dup2(null, 0)
-    os.close(null)
     try:
-        # Never closed: a worker thread may still be waiting to read it at the end.
+        null = os.open(os.devnull, os.O_RDONLY)
+        os.dup2(null, 0)
+        os.close(null)
         raw = os.fdopen(wire, "rb", closefd=False)
         yield io.TextIOWrapper(raw, encoding="utf-8", errors="replace", newline="\n")
     finally:

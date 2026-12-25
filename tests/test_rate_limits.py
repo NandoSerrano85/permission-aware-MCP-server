@@ -136,6 +136,15 @@ def test_malformed_calls_count_too(world: World) -> None:
 # --- the ticketing system's Retry-After -------------------------------------------------------
 
 
+def test_calls_refused_for_their_shape_use_up_only_their_own_users_limit(world: World) -> None:
+    _limits(world, calls_per_minute=2, all_users_calls_per_minute=4)
+    for _ in range(20):
+        _service(world, "alice").reject_malformed(None, {}, "Parse error")
+    with pytest.raises(Denied, match="rate limit reached"):
+        _service(world, "alice").get_ticket("INC0010001")
+    _service(world, "bob").get_ticket("INC0010002")
+
+
 def test_a_429_holds_the_shared_account_for_every_process(world: World) -> None:
     _limits(world)
     backend = _throttling(world)
