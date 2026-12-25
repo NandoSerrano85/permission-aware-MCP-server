@@ -130,7 +130,8 @@ class TracingMiddleware:
         target = None
         if ctx.method == "tools/call":
             name = ctx.params.get("name") if ctx.params else None
-            target = name if name in self._tool_names else "unknown"
+            known = isinstance(name, str) and name in self._tool_names
+            target = name if known else "unknown"
         attributes: dict[str, str] = {
             "mcp.method.name": ctx.method,
             "mcp.protocol.version": ctx.protocol_version,
