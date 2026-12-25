@@ -453,7 +453,7 @@ evidence = [
   "tests/test_tenancy.py::test_a_setting_left_unprefixed_is_refused_not_shared",
 ]
 
-[[controls]]
+[[control]]
 id = "C30"
 threat = "A sign-in with no person at it is taken for a person's: an agent's client gets a token for an operator without anyone seeing it and approves its own change, or a program's low-risk change is approved automatically with nobody watching."
 control = "The approval endpoints accept only a token issued to the approval page's own client, and refuse one that says it is a program's. A scope-file entry marked service can hold no approval right and is never approved automatically. A token issued to a program for itself is refused for a user not marked service, as far as the token says what it is."
@@ -469,7 +469,7 @@ evidence = [
   "tests/test_machine_clients.py::test_a_service_cannot_be_made_an_operator",
 ]
 
-[[controls]]
+[[control]]
 id = "C31"
 threat = "Approval on a phone is turned against the operator: pushes repeated until one is accepted, a short message that hides part of the change, or someone else's approval taken for theirs."
 control = "Only a change the phone can show whole is pushed. Pushes are limited per operator and per requester and stop after a rejection, which closes the change. An approval needs an ID token from the issuer naming the operator asked. A change approved this way is released to its requester alone, bound to its fingerprint and a secret the state store does not hold."
@@ -492,7 +492,7 @@ evidence = [
   "tests/test_push_approvals.py::test_a_rejection_wins_over_an_approval_given_while_it_was_on_its_way",
 ]
 
-[[controls]]
+[[control]]
 id = "C32"
 threat = "A second ticketing system widens what the agent can reach, shows a customer an internal note, or writes something other than what was approved."
 control = "A search names only the user's own groups and only the term's letters and digits, and is not sent without both. A ticket number must have the system's own shape before it reaches a path. A note is written as internal or private and read back as such, escaped or preformatted so its markup stays text. A scope file naming a group, state or priority the system cannot have stops the server."
@@ -517,7 +517,7 @@ evidence = [
   "tests/test_zendesk.py::test_the_server_refuses_a_scope_file_naming_what_zendesk_lacks",
 ]
 
-[[controls]]
+[[control]]
 id = "C33"
 threat = "A mistake in the scope file or in a system's workflow weakens a rule or spends an approval, and a renewable credential leaks."
 control = "Jira and Zendesk are asked at startup about every project, group, state and priority the scope file names, and the server does not start if one is missing or they cannot be asked. A Jira transition that needs a field or is one of several is refused before approval. The Zendesk client secret goes only to the account's token address and into no error."
