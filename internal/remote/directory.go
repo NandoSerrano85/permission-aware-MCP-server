@@ -44,7 +44,7 @@ func (d *directory) service(user string, t token) *service.Service {
 	}
 	config.TokenCheck = func(tool string) string {
 		switch {
-		case tool == domain.WriteTool && !t.has(WriteScope):
+		case domain.Writes(tool) && !t.has(WriteScope):
 			return "the access token lacks the " + WriteScope + " scope"
 		case !t.has(ReadScope):
 			return "the access token lacks the " + ReadScope + " scope"

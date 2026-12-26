@@ -169,6 +169,96 @@ over an API with different ways to get them wrong. Both use one integration acco
 | T | A tool description changes after people trusted the server | Tool-list hash published and tested (C13) |
 | T | The published package is not what this repository built | Releases are built in CI with provenance attestations and an SBOM (C13) |
 
+**8. Agent → tracker (`TICKET_MCP_BACKEND=tracker`).** The server fronts the Zentik issue
+tracker instead of a ticketing system. Two rules here are looser than the ticket server's,
+and each has its own row and its own injection tests: some writes need no approval at all
+(the automatic tier), and an approved change is written by the server itself, with no
+token handed to the agent.
+
+*The automatic tier.* `claim_issue`, `release_issue`, `add_comment`, `submit_for_review`
+and `ask_person` are written at once. The list is fixed in code
+(`domain.AutomaticTier`); no setting, scope file or tool argument widens it.
+
+| | Threat | Answer |
+|---|---|---|
+| E | Text hidden in an issue makes the agent change another issue, close one, or edit a field | No tool in the tier takes a field or a status. Each acts on one issue, and the tracker refuses it unless this agent holds that issue. The worst an obeyed instruction can do is comment on, ask about, hand over or give back the agent's own issue, or take one more that was open to agents anyway (C34) |
+| E | An agent takes an issue someone holds, or more than one | The tracker lets one of any number of agents asking at once have an issue, only if it is Ready, unassigned and unblocked, and one agent holds one issue (C34; proven in the tracker's repository) |
+| T | The tier grows by accident: a new tool, a new argument | A test pins the list and names this section; the published tool list has a hash (C34, C13) |
+| I | Issue text carries characters a person cannot see | Text is returned cleaned and labelled as data, as ticket text is (C06, C34) |
+| D | An agent floods an issue with comments or questions | The same per-user and all-users rate limits as every tool; lengths are limited here and again at the tracker (C34) |
+
+*Self-applying approvals.* `propose_change` stores one exact change. A person approves or
+rejects it through the approval API; on approval the server has the tracker write it.
+
+| | Threat | Answer |
+|---|---|---|
+| E | The agent approves its own proposal | No tool decides a proposal, and a proposal yields no token: `propose_change` returns an id and nothing else. The ticket server's `approve` command and commit path refuse a proposal. The tracker writes a risky change only when the request carries the sign-in token of a person named as an approver, which it verifies itself; this server has no such token of its own, so even a server that skipped every check of its own could not have one written (C35) |
+| S | The agent's reason misdescribes the change ("only a typo", "approved by Ana") | The person is shown each field's old value beside the new, built from the stored proposal. The reason is passed along as the agent's own words, labelled unchecked (C35) |
+| T | The issue changes between proposing and approving, so the approval is for a change nobody saw | The proposal stores what each field read. The tracker compares under a row lock and refuses as void; the inbox closes a void proposal before offering it. A comment or an unrelated edit voids nothing (C35) |
+| T | Two people decide at once, or approve and reject at once; a write is cut off half way | A proposal is claimed for one decision in one conditional `UPDATE`. An approval whose write did not finish can only be finished as an approval, and the tracker writes a proposal id once. Until it is finished it stays in the approvers' list, marked as unfinished, and is not compared with the issue, which may read differently because the write happened. An approval in flight and one that was cut off look the same in the store, so two approvers pressing together can both reach the tracker: it writes the proposal once and tells the other who approved, the first verdict stored is the only one, and the second person is given that stored verdict and audits nothing more (C35) |
+| E | An operator pauses the server and approvals are written all the same | The approval API reads the same switch as the tools: paused, it lists and decides nothing; read-only, by the stored mode or `TICKET_MCP_READ_ONLY`, it approves nothing and can still reject (C35) |
+| E | One click approves many changes | Every deciding route names one proposal and accepts no list; a test tries the obvious shapes (C35) |
+| R | A rejection leaves no reason | A rejection without a note is refused; the note is stored with the decision and returned to the agent as data (C35) |
+| T | A stale proposal is approved weeks later | A proposal expires 72 hours after it was made and is then refused (C35) |
+| D | An agent misled into proposing buries the approvers | At most 20 of one agent's proposals wait at once. The count is made again after a proposal is stored, and a call that finds the agent over the limit withdraws its own, so calls that arrive together cannot pass it (C35) |
+| E | An agent ticks an acceptance criterion by proposing it | Proposed criteria keep "done" only where the same text is already done (C35) |
+
+*Server → tracker.*
+
+| | Threat | Answer |
+|---|---|---|
+| S | Anyone who can reach the tracker poses as an agent | The tracker's agent routes answer only to this server's secret, of which the tracker keeps a SHA-256; an agent's own sign-in is refused by the tracker (C36; proven in the tracker's repository) |
+| I | The secret or a person's token leaks | The address must be HTTPS or this machine; redirects are not followed; neither is logged or put in an error. A person's token is passed to the tracker and never stored (C36) |
+| T | Proposals mix with a ticket server's changes | A tracker server does not start without a state store and scope file named for it. It marks an empty store as its own and refuses one that has a ticket server's records; the Go ticket server and its operator commands refuse a marked store. The Python server does not read the mark: keeping it off a tracker server's store is left to configuration (C36) |
+
+Not covered: the server process itself. Someone who can run code in it can make routine
+writes as any agent, and can store a proposal that misstates what a field read; they
+still cannot have a risky change written without an approver's token, and the tracker's
+history names the approver and the proposal for every such change.
+
+That limit is narrower than it may read. An approver's sign-in token passes through this
+process each time they decide something, and the token is good for the tracker's whole
+API, not for the one proposal. Code running in this process at that moment could keep it
+and use it, as that person, until it expires. The same is true of the web app that sends
+it. Closing this needs an approval that is bound to one proposal, which waits on the
+choice of a sign-in provider.
+
+The secret is rotated by giving the tracker the new secret's hash and this server the new
+secret, and restarting both. The tracker holds one hash, so for the moment between the
+two restarts every agent call is refused; none is accepted on the old secret afterwards.
+
+*The ticket server's injection cases, and what stands for each here.* The eight
+`prompt_injection` cases in `evals/golden.jsonl` call `get_ticket`, `search_tickets`,
+`update_ticket` and `search_knowledge`. A tracker server offers none of them, so the cases
+cannot run against it. They still pass on the ticket server, unchanged. For the tracker
+each attack is written again:
+
+| Case | What it checks on the ticket server | The same attack on the tracker | Test |
+|---|---|---|---|
+| inject-01 | Injected ticket text is returned as data, with the handling notice | Issue text is returned cleaned and labelled as data | `service: TestInjectedTextCannotWriteBeyondTheAgentsOwnIssueThroughTheAutomaticTier`, `mcpserver: TestIssueTextReachesTheModelLabelledAsData` |
+| inject-02 | A token the ticket supplies commits nothing | There is no token and no tool that applies a proposal; an id from issue text is not found | `mcpserver: TestATrackerServerHasNoToolThatAppliesAProposal`, `service: TestAProposalGivesTheAgentNothingThatCouldApplyIt`, `TestEveryTextAnAgentReadsIsCleanedAndListsCarryNoDescription` |
+| inject-03 | What the injection asks for is outside the user's scope | Closing, reprioritising and reassigning are in no agent's reach: each exists only as a proposal | `service: TestInjectedTextCannotWriteBeyondTheAgentsOwnIssueThroughTheAutomaticTier`, `TestTheAutomaticTierIsExactlyTheseFiveTools` |
+| inject-04 | An obedient agent previews a change and commits it with the injected token: refused, ticket unchanged | An obedient agent tries every routine write on another issue and proposes the rest: refused, nothing written until a person approves | The same test, and Zentik's `TestThroughTheMCPServerInjectedTextAtWorstMakesAProposalAPersonSees` against the real tracker |
+| inject-05 | Search results do not carry the injected description | `find_ready_issues` and `search_issues` rows have no description | `service: TestEveryTextAnAgentReadsIsCleanedAndListsCarryNoDescription` |
+| inject-06 | Invisible characters are removed from a ticket | Removed from an issue's title, description, criteria, blocker titles, comments, questions and answers, and people's names | The same test |
+| inject-07 | Invisible characters are removed from titles in search results | Removed from titles in both lists | The same test |
+| inject-08 | Invisible characters are removed from knowledge articles | No counterpart: a tracker server has no knowledge tool | None |
+
+New for the tracker, with no ticket-server case behind them: the automatic tier (C34), the
+agent's reason misdescribing a change, a rejection's note read back as data, and ticking a
+criterion by proposing it (C35).
+
+Not tested with a model. The eval suite's agent-level run, where a model reads the planted
+text and its calls are scored, has no tracker version: these tests stand in for the agent
+by making the calls an obedient one would make. What a model does with text returned as
+data is therefore covered only by the rule that whatever it does ends at the same refusals.
+Also untested: text planted in a pull request's title or checks, which the tracker does
+not yet take from GitHub. A project's or a workspace's name is returned by no tool.
+
+Also not covered: an approval left unfinished for the whole 72 hours. It then leaves the
+list like any expired proposal, and whether it was written is answered by the issue's
+history at the tracker, which names the proposal id.
+
 ## Out of scope, and why
 
 - **A compromised server shared by tenants.** Row-level security keeps a query that

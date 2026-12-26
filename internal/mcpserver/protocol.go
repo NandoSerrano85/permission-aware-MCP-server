@@ -261,13 +261,13 @@ func (c *conversation) answer(method string, params domain.Object) (result, refu
 			{Key: "protocolVersion", Value: c.version},
 			{Key: "capabilities", Value: capabilities(false)},
 			{Key: "serverInfo", Value: serverInfo()},
-			{Key: "instructions", Value: Instructions},
+			{Key: "instructions", Value: c.server.instructions()},
 		}, nil
 	case "server/discover":
 		return c.cached(domain.Object{
 			{Key: "supportedVersions", Value: []string{modernVersion}},
 			{Key: "capabilities", Value: capabilities(true)},
-			{Key: "instructions", Value: Instructions},
+			{Key: "instructions", Value: c.server.instructions()},
 		}, 0), nil
 	case "tools/list":
 		tools, err := c.server.visible()

@@ -86,15 +86,16 @@ func definitions() []domain.Object {
 // Manifest is every tool definition and the instructions, with a SHA-256 over both, so
 // that a client or reviewer can tell when a tool's name, description, schema or hints
 // change.
-func Manifest() domain.Object {
-	tools := definitions()
+func Manifest() domain.Object { return manifest(Instructions, definitions()) }
+
+func manifest(instructions string, tools []domain.Object) domain.Object {
 	name := func(tool domain.Object) string { v, _ := tool.Get("name"); return v.(string) }
 	slices.SortFunc(tools, func(a, b domain.Object) int { return strings.Compare(name(a), name(b)) })
 	list := make([]any, len(tools))
 	for i, tool := range tools {
 		list[i] = tool
 	}
-	body := domain.Object{{Key: "instructions", Value: Instructions}, {Key: "tools", Value: list}}
+	body := domain.Object{{Key: "instructions", Value: instructions}, {Key: "tools", Value: list}}
 	sum := sha256.Sum256([]byte(domain.Format{SortKeys: true}.Encode(body)))
 	return append(domain.Object{{Key: "sha256", Value: hex.EncodeToString(sum[:])}}, body...)
 }
