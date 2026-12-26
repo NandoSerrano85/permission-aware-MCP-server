@@ -5,6 +5,19 @@ change what tools return.
 
 ## Unreleased
 
+### Added
+
+- Go server: `TICKET_MCP_BACKEND=tracker` fronts the Zentik issue tracker. Ten tools:
+  reads, five routine writes to the issue an agent holds (the automatic tier), and
+  `propose_change`, which stores one exact change for a person to decide. `ticket-mcp
+  approvals` serves the API people decide through. An approved change is written by the
+  server with the approver's own sign-in token, which the tracker checks; the agent gets
+  no token. The threat model has a section and three controls (C34 to C36) for it. The
+  Python server does not have this, and the four ticket tools are unchanged.
+  An approval whose write did not finish stays listed as unfinished until it is approved
+  again. Pausing the server stops approvals too. A state store is a tracker server's or a
+  ticket server's, never both: the Go server refuses to start on the other kind's.
+
 ### Security
 
 - SQLite state: a running server could lose its lock on the state file when a second

@@ -2,7 +2,7 @@
 PY := .venv/bin/python
 BIN := .venv/bin
 
-.PHONY: setup demo serve test lint check eval eval-gate quality quality-full agent-eval agent-eval-claude readme tools-snapshot live-check clean go-build go-check go-fuzz
+.PHONY: setup demo serve test lint check eval eval-gate quality quality-full agent-eval agent-eval-claude readme tools-snapshot tracker-tool-list live-check clean go-build go-check go-fuzz
 
 .venv/.installed: pyproject.toml
 	python3 -m venv .venv
@@ -97,6 +97,10 @@ readme: setup
 ## Rewrite docs/tool-list.json after a deliberate change to a tool's definition.
 tools-snapshot: setup
 	$(BIN)/ticket-mcp tools --json > docs/tool-list.json
+
+## Rewrite docs/tracker-tool-list.json after a deliberate change to a tracker tool's definition.
+tracker-tool-list:
+	TICKET_MCP_BACKEND=tracker go run ./cmd/ticket-mcp tools --json > docs/tracker-tool-list.json
 
 ## Read-only checks against YOUR ServiceNow instance. Needs the three SERVICENOW_ variables.
 live-check: setup

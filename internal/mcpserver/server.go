@@ -90,14 +90,14 @@ func (s *Server) unfit(name string, arguments domain.Object, reason, said string
 	if !errors.As(err, &denied) {
 		return err
 	}
-	if atGate || parameters[name] == nil {
+	if _, known := s.parameters(name); atGate || !known {
 		return refusal(denied) // the rate limit or the user's scope refused it first
 	}
 	return service.Denied(said)
 }
 
 func (s *Server) dispatch(name string, arguments domain.Object) (domain.Object, error) {
-	params, known := parameters[name]
+	params, known := s.parameters(name)
 	if !known {
 		return nil, s.unfit(name, arguments, "unknown tool", "")
 	}
@@ -111,6 +111,9 @@ func (s *Server) dispatch(name string, arguments domain.Object) (domain.Object, 
 		slices.Sort(fields)
 		reason := "arguments do not fit the tool: " + strings.Join(fields, ", ")
 		return nil, s.unfit(name, arguments, reason, explain(name, problems))
+	}
+	if s.tracker() {
+		return s.trackerCall(name, got)
 	}
 	switch name {
 	case domain.SearchTickets:
@@ -150,7 +153,7 @@ func (s *Server) update(got values) (domain.Object, error) {
 // is not the control: a call to one still reaches the service, which refuses it.
 func (s *Server) visible() ([]any, error) {
 	tools := []any{}
-	for _, tool := range definitions() {
+	for _, tool := range s.definitions() {
 		name, _ := tool.Get("name")
 		may, err := s.Service.MayUse(name.(string))
 		if err != nil {

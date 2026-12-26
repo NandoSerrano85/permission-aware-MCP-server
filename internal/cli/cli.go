@@ -71,7 +71,7 @@ func problem(format string, args ...any) error { return cliError(fmt.Sprintf(for
 
 var errBroken = errors.New("the audit chain is broken")
 
-const usage = `usage: ticket-mcp {serve,approve,mode,state,tools,audit} ...
+const usage = `usage: ticket-mcp {serve,approve,mode,state,tools,approvals,audit} ...
 
   serve                          run the MCP server on stdio
         [--http]                 serve over HTTP instead, with an access token on each request
@@ -82,6 +82,9 @@ const usage = `usage: ticket-mcp {serve,approve,mode,state,tools,audit} ...
   state migrate                  create or update the PostgreSQL schema, as its owner
         [--grant-to ROLE]        also grant this role what the server needs, and nothing more
   tools [--json]                 print the SHA-256 of the tool definitions
+  approvals                      with TICKET_MCP_BACKEND=tracker: serve the API people decide proposals through
+        [--host HOST]            address to listen on (127.0.0.1)
+        [--port PORT]            port to listen on (8001)
   audit {show,verify}            show or verify the audit log
         [--session NAME]         show: one session only
         [--expect-head SEQ:HASH] verify: also require this head, recorded earlier
@@ -187,6 +190,12 @@ func (a *App) run(args []string) error {
 		}
 		_, full := p.options["--json"]
 		return a.tools(full)
+	case "approvals":
+		p, err := a.arguments(rest, 0, nil, []string{"--host", "--port"})
+		if err != nil {
+			return err
+		}
+		return a.approvals(p.options)
 	case "audit":
 		p, err := a.arguments(rest, 1, nil, []string{"--session", "--expect-head"})
 		if err != nil {
@@ -194,7 +203,7 @@ func (a *App) run(args []string) error {
 		}
 		return a.audit(p)
 	}
-	return problem("unknown command %s; this build has serve, approve, mode, state, tools and audit", domain.Repr(command))
+	return problem("unknown command %s; this build has serve, approve, mode, state, tools, approvals and audit", domain.Repr(command))
 }
 
 func (a *App) arguments(args []string, positional int, flags, takesValue []string) (parsed, error) {
@@ -236,6 +245,11 @@ func capitalize(s string) string {
 }
 
 func (a *App) policy() (*domain.ScopePolicy, error) {
+	if a.backendKind() == trackerKind {
+		if err := a.trackerSettings(); err != nil {
+			return nil, err
+		}
+	}
 	path := a.Getenv("TICKET_MCP_SCOPES")
 	if path == "" {
 		path = "config/scopes.toml"
@@ -290,7 +304,7 @@ func (a *App) openState() (stateStore, error) {
 		if err != nil {
 			return nil, err // not state: a nil *State would not be a nil stateStore
 		}
-		return state, nil
+		return a.ownStore(state)
 	}
 	path, err := a.statePath()
 	if err != nil {
@@ -299,6 +313,46 @@ func (a *App) openState() (stateStore, error) {
 	state, err := sqlite.Open(path)
 	if err != nil {
 		return nil, err
+	}
+	return a.ownStore(state)
+}
+
+// What a state store is marked with once a tracker server has used it.
+const servesKey, servesTracker = "serves", "tracker"
+
+// ownStore refuses a state store that belongs to the other kind of server. A tracker
+// server marks a store that is still empty as its own and refuses any other it did not
+// mark; a ticket server refuses a marked one. Proposals and ticket changes share a
+// table, and neither kind of server should ever find the other's rows in it.
+func (a *App) ownStore(state stateStore) (stateStore, error) {
+	refuse := func(err error) (stateStore, error) {
+		_ = state.Close()
+		return nil, err
+	}
+	serves, marked, err := state.Setting(servesKey)
+	if err != nil {
+		return refuse(err)
+	}
+	tracker := a.backendKind() == trackerKind
+	switch {
+	case marked && serves == servesTracker && tracker, !marked && !tracker:
+		return state, nil
+	case marked && serves == servesTracker:
+		return refuse(problem("this state store belongs to a tracker server (TICKET_MCP_BACKEND=tracker): " +
+			"a ticket server must not share it; name another with TICKET_MCP_STATE or TICKET_MCP_STATE_URL"))
+	case marked:
+		return refuse(problem("this state store is marked for another kind of server, so it is not used"))
+	}
+	entries, _, err := state.AuditSnapshot()
+	if err != nil {
+		return refuse(err)
+	}
+	if len(entries) > 0 {
+		return refuse(problem("this state store already holds a ticket server's records: a tracker server " +
+			"must not share it; name an empty one with TICKET_MCP_STATE or TICKET_MCP_STATE_URL"))
+	}
+	if _, err := state.SetSetting(servesKey, servesTracker); err != nil {
+		return refuse(err)
 	}
 	return state, nil
 }
@@ -335,7 +389,7 @@ func (a *App) enabledTools() ([]string, error) {
 	for _, name := range strings.Split(raw, ",") {
 		switch name = domain.Strip(name); {
 		case name == "" || slices.Contains(names, name) || slices.Contains(unknown, name):
-		case slices.Contains(domain.Tools, name):
+		case domain.KnownTool(name):
 			names = append(names, name)
 		default:
 			unknown = append(unknown, name)
@@ -388,8 +442,8 @@ func (a *App) unportedServer() error {
 	if tracing := domain.Lower(domain.Strip(a.Getenv("TICKET_MCP_TRACING"))); tracing != "" && tracing != "off" {
 		return problem("the Go server has no tracing yet: unset TICKET_MCP_TRACING or use the Python server")
 	}
-	if a.backendKind() != "fake" {
-		return problem("the Go server has only the sample backend yet: use the Python server for " +
+	if kind := a.backendKind(); kind != "fake" && kind != trackerKind {
+		return problem("the Go server has only the sample backend and the tracker yet: use the Python server for " +
 			"TICKET_MCP_BACKEND")
 	}
 	return nil
@@ -412,17 +466,21 @@ func (a *App) service(policy *domain.ScopePolicy) (config service.Config, longes
 	if err != nil {
 		return refuse(err)
 	}
-	backend, err := fake.New(samples.Tickets)
-	if err != nil {
+	config = service.Config{Policy: policy, Clock: a.Clock, EnabledTools: enabled, ReadOnly: readOnly}
+	if a.backendKind() == trackerKind {
+		// No ticketing system at all: a tracker server has no ticket tools.
+		if config.Tracker, err = a.tracker(); err != nil {
+			return refuse(err)
+		}
+	} else if config.Backend, err = fake.New(samples.Tickets); err != nil {
 		return refuse(err)
 	}
 	state, err := a.openState()
 	if err != nil {
 		return refuse(err)
 	}
-	return service.Config{
-		Backend: backend, Policy: policy, State: state, Clock: a.Clock, EnabledTools: enabled, ReadOnly: readOnly,
-	}, longest, func() { _ = state.Close() }, nil
+	config.State = state
+	return config, longest, func() { _ = state.Close() }, nil
 }
 
 func (a *App) serve() error {
@@ -443,6 +501,9 @@ func (a *App) serve() error {
 	name := a.Getenv("TICKET_MCP_USER")
 	if _, listed := policy.Users[name]; !listed && !(a.AnyUser && name != "") {
 		return problem("TICKET_MCP_USER must name a user in the scope file")
+	}
+	if a.backendKind() == trackerKind && policy.Users[name].Subject == "" {
+		return problem("TICKET_MCP_USER must name a user with a subject: it is how the tracker knows which agent this is")
 	}
 	config, longest, closeState, err := a.service(policy)
 	if err != nil {
@@ -591,6 +652,9 @@ func (a *App) state(p parsed) error {
 
 func (a *App) tools(full bool) error {
 	manifest := mcpserver.Manifest()
+	if a.backendKind() == trackerKind {
+		manifest = mcpserver.TrackerManifest()
+	}
 	if full {
 		fmt.Fprintln(a.Stdout, domain.Format{Indent: 2}.Encode(manifest))
 		return nil

@@ -19,7 +19,10 @@ FRAMEWORKS = {
 
 
 def _test_names(path: str) -> set[str]:
-    tree = ast.parse((ROOT / path).read_text(encoding="utf-8"))
+    text = (ROOT / path).read_text(encoding="utf-8")
+    if path.endswith("_test.go"):  # the Go server's tests
+        return set(re.findall(r"^func (Test\w+)\(t \*testing\.T\)", text, flags=re.MULTILINE))
+    tree = ast.parse(text)
     return {node.name for node in tree.body if isinstance(node, ast.FunctionDef)}
 
 
