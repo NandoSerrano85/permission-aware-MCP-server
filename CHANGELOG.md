@@ -53,7 +53,9 @@ change what tools return.
   at least 65536. The Python server has no limit over stdio, and 4 MiB over HTTP.
   The README lists what it lacks, its limits in remote mode and what it logs.
   `evals/vectors.json` now also pins the requests the Python server sends to ServiceNow and
-  how it reads the answers, and the Go backend is tested against them.
+  how it reads the answers, and the Go backend is tested against them. It reads at most
+  8 MiB and 100,000 values of one answer from ServiceNow.
+  `docs/SERVICENOW_SANDBOX_CHECKLIST.md` lists what to try on a sandbox instance first.
 
 - Three eval cases, and invisible characters in two sample records, so that a server which
   returns ticket or article text uncleaned no longer passes the eval.

@@ -537,6 +537,18 @@ none), and refuses calls on that account meanwhile without sending them. With th
 integration account that is every user; with `SERVICENOW_AUTH=per-user` it is only the
 person whose limit was reached. A write turned away with a 429 wrote nothing, and says so.
 
+A `Retry-After` given as a date is reckoned on the server's clock. If the two clocks
+differ, the hold is shorter or longer by that much, within the same one second to ten
+minutes.
+
+The hold follows the account, and ServiceNow's limit may not. A rate limit rule can
+count a role, or everyone, together, and an instance has only so much capacity for all
+its callers. With `SERVICENOW_AUTH=per-user`, one person's calls can then use up a limit
+that others share. Each of the others is held only once their own call is refused, so
+each finds out with one refused call. The server's own `calls_per_minute` and
+`all_users_calls_per_minute` are what keep one person from taking the whole of such a
+limit: set them below what the instance allows.
+
 ### Approval levels by risk
 
 An `[approvals]` section in the scope file grades each change when it is previewed:
@@ -781,17 +793,26 @@ Stopping ends open subscriptions at once. A second signal ends the server at onc
 
 Its ServiceNow backend sends the same requests as the Python server's: a test replays the
 Python server's requests and answers, written down in `evals/vectors.json`, against it.
-No test reaches a real instance, so none shows that an instance accepts them. It differs
-in these ways:
+No test reaches a real instance, so none shows that an instance accepts them:
+[docs/SERVICENOW_SANDBOX_CHECKLIST.md](docs/SERVICENOW_SANDBOX_CHECKLIST.md) lists what to
+try on a sandbox before relying on it. It differs in these ways:
 
 - It does not start with `SERVICENOW_AUTH=per-user` unless `SERVICENOW_CLIENT_ID`,
   `SERVICENOW_CLIENT_SECRET` and `SERVICENOW_JWT_KEY_ID` are all set, and says which
   are needed.
 - It gives ServiceNow 15 seconds to connect and to start answering, and 60 seconds for a
-  whole call. It reads at most 32 MiB of an answer.
+  whole call. It follows no redirect, from the token endpoint either.
+- It reads at most 8 MiB of an answer, and 64 KiB of one from the token endpoint. An
+  answer that says it is longer is not read at all. It decodes at most 100,000 values
+  from one answer, which is far more than a page of twenty records holds. Past either
+  limit the call is refused as an unexpected response. Reading the longest answer takes
+  about four times its length in memory, 32 MiB, while the call lasts. Only the rate
+  limits bound how many calls run at once, so allow for that many.
 - An answer whose rows or fields are not in the shape of a ticket is refused as an
-  unexpected response. So is a ticket whose `sys_id` is not letters and digits, before
-  anything is written to it.
+  unexpected response. A ticket can be read whatever its `sys_id`, but a change is written
+  only to one whose `sys_id` is letters, digits, hyphens and underscores. ServiceNow
+  makes them of 32 letters and digits; one set by hand with another character in it is
+  refused before anything is written.
 
 It logs one line for each request: method, path, status, user, time taken and the
 client's address. It never logs a header or a query, so never a token. The user is a name
