@@ -22,11 +22,14 @@ change what tools return.
 
 - Tracker tools: the descriptions of `claim_issue`, `submit_for_review` and `ask_person`,
   and the server's instructions, now say what the tracker does from its phase 3 on: an
-  agent holds an issue for 30 minutes from its last call that reads or writes the
-  tracker, the time does not run while a question is open, and an issue is done when its
-  pull request is merged. No tool, argument or permission changed;
-  `docs/tracker-tool-list.json` differs because the words did. The threat model has a
-  new part of section 8 for claims that end and for what GitHub reports.
+  agent holds an issue for 30 minutes from its last call that the tracker answered (a
+  call this server refuses first renews nothing), the time does not run while a question
+  is open and starts again at the answer, an agent does not merge, an issue is done when
+  its pull request is merged, and an issue a review sends back goes to a person or to the
+  queue and not to the agent that handed it over. No tool, argument or permission
+  changed; `docs/tracker-tool-list.json` differs because the words did. The threat model
+  has a new part of section 8 for claims that end and for what GitHub reports, with a row
+  for each thing a pull request or a review could be used for and what remains open.
 
 ### Security
 
