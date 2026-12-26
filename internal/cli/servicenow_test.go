@@ -12,6 +12,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"encoding/pem"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -39,6 +40,9 @@ type standIn struct {
 	mu      sync.Mutex
 	from    []string // "exchange <user>" or the Authorization of a table request
 	limited bool     // answer the tables' requests with a 429
+	wait    string   // the Retry-After of that 429; 120 when empty
+	broken  error    // fail every request with this
+	status  int      // or answer every request with this status, and a body that says too much
 }
 
 func (s *standIn) RoundTrip(request *http.Request) (*http.Response, error) {
@@ -49,6 +53,12 @@ func (s *standIn) RoundTrip(request *http.Request) (*http.Response, error) {
 	}
 	if request.URL.Host != "dev00000.service-now.com" || request.URL.Scheme != "https" {
 		return nil, fmt.Errorf("a request to %s", request.URL.Host)
+	}
+	if s.broken != nil {
+		return nil, s.broken
+	}
+	if s.status != 0 {
+		return answer(s.status, `{"error":"`+tooMuch+`"}`, nil)
 	}
 	if request.URL.Path == "/oauth_token.do" {
 		form, err := url.ParseQuery(string(mustRead(request.Body)))
@@ -65,7 +75,11 @@ func (s *standIn) RoundTrip(request *http.Request) (*http.Response, error) {
 	}
 	s.from = append(s.from, request.Header.Get("Authorization"))
 	if s.limited {
-		return answer(429, ``, http.Header{"Retry-After": {"120"}})
+		wait := s.wait
+		if wait == "" {
+			wait = "120"
+		}
+		return answer(429, ``, http.Header{"Retry-After": {wait}})
 	}
 	return answer(200, `{"result":[`+incident+`]}`, nil)
 }
@@ -299,6 +313,96 @@ func TestCalledAsEachPersonAUserIsSignedInAsThemselvesAndHeldAlone(t *testing.T)
 	// She alone waits: nobody else's calls are made with her account.
 	held(t, s.state, "account:user:alice", true)
 	held(t, s.state, "account:shared", false)
+}
+
+// tooMuch is what a failure, or an answer that refuses, might say of the request.
+var tooMuch = fmt.Sprintf(`Post \"%s/oauth_token.do\": proxyconnect tcp: Bearer tok-alice.smith@example.com, `+
+	`as svc_user with %s and %s`, instanceURL, password, secret)
+
+func TestAFailedCallPutsNoAddressOrCredentialInAnAnswerALogLineOrTheAuditLog(t *testing.T) {
+	sessions := map[string]func() *session{
+		"a shared account": func() *session {
+			return start(t, map[string]string{
+				"TICKET_MCP_USER": "alice", "SERVICENOW_USER": "svc_user", "SERVICENOW_PASSWORD": password,
+			})
+		},
+		"each person's own": func() *session { return perUser(t, "alice") },
+	}
+	for name, open := range sessions {
+		t.Run(name, func(t *testing.T) {
+			s := open()
+			answers := ""
+			s.stand.broken = errors.New(tooMuch)
+			isError, text := s.call(1, "get_ticket", `{"number":"INC0010001"}`)
+			if !isError || !strings.HasSuffix(text, "ticketing system error: ticketing system unreachable (NetworkError)") {
+				t.Fatal(text)
+			}
+			answers += text
+			s.stand.broken, s.stand.status = nil, 500
+			isError, text = s.call(2, "search_tickets", `{"text":"wi-fi"}`)
+			if !isError || !strings.Contains(text, "ticketing system error: ticketing system ") || !strings.Contains(text, "HTTP 500") {
+				t.Fatal(text)
+			}
+			answers += text
+			s.stand.status = 401
+			isError, text = s.call(3, "search_knowledge", `{"text":"wi-fi"}`)
+			if !isError || !strings.Contains(text, "ticketing system error: ticketing system ") {
+				t.Fatal(text)
+			}
+			answers += text
+			code, said := s.stop()
+			if code != exitOK {
+				t.Fatal(code, said)
+			}
+			// The audit log is in the state file, with everything else that is kept.
+			kept := ""
+			for _, path := range []string{s.state, s.state + "-wal", s.state + "-journal"} {
+				if data, err := os.ReadFile(path); err == nil {
+					kept += string(data)
+				}
+			}
+			if !strings.Contains(kept, "ticketing system unreachable (NetworkError)") {
+				t.Fatal("the failed calls are not in the audit log")
+			}
+			for where, shown := range map[string]string{"an answer": answers, "the log": said, "the state file": kept} {
+				for _, hidden := range []string{
+					password, secret, "dev00000", "service-now", "oauth_token", "proxyconnect", "tok-alice", "client-0001",
+					"PRIVATE KEY",
+				} {
+					if strings.Contains(shown, hidden) {
+						t.Fatalf("%q is in %s", hidden, where)
+					}
+				}
+			}
+		})
+	}
+}
+
+// However long ServiceNow says to wait, an account is held for between a second and ten
+// minutes: a wait that is absurd, or reckoned on another clock, stops nobody for good.
+func TestAWaitThatServiceNowAsksForIsHeldToBetweenOneSecondAndTenMinutes(t *testing.T) {
+	for asked, held := range map[string]string{
+		"0": "1", "-30": "1", "0.2": "1", "45": "45", "600": "600", "601": "600", "1e308": "600", "inf": "600",
+		"nan": "10", "soon": "10", "99999999999999999999": "600",
+		"Wed, 21 Oct 2015 07:28:00 GMT": "1", "Fri, 31 Dec 9999 23:59:59 GMT": "600",
+	} {
+		s := start(t, map[string]string{
+			"TICKET_MCP_USER": "alice", "SERVICENOW_USER": "svc_user", "SERVICENOW_PASSWORD": password,
+		})
+		s.stand.limited, s.stand.wait = true, asked
+		isError, text := s.call(1, "get_ticket", `{"number":"INC0010001"}`)
+		if !isError || !strings.Contains(text, "try again in "+held+" seconds") {
+			t.Fatalf("Retry-After %q: %s", asked, text)
+		}
+		// And the next call is refused without ServiceNow being asked.
+		if isError, text = s.call(2, "get_ticket", `{"number":"INC0010001"}`); !isError {
+			t.Fatal(text)
+		}
+		if made := len(s.stand.seen()); made != 1 {
+			t.Fatalf("Retry-After %q: %d requests were made", asked, made)
+		}
+		s.stop()
+	}
 }
 
 // refusal is what the server says when it will not start, with nothing sent anywhere.
