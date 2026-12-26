@@ -23,6 +23,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	neturl "net/url"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -36,6 +37,7 @@ import (
 	"github.com/go-jose/go-jose/v4"
 
 	"github.com/NandoSerrano85/permission-aware-MCP-server/internal/adapters/fake"
+	"github.com/NandoSerrano85/permission-aware-MCP-server/internal/adapters/servicenow"
 	"github.com/NandoSerrano85/permission-aware-MCP-server/internal/adapters/sqlite"
 	"github.com/NandoSerrano85/permission-aware-MCP-server/internal/domain"
 	"github.com/NandoSerrano85/permission-aware-MCP-server/internal/remote"
@@ -1213,4 +1215,97 @@ func TestAPublicDeploymentChecksItsOwnHostAndOrigin(t *testing.T) {
 	hosts, origins := config.Allowed()
 	equal(t, fmt.Sprint(hosts), "[mcp.example.test]")
 	equal(t, fmt.Sprint(origins), "[https://app.example.test https://mcp.example.test]")
+}
+
+// --- each person's own account in the ticketing system ---------------------------------
+
+// serviceNow is a stand-in instance that keeps who each request came from.
+type serviceNow struct {
+	mu      sync.Mutex
+	from    []string // "exchange <user>", or the Authorization of a table's request
+	limited string   // the token whose requests are answered with a 429
+}
+
+func (s *serviceNow) RoundTrip(request *http.Request) (*http.Response, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	answer := func(status int, body string, header http.Header) (*http.Response, error) {
+		return &http.Response{StatusCode: status, Header: header, Body: io.NopCloser(strings.NewReader(body)), Request: request}, nil
+	}
+	if request.URL.Path == "/oauth_token.do" {
+		form := must(io.ReadAll(request.Body))
+		assertion := must(jose.ParseSignedCompact(must(neturl.ParseQuery(string(form))).Get("assertion"),
+			[]jose.SignatureAlgorithm{jose.RS256}))
+		var claims struct{ Sub string }
+		if err := json.Unmarshal(must(assertion.Verify(key.Public())), &claims); err != nil {
+			return nil, err
+		}
+		s.from = append(s.from, "exchange "+claims.Sub)
+		return answer(200, `{"access_token":"tok-`+claims.Sub+`","token_type":"Bearer","expires_in":1800}`, nil)
+	}
+	sender := request.Header.Get("Authorization")
+	s.from = append(s.from, sender)
+	if s.limited != "" && sender == "Bearer "+s.limited {
+		return answer(429, "", http.Header{"Retry-After": {"120"}})
+	}
+	return answer(200, `{"result":[{"number":"INC0010001","sys_id":"abc123","short_description":"Wi-Fi down",`+
+		`"state":"New","assignment_group":"Service Desk","priority":"3 - Moderate","sys_mod_count":"4"}]}`, nil)
+}
+
+func (s *serviceNow) seen() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return strings.Join(s.from, ", ")
+}
+
+func (s *serviceNow) limit(token string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.limited = token
+}
+
+func TestWithAnAccountForEachPersonACallIsMadeAsWhoeverItsTokenIsFor(t *testing.T) {
+	stand := &serviceNow{}
+	everyone := must(servicenow.NewPerUser("https://dev00000.service-now.com", "client-0001", "not-a-real-secret", key, "key-1",
+		map[string]string{"alice": "alice.smith@example.com", "bob": "bob.jones@example.com"},
+		servicenow.Options{Transport: stand}))
+	r := newRigWith(t, "", func(config *remote.Config) { config.BackendFor = everyone.For })
+	number := map[string]any{"number": "INC0010001"}
+	read := func(subject string) (bool, string) {
+		t.Helper()
+		return r.call(token(subject, "tickets:read"), "get_ticket", number)
+	}
+	for _, subject := range []string{alice, bob, alice} {
+		if isError, text := read(subject); isError || !strings.Contains(text, "Wi-Fi down") {
+			t.Fatal(text)
+		}
+	}
+	const asAlice, asBob = "Bearer tok-alice.smith@example.com", "Bearer tok-bob.jones@example.com"
+	sent := "exchange alice.smith@example.com, " + asAlice + ", exchange bob.jones@example.com, " + asBob + ", " + asAlice
+	equal(t, stand.seen(), sent)
+	// A token that is nobody's reaches the instance as nobody: not at all.
+	if isError, _ := read("00u-stranger"); !isError {
+		t.Fatal("a stranger was served")
+	}
+	equal(t, stand.seen(), sent)
+	// When the instance tells one person to slow down, that person waits and no other.
+	stand.limit("tok-alice.smith@example.com")
+	isError, text := read(alice)
+	equal(t, isError, true)
+	contains(t, text, "try again in 120 seconds")
+	for hold, want := range map[string]bool{"account:user:alice": true, "account:user:bob": false, "account:shared": false} {
+		_, held, err := r.state.HeldUntil(hold)
+		if err != nil || held != want {
+			t.Fatalf("%s held: %v (%v)", hold, held, err)
+		}
+	}
+	if isError, text := read(bob); isError {
+		t.Fatal(text)
+	}
+	sent += ", " + asAlice + ", " + asBob
+	equal(t, stand.seen(), sent)
+	if isError, _ := read(alice); !isError {
+		t.Fatal("a held account was used")
+	}
+	equal(t, stand.seen(), sent)
 }

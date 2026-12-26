@@ -830,6 +830,15 @@ SERVED = {
     "TICKET_MCP_TOOLS",
     "TICKET_MCP_READ_ONLY",
     "TICKET_MCP_USER",  # over stdio; refused in remote mode, as by the Python server
+    "TICKET_MCP_BACKEND",  # the samples and ServiceNow; the others are refused, as below
+    "SERVICENOW_INSTANCE_URL",
+    "SERVICENOW_USER",
+    "SERVICENOW_PASSWORD",
+    "SERVICENOW_AUTH",
+    "SERVICENOW_CLIENT_ID",
+    "SERVICENOW_CLIENT_SECRET",
+    "SERVICENOW_JWT_KEY_FILE",
+    "SERVICENOW_JWT_KEY_ID",
 }
 # It does not start with one of these, each of a part that it does not have yet:
 NOT_PORTED = [
@@ -847,11 +856,10 @@ NOT_PORTED = [
     "TICKET_MCP_CEDAR_POLICIES",
     "TICKET_MCP_POLICY_ENGINE",
     "TICKET_MCP_TRACING",
-    "TICKET_MCP_BACKEND",
 ]
 # And these are read only by a part that one of those above turns on, or by a command.
 READ_ONLY_BY = {
-    "TICKET_MCP_BACKEND": ("JIRA_", "ZENDESK_", "SERVICENOW_"),
+    "TICKET_MCP_BACKEND=jira or zendesk": ("JIRA_", "ZENDESK_"),
     "TICKET_MCP_TRACING": ("OTEL_SERVICE_NAME",),
     "audit checkpoint": ("TICKET_MCP_AUDIT_SIGNING_KEY", "TICKET_MCP_AUDIT_LOG_NAME"),
 }
@@ -869,7 +877,18 @@ def test_no_setting_of_the_python_server_is_unknown_to_the_go_server() -> None:
         name for name in read - SERVED - set(NOT_PORTED) if not name.startswith(part_of_another)
     }
     for gate in READ_ONLY_BY:
-        assert gate in NOT_PORTED or gate == "audit checkpoint"
+        # tests/test_go_servicenow.py has the backends' refusal.
+        assert gate in NOT_PORTED or gate in (
+            "audit checkpoint",
+            "TICKET_MCP_BACKEND=jira or zendesk",
+        )
+    # And each one it serves with, it reads.
+    go = "".join(
+        path.read_text(encoding="utf-8")
+        for path in (ROOT / "internal").rglob("*.go")
+        if not path.name.endswith("_test.go")
+    )
+    assert not {name for name in SERVED if f'"{name}"' not in go}
     done = subprocess.run(
         [*COMMANDS["go"], "audit", "checkpoint"],
         capture_output=True,

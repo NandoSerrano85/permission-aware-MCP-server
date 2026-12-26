@@ -12,6 +12,7 @@ import (
 	"io"
 	"io/fs"
 	"log/slog"
+	"net/http"
 	"os"
 	"os/signal"
 	"os/user"
@@ -24,6 +25,7 @@ import (
 
 	"github.com/NandoSerrano85/permission-aware-MCP-server/internal/adapters/fake"
 	"github.com/NandoSerrano85/permission-aware-MCP-server/internal/adapters/postgres"
+	"github.com/NandoSerrano85/permission-aware-MCP-server/internal/adapters/servicenow"
 	"github.com/NandoSerrano85/permission-aware-MCP-server/internal/adapters/sqlite"
 	"github.com/NandoSerrano85/permission-aware-MCP-server/internal/domain"
 	"github.com/NandoSerrano85/permission-aware-MCP-server/internal/mcpserver"
@@ -52,6 +54,10 @@ type App struct {
 	// then offered nothing and refused everything, so that a test can prove it.
 	Clock   service.Clock
 	AnyUser bool
+
+	// Transport is for tests alone: it stands in for the network between the server and
+	// the ticketing system. Nil is the real one.
+	Transport http.RoundTripper
 }
 
 // New is the release build's App: the real clock, and only listed users.
@@ -442,18 +448,77 @@ func (a *App) unportedServer() error {
 	if tracing := domain.Lower(domain.Strip(a.Getenv("TICKET_MCP_TRACING"))); tracing != "" && tracing != "off" {
 		return problem("the Go server has no tracing yet: unset TICKET_MCP_TRACING or use the Python server")
 	}
-	if kind := a.backendKind(); kind != "fake" && kind != trackerKind {
-		return problem("the Go server has only the sample backend and the tracker yet: use the Python server for " +
+	if kind := a.backendKind(); kind == "jira" || kind == "zendesk" {
+		return problem("the Go server has no Jira or Zendesk backend yet: use the Python server for " +
 			"TICKET_MCP_BACKEND")
 	}
 	return nil
 }
 
+// backend is the ticketing system. With SERVICENOW_AUTH=per-user it is a connection for
+// each person, and users are the ones who must each have a ServiceNow account.
+func (a *App) backend(policy *domain.ScopePolicy, users []string) (ports.TicketBackend, *servicenow.PerUser, error) {
+	switch a.backendKind() {
+	case "fake":
+		shared, err := fake.New(samples.Tickets)
+		return shared, nil, err
+	case "servicenow":
+	default:
+		return nil, nil, problem("TICKET_MCP_BACKEND must be 'fake', 'servicenow', 'jira' or 'zendesk'")
+	}
+	switch a.Getenv("SERVICENOW_AUTH") {
+	case "", "shared":
+		shared, err := servicenow.New(a.Getenv("SERVICENOW_INSTANCE_URL"), a.Getenv("SERVICENOW_USER"),
+			a.Getenv("SERVICENOW_PASSWORD"), servicenow.Options{Clock: a.Clock, Transport: a.Transport})
+		if err != nil {
+			return nil, nil, cliError(err.Error())
+		}
+		return shared, nil, nil
+	case "per-user":
+	default:
+		return nil, nil, problem("SERVICENOW_AUTH must be 'shared' or 'per-user'")
+	}
+	if a.Getenv("SERVICENOW_USER") != "" || a.Getenv("SERVICENOW_PASSWORD") != "" {
+		return nil, nil, problem("SERVICENOW_AUTH=per-user calls ServiceNow as each person; unset SERVICENOW_USER " +
+			"and SERVICENOW_PASSWORD so no shared account is configured")
+	}
+	var missing []string
+	for _, user := range users {
+		if policy.Users[user].ServiceNowUser == "" {
+			missing = append(missing, user)
+		}
+	}
+	if len(missing) > 0 {
+		slices.Sort(missing)
+		return nil, nil, problem("SERVICENOW_AUTH=per-user, but these users have no servicenow_user in the scope "+
+			"file: %s", strings.Join(missing, ", "))
+	}
+	key, err := servicenow.LoadSigningKey(a.Getenv("SERVICENOW_JWT_KEY_FILE"))
+	if err != nil {
+		return nil, nil, cliError(err.Error())
+	}
+	accounts := map[string]string{}
+	for name, scope := range policy.Users {
+		accounts[name] = scope.ServiceNowUser
+	}
+	everyone, err := servicenow.NewPerUser(a.Getenv("SERVICENOW_INSTANCE_URL"), a.Getenv("SERVICENOW_CLIENT_ID"),
+		a.Getenv("SERVICENOW_CLIENT_SECRET"), key, a.Getenv("SERVICENOW_JWT_KEY_ID"), accounts,
+		servicenow.Options{Clock: a.Clock, Transport: a.Transport})
+	if err != nil {
+		return nil, nil, cliError(err.Error())
+	}
+	return nil, everyone, nil
+}
+
 // --- commands ----------------------------------------------------------------------
 
-// service is what every user's service is made of, and the longest message to read.
-func (a *App) service(policy *domain.ScopePolicy) (config service.Config, longest int, closeState func(), err error) {
-	refuse := func(err error) (service.Config, int, func(), error) { return service.Config{}, 0, nil, err }
+// service is what every user's service is made of, the connection of each person when
+// ServiceNow is called as each (else nil), and the longest message to read. users are the
+// ones who will use it.
+func (a *App) service(policy *domain.ScopePolicy, users []string) (config service.Config, everyone *servicenow.PerUser, longest int, closeAll func(), err error) {
+	refuse := func(err error) (service.Config, *servicenow.PerUser, int, func(), error) {
+		return service.Config{}, nil, 0, nil, err
+	}
 	enabled, err := a.enabledTools()
 	if err != nil {
 		return refuse(err)
@@ -472,15 +537,37 @@ func (a *App) service(policy *domain.ScopePolicy) (config service.Config, longes
 		if config.Tracker, err = a.tracker(); err != nil {
 			return refuse(err)
 		}
-	} else if config.Backend, err = fake.New(samples.Tickets); err != nil {
-		return refuse(err)
+		state, err := a.openState()
+		if err != nil {
+			return refuse(err)
+		}
+		config.State = state
+		return config, nil, longest, func() { _ = state.Close() }, nil
 	}
 	state, err := a.openState()
 	if err != nil {
 		return refuse(err)
 	}
-	config.State = state
-	return config, longest, func() { _ = state.Close() }, nil
+	backend, everyone, err := a.backend(policy, users)
+	if err != nil {
+		_ = state.Close()
+		return refuse(err)
+	}
+	closeAll = func() {
+		if closer, closes := backend.(io.Closer); closes {
+			_ = closer.Close()
+		}
+		if everyone != nil {
+			_ = everyone.Close()
+		}
+		_ = state.Close()
+	}
+	if everyone != nil {
+		// Until a user is known there is no account to call as, and so no call.
+		backend = servicenow.NoIdentity{}
+	}
+	config.Backend, config.State = backend, state
+	return config, everyone, longest, closeAll, nil
 }
 
 func (a *App) serve() error {
@@ -505,12 +592,15 @@ func (a *App) serve() error {
 	if a.backendKind() == trackerKind && policy.Users[name].Subject == "" {
 		return problem("TICKET_MCP_USER must name a user with a subject: it is how the tracker knows which agent this is")
 	}
-	config, longest, closeState, err := a.service(policy)
+	config, everyone, longest, closeAll, err := a.service(policy, []string{name})
 	if err != nil {
 		return err
 	}
-	defer closeState()
+	defer closeAll()
 	config.User = name
+	if everyone != nil {
+		config.Backend, config.Account = everyone.For(name), "user:"+name
+	}
 	// Go ends a program that writes to a standard output nobody reads, at once and without
 	// a word: calls under way would be cut off between a write and its audit entry. Ignored,
 	// the write fails instead, and Serve lets them finish.

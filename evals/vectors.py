@@ -23,6 +23,7 @@ from typing import Any
 from mcp import Client
 from mcp.types import TextContent
 
+from evals import servicenow_vectors
 from ticketmcp.adapters.fake_backend import FakeBackend
 from ticketmcp.adapters.state_sqlite import SqliteState
 from ticketmcp.cli import load_policy
@@ -336,6 +337,7 @@ def build() -> dict[str, Any]:
         "sanitize": _sanitizers(),
         "risk": _risk(),
         "tool_arguments": asyncio.run(_tool_arguments()),
+        "servicenow": servicenow_vectors.build(),
         "unicode": _unicode(),
     }
 

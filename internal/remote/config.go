@@ -15,6 +15,7 @@ import (
 	"strings"
 
 	"github.com/NandoSerrano85/permission-aware-MCP-server/internal/domain"
+	"github.com/NandoSerrano85/permission-aware-MCP-server/internal/ports"
 )
 
 // The scopes a token needs: ReadScope for every request, WriteScope for the write tool too.
@@ -44,6 +45,9 @@ type Config struct {
 	JWKSURL        string
 	Algorithms     []string // RS256 and ES256 when empty
 	AllowedOrigins []string
+	// BackendFor, when set, is the ticketing system as each user's own account there. Each
+	// user is then held to their own rate limits by the ticketing system.
+	BackendFor func(user string) ports.TicketBackend
 }
 
 // ConfigError is a configuration that would not be safe to run.

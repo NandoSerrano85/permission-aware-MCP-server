@@ -78,7 +78,7 @@ go-check: setup go-build
 	$(GO) test ./...
 	$(PY) -m evals run --server "$(GO_TEST_SERVER)" --out results/eval/go.jsonl --summary results/eval/go.md
 	$(PY) -m evals gate --candidate results/eval/go.jsonl
-	TICKET_MCP_TEST_GO_SERVER="$(GO_TEST_SERVER)" $(BIN)/pytest -q tests/test_go_port.py tests/test_go_protocol.py tests/test_go_remote.py
+	TICKET_MCP_TEST_GO_SERVER="$(GO_TEST_SERVER)" $(BIN)/pytest -rs tests/test_go_port.py tests/test_go_protocol.py tests/test_go_remote.py tests/test_go_servicenow.py
 
 ## Each Go fuzz target in turn, FUZZTIME apiece.
 go-fuzz:

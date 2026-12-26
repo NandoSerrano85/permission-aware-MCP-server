@@ -235,11 +235,19 @@ func number(n json.Number) string {
 //
 // It also reads NaN, Infinity and -Infinity, which are not JSON but which Python accepts:
 // NaN as a float64, the only one returned, and the infinities as numbers out of range.
-func Decode(data []byte) (any, error) {
+func Decode(data []byte) (any, error) { return decode(data, nil) }
+
+// DecodeWithin is Decode for data that is trusted less than its length: it gives up with
+// ErrTooMany at more than most values. A value costs memory far beyond the bytes it is
+// written in, so that a list of a million zeros is two megabytes to receive and a
+// hundred to hold. A member of an object is one value and so is each item of a list.
+func DecodeWithin(data []byte, most int) (any, error) { return decode(data, &most) }
+
+func decode(data []byte, left *int) (any, error) {
 	data, nan := constants(data)
 	decoder := json.NewDecoder(bytes.NewReader(data))
 	decoder.UseNumber()
-	value, err := decodeValue(decoder, 0, nan)
+	value, err := decodeValue(decoder, 0, nan, left)
 	if err != nil {
 		return nil, err
 	}
@@ -263,6 +271,8 @@ const (
 var (
 	ErrTooBig      = errors.New("JSON nested too deeply, or a number too long")
 	ErrLongInteger = errors.New("JSON with a whole number that is too long")
+	// ErrTooMany reports more values than DecodeWithin was told to read.
+	ErrTooMany = errors.New("JSON with too many values")
 )
 
 func checkLength(number []byte) error {
@@ -276,9 +286,16 @@ func checkLength(number []byte) error {
 	return nil
 }
 
-func decodeValue(decoder *json.Decoder, depth int, nan json.Number) (any, error) {
+// left is how many more values may be read, or nil for any number.
+func decodeValue(decoder *json.Decoder, depth int, nan json.Number, left *int) (any, error) {
 	if depth > maxDepth {
 		return nil, ErrTooBig
+	}
+	if left != nil {
+		if *left <= 0 {
+			return nil, ErrTooMany
+		}
+		*left--
 	}
 	token, err := decoder.Token()
 	if err != nil {
@@ -303,7 +320,7 @@ func decodeValue(decoder *json.Decoder, depth int, nan json.Number) (any, error)
 			if err != nil {
 				return nil, err
 			}
-			value, err := decodeValue(decoder, depth+1, nan)
+			value, err := decodeValue(decoder, depth+1, nan, left)
 			if err != nil {
 				return nil, err
 			}
@@ -320,7 +337,7 @@ func decodeValue(decoder *json.Decoder, depth int, nan json.Number) (any, error)
 	case '[':
 		list := []any{}
 		for decoder.More() {
-			value, err := decodeValue(decoder, depth+1, nan)
+			value, err := decodeValue(decoder, depth+1, nan, left)
 			if err != nil {
 				return nil, err
 			}
