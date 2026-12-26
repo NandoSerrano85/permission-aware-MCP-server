@@ -343,12 +343,13 @@ func (b *Backend) SearchKnowledge(text string, limit int) ([]domain.Article, err
 	return read, nil
 }
 
-// isID reports whether text can be a record's sys_id: letters and digits, as ServiceNow
-// makes them. An id came from ServiceNow, not from a request; it goes into a path and a
-// query all the same, where any other character could mean something.
+// isID reports whether text can be a record's sys_id. ServiceNow makes one of 32 letters
+// and digits; an admin who sets one by hand, on an import, may write another, so a hyphen
+// and an underscore pass too. An id came from ServiceNow, not from a request; it goes into
+// a path and a query all the same, where any other character could mean something.
 func isID(text string) bool {
 	for _, r := range text {
-		if !('0' <= r && r <= '9' || 'a' <= r && r <= 'z' || 'A' <= r && r <= 'Z') {
+		if !('0' <= r && r <= '9' || 'a' <= r && r <= 'z' || 'A' <= r && r <= 'Z' || r == '-' || r == '_') {
 			return false
 		}
 	}

@@ -450,7 +450,7 @@ func TestATicketWhoseIdIsNotOneIsNeitherWrittenNorReadBack(t *testing.T) {
 	backend, note := shared(t, stand), "n"
 	for _, id := range []string{
 		"abc/../../sys_user/1", "abc?sysparm_fields=x", "abc#x", "a b", "a%2Fb", "..", "", "abc^ORsys_idISNOTEMPTY",
-		"abc=1", "abc&x=1", "abc\n", "abc-1", "abc.1", "abc:1", "javascript:gs.nil()", "é",
+		"abc=1", "abc&x=1", "abc\n", "abc.1", "abc:1", "javascript:gs.nil()", "é",
 	} {
 		_, err := backend.UpdateTicket(domain.Ticket{SysID: id}, domain.Change{WorkNote: &note})
 		refused(t, err, "ticketing system returned an unexpected response")
@@ -462,6 +462,16 @@ func TestATicketWhoseIdIsNotOneIsNeitherWrittenNorReadBack(t *testing.T) {
 		t.Fatal(err)
 	}
 	equal(t, stand.sent()[0].raw, "/api/now/table/incident/0a1B2c")
+	// One an admin wrote by hand is still an id, and is sent as it reads.
+	const byHand = "imported_2024-0001"
+	if _, err := backend.UpdateTicket(domain.Ticket{SysID: byHand}, domain.Change{WorkNote: &note}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := backend.ReadBack(domain.Ticket{SysID: byHand}, "chg_1"); err != nil {
+		t.Fatal(err)
+	}
+	equal(t, stand.sent()[1].raw, "/api/now/table/incident/"+byHand)
+	equal(t, stand.sent()[2].Query["sysparm_query"], "sys_id="+byHand)
 }
 
 func TestAFailureToReachTheInstanceNamesNoAddressAndNoCredential(t *testing.T) {
