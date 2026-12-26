@@ -32,3 +32,27 @@ func TestFloatsAreWrittenAsPythonWritesThem(t *testing.T) {
 		}
 	}
 }
+
+func TestDecodeWithinStopsAtTheNumberOfValuesItIsGiven(t *testing.T) {
+	// The values of each: itself, then every member's and every item's.
+	for text, values := range map[string]int{
+		`0`: 1, `"a"`: 1, `null`: 1, `[]`: 1, `{}`: 1, `[1,2,3]`: 4, `{"a":1,"b":[true,{}]}`: 5,
+		`[[[[]]]]`: 4, `{"a":1,"a":2,"a":3}`: 4, // one member in the end, read three times
+	} {
+		if _, err := DecodeWithin([]byte(text), values); err != nil {
+			t.Errorf("%s within %d: %v", text, values, err)
+		}
+		if _, err := DecodeWithin([]byte(text), values-1); err != ErrTooMany {
+			t.Errorf("%s within %d: %v", text, values-1, err)
+		}
+		whole, err := Decode([]byte(text))
+		within, _ := DecodeWithin([]byte(text), values)
+		if err != nil || Result.Encode(whole) != Result.Encode(within) {
+			t.Errorf("%s reads differently within a limit", text)
+		}
+	}
+	// What was wrong with it before the limit is still what is said of it.
+	if _, err := DecodeWithin([]byte(`[1,2`), 10); err == nil || err == ErrTooMany {
+		t.Error(err)
+	}
+}

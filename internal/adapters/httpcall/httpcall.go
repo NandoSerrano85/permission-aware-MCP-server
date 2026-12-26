@@ -32,12 +32,19 @@ const (
 	// Unexpected is said of an answer in a shape the adapter did not expect.
 	Unexpected = ports.BackendError("ticketing system returned an unexpected response")
 
+	// LongestAnswer is the longest answer read, unless a call names a shorter one. A page
+	// of tickets is a few thousand bytes, and an answer of megabytes is more than a client
+	// could use. Reading and decoding an answer takes about four times its length in
+	// memory, for as long as the call lasts.
+	LongestAnswer = 8 << 20
+	// The most values decoded from one answer. A page is at most twenty records; were
+	// every field of a record sent, each as a reference, that is a few thousand values.
+	mostValues = 100_000
+
 	// Each step of a call may take this long, as in the Python server.
 	stepWithin = 15 * time.Second
 	// And a whole call this long, however slowly its answer comes.
 	callWithin = time.Minute
-	// The longest answer read. A page of tickets is a few thousand bytes.
-	longestAnswer = 32 << 20
 )
 
 // NewClient makes the client of one ticketing system. It follows no redirect: a request
@@ -70,19 +77,28 @@ type Answer struct {
 	Body   []byte
 }
 
-// Do sends a request and reads the whole answer. Its error says only what kind of failure
-// it was: the cause may hold the address, and is not passed on.
-func Do(client *http.Client, request *http.Request) (Answer, error) {
+// JSON is the answer's body as JSON. A body of more values than any page holds is refused
+// before they are all held: see domain.DecodeWithin.
+func (a Answer) JSON() (any, error) { return domain.DecodeWithin(a.Body, mostValues) }
+
+// Do sends a request and reads the whole answer, of at most longest bytes. An answer that
+// says it is longer is not read at all, and one that turns out longer is read no further:
+// both are Unexpected. Any other error says only what kind of failure it was: the cause
+// may hold the address, and is not passed on.
+func Do(client *http.Client, request *http.Request, longest int) (Answer, error) {
 	response, err := client.Do(request)
 	if err != nil {
 		return Answer{}, unreachable(err)
 	}
 	defer func() { _ = response.Body.Close() }()
-	body, err := io.ReadAll(io.LimitReader(response.Body, longestAnswer+1))
+	if response.ContentLength > int64(longest) {
+		return Answer{}, Unexpected
+	}
+	body, err := io.ReadAll(io.LimitReader(response.Body, int64(longest)+1))
 	if err != nil {
 		return Answer{}, unreachable(err)
 	}
-	if len(body) > longestAnswer {
+	if len(body) > longest {
 		return Answer{}, Unexpected
 	}
 	return Answer{response.StatusCode, response.Header, body}, nil

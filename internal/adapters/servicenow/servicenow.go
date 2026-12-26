@@ -3,8 +3,8 @@
 // It is built from the Table API reference: GET /api/now/table/{table} with sysparm_query,
 // sysparm_fields, sysparm_limit and sysparm_display_value, and PATCH
 // /api/now/table/{table}/{sys_id}. It is tested against a stand-in transport, not a live
-// instance, and sends what the Python server's adapter sends: evals/servicenow.json holds
-// the requests of both.
+// instance, and sends what the Python server's adapter sends: evals/vectors.json holds the
+// requests of both.
 //
 // Credentials are passed in by the caller, which reads them from the environment. They are
 // in no log line, no error and nothing a value of this package prints as.
@@ -134,7 +134,7 @@ func (b *Backend) call(method, path string, query url.Values, body []byte) (any,
 		if err != nil {
 			return httpcall.Answer{}, "", err
 		}
-		answer, err := httpcall.Do(b.client, request)
+		answer, err := httpcall.Do(b.client, request, httpcall.LongestAnswer)
 		return answer, used, err
 	}
 	answer, used, err := send("")
@@ -148,7 +148,7 @@ func (b *Backend) call(method, path string, query url.Values, body []byte) (any,
 	if err := httpcall.Refused(answer, b.clock()); err != nil {
 		return nil, err
 	}
-	decoded, err := domain.Decode(answer.Body)
+	decoded, err := answer.JSON()
 	object, isObject := decoded.(domain.Object)
 	if err != nil || !isObject {
 		return nil, httpcall.Unexpected

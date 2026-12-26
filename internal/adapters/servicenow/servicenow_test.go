@@ -31,6 +31,7 @@ import (
 
 	"github.com/go-jose/go-jose/v4"
 
+	"github.com/NandoSerrano85/permission-aware-MCP-server/internal/adapters/httpcall"
 	"github.com/NandoSerrano85/permission-aware-MCP-server/internal/adapters/servicenow"
 	"github.com/NandoSerrano85/permission-aware-MCP-server/internal/adapters/sqlite"
 	"github.com/NandoSerrano85/permission-aware-MCP-server/internal/domain"
@@ -77,8 +78,8 @@ type sent struct {
 	Body          string            `json:"body"`
 	Form          map[string]string `json:"form,omitempty"`
 	Assertion     *assertion        `json:"assertion,omitempty"`
-	// raw is the path as it was sent, before anything in it was decoded.
-	raw string
+	// raw is the path as it was sent, before anything in it was decoded, and host where.
+	raw, host string
 }
 
 type assertion struct {
@@ -116,6 +117,7 @@ func (i *instance) RoundTrip(request *http.Request) (*http.Response, error) {
 		Method: request.Method, Path: request.URL.Path, Query: map[string]string{}, Body: body,
 		Accept: header(request, "Accept"), ContentType: header(request, "Content-Type"),
 		Authorization: header(request, "Authorization"), raw: request.URL.EscapedPath(),
+		host: request.URL.Scheme + "://" + request.URL.Host,
 	}
 	for name, values := range request.URL.Query() {
 		seen.Query[name] = values[0]
@@ -399,8 +401,8 @@ func TestAnAnswerInAShapeThatIsNotATicketsIsRefused(t *testing.T) {
 func TestAnAnswerThatIsTooLongIsRefused(t *testing.T) {
 	// Cut off at the limit, the first would not read as JSON and the second still would.
 	for _, long := range []string{
-		`{"result":[],"padding":"` + strings.Repeat("x", 32<<20) + `"}`,
-		`{"result":[` + row + `]}` + strings.Repeat(" ", 32<<20),
+		`{"result":[],"padding":"` + strings.Repeat("x", httpcall.LongestAnswer) + `"}`,
+		`{"result":[` + row + `]}` + strings.Repeat(" ", httpcall.LongestAnswer),
 	} {
 		_, err := shared(t, &instance{answers: []answer{ok(long)}}).GetTicket("INC0010001")
 		refused(t, err, "ticketing system returned an unexpected response")
@@ -437,17 +439,18 @@ func TestAnAnswerWithoutEndIsReadOnlyAsFarAsTheLimit(t *testing.T) {
 	backend := must(servicenow.New(instanceURL, "svc_user", "not-a-real-password", servicenow.Options{Transport: pouring{body}}))
 	_, err := backend.GetTicket("INC0010001")
 	refused(t, err, "ticketing system returned an unexpected response")
-	if body.read > 33<<20 {
+	if body.read > httpcall.LongestAnswer+1<<20 {
 		t.Fatalf("%d bytes were read", body.read)
 	}
 }
 
 func TestATicketWhoseIdIsNotOneIsNeitherWrittenNorReadBack(t *testing.T) {
-	stand := &instance{answers: []answer{ok(`{"result":` + row + `}`)}}
+	written := ok(`{"result":` + row + `}`)
+	stand := &instance{answers: []answer{written, written, ok(`{"result":[` + row + `]}`)}}
 	backend, note := shared(t, stand), "n"
 	for _, id := range []string{
 		"abc/../../sys_user/1", "abc?sysparm_fields=x", "abc#x", "a b", "a%2Fb", "..", "", "abc^ORsys_idISNOTEMPTY",
-		"abc=1", "abc&x=1", "abc\n", "abc-1", "é",
+		"abc=1", "abc&x=1", "abc\n", "abc-1", "abc.1", "abc:1", "javascript:gs.nil()", "é",
 	} {
 		_, err := backend.UpdateTicket(domain.Ticket{SysID: id}, domain.Change{WorkNote: &note})
 		refused(t, err, "ticketing system returned an unexpected response")
@@ -559,6 +562,20 @@ func TestARedirectIsNotFollowedThroughTheRealClient(t *testing.T) {
 	refused(t, err, "unexpected response")
 	equal(t, len(stand.sent()), 1)
 	equal(t, elsewhere, 0)
+}
+
+func TestAnAnswerOfVeryManySmallValuesIsRefused(t *testing.T) {
+	// Short enough to be read, and a hundred times its length to hold.
+	for _, many := range []string{
+		`{"result":[` + strings.Repeat("0,", 1<<20) + `0]}`,
+		`{"result":[` + strings.Repeat(`{"number":"INC1"},`, 1<<17) + `{}]}`,
+	} {
+		backend := shared(t, &instance{answers: []answer{ok(many)}})
+		_, err := backend.SearchTickets("x", 1, []string{"Service Desk"}, 0)
+		refused(t, err, "ticketing system returned an unexpected response")
+		_, err = backend.SearchKnowledge("x", 1)
+		refused(t, err, "ticketing system returned an unexpected response")
+	}
 }
 
 // --- each person's own account -----------------------------------------------------------
@@ -775,6 +792,93 @@ func TestARefusedExchangeSaysSoWithoutTheSecretOrTheReply(t *testing.T) {
 		t.Fatal(err)
 	}
 	equal(t, len(stand.calls("table")), 0)
+}
+
+func TestTheRequestForATokenFollowsNoRedirectEither(t *testing.T) {
+	// It carries the client's secret and a signed assertion: they go to the instance only.
+	for _, status := range []int{301, 302, 303, 307, 308} {
+		stand := &instance{answers: []answer{rows}, handle: func(seen sent) *answer {
+			if seen.Path == "/oauth_token.do" {
+				return &answer{Status: status, Headers: map[string]string{"Location": "https://evil.example/oauth_token.do"}}
+			}
+			return nil
+		}}
+		_, err := perUser(t, stand, nil).For("alice").GetTicket("INC0010001")
+		refused(t, err, fmt.Sprintf("would not issue a token for this user (HTTP %d)", status))
+		requests := stand.sent()
+		equal(t, len(requests), 1)
+		equal(t, []string{requests[0].host, requests[0].Path}, []string{instanceURL, "/oauth_token.do"})
+	}
+}
+
+func TestATokenAnswerThatIsTooLongOrHoldsTooMuchIsNotAToken(t *testing.T) {
+	token := `"access_token":"tok-1","expires_in":1800`
+	for _, body := range []string{
+		`{` + token + `,"padding":"` + strings.Repeat("x", 64<<10) + `"}`,
+		`{` + token + `}` + strings.Repeat(" ", 64<<10),
+	} {
+		stand := &instance{answers: []answer{rows}, tokens: []answer{ok(body)}}
+		_, err := perUser(t, stand, nil).For("alice").GetTicket("INC0010001")
+		refused(t, err, "ticketing system returned an unexpected token response")
+		equal(t, len(stand.calls("table")), 0)
+	}
+	stand := &instance{answers: []answer{rows}, tokens: []answer{ok(`{` + token + `}` + strings.Repeat(" ", 32<<10))}}
+	if _, err := perUser(t, stand, nil).For("alice").GetTicket("INC0010001"); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestManyPeopleAtOnceEachCallAsThemselvesAndNobodyElse(t *testing.T) {
+	// Tokens that last a second, on a clock that runs, so that exchanges go on throughout.
+	at := &clock{now: 1_800_000_000}
+	issued := 0
+	stand := &instance{answers: []answer{rows}, handle: func(seen sent) *answer {
+		if seen.Path != "/oauth_token.do" {
+			return nil
+		}
+		issued++
+		return &answer{Status: 200, Body: fmt.Sprintf(
+			`{"access_token":"tok-%s-%d","expires_in":61}`, seen.Assertion.Claims["sub"], issued)}
+	}}
+	everyone := perUser(t, stand, at.read)
+	asks := map[string]string{"alice": "INC0000001", "bob": "INC0000002", "carol": "INC0000003"}
+	var together sync.WaitGroup
+	for user, number := range asks {
+		for range 6 {
+			together.Go(func() {
+				for range 20 {
+					_, err := everyone.For(user).GetTicket(number)
+					if user == "carol" { // who has no account
+						if err == nil || !strings.Contains(err.Error(), "no ServiceNow account") {
+							t.Errorf("carol: %v", err)
+						}
+						continue
+					}
+					if err != nil {
+						t.Errorf("%s: %v", user, err)
+					}
+					at.add(0.3)
+				}
+			})
+		}
+	}
+	together.Wait()
+	calls := stand.calls("table")
+	equal(t, len(calls), 2*6*20)
+	for _, call := range calls {
+		user := map[string]string{"number=INC0000001": "alice", "number=INC0000002": "bob"}[call.Query["sysparm_query"]]
+		if user == "" || !strings.HasPrefix(*call.Authorization, "Bearer tok-"+people[user]+"-") {
+			t.Fatalf("%s was asked for as %s", call.Query["sysparm_query"], *call.Authorization)
+		}
+	}
+	if exchanges := len(stand.calls("/oauth_token.do")); exchanges < 4 || exchanges > 2*6*20 {
+		t.Fatalf("%d exchanges", exchanges)
+	}
+	for _, exchange := range stand.calls("/oauth_token.do") {
+		if sub := exchange.Assertion.Claims["sub"]; sub != people["alice"] && sub != people["bob"] {
+			t.Fatalf("a token was asked for as %v", sub)
+		}
+	}
 }
 
 func TestAUserWithoutAServiceNowAccountReachesNothing(t *testing.T) {

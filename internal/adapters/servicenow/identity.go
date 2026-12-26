@@ -22,6 +22,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"encoding/pem"
+	"errors"
 	"io"
 	"math"
 	"net/http"
@@ -47,6 +48,8 @@ const (
 	tokenPath    = "/oauth_token.do"
 	// The longest key file read. A 16384-bit RSA key in PEM is under 13,000 bytes.
 	longestKeyFile = 64 << 10
+	// The longest answer read from the token endpoint. One is a few hundred bytes.
+	longestToken = 64 << 10
 )
 
 const unexpectedToken = ports.BackendError("ticketing system returned an unexpected token response")
@@ -179,7 +182,10 @@ func (p *person) exchange() error {
 		return err
 	}
 	request.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-	answer, err := httpcall.Do(p.http, request)
+	answer, err := httpcall.Do(p.http, request, longestToken)
+	if errors.Is(err, httpcall.Unexpected) { // too long to be a token
+		return unexpectedToken
+	}
 	if err != nil {
 		return err
 	}
@@ -188,7 +194,7 @@ func (p *person) exchange() error {
 		return ports.BackendError("ticketing system would not issue a token for this user (HTTP " +
 			strconv.Itoa(answer.Status) + "); check the user mapping and the OAuth client")
 	}
-	decoded, err := domain.Decode(answer.Body)
+	decoded, err := answer.JSON()
 	body, isObject := decoded.(domain.Object)
 	if err != nil || !isObject {
 		return unexpectedToken
