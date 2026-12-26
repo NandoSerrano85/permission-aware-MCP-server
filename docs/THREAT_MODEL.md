@@ -187,6 +187,23 @@ and `ask_person` are written at once. The list is fixed in code
 | I | Issue text carries characters a person cannot see | Text is returned cleaned and labelled as data, as ticket text is (C06, C34) |
 | D | An agent floods an issue with comments or questions | The same per-user and all-users rate limits as every tool; lengths are limited here and again at the tracker (C34) |
 
+*Claims that end, and what GitHub reports.* These are the tracker's rules, not this
+server's: no tool, argument or setting here changed for them, and the tier above is the
+same list. They are written down here because they change what an agent can bring about,
+and because this server's tool descriptions now tell the agent of them. Each is proven in
+the tracker's repository, by the tests named.
+
+| | Threat | Answer |
+|---|---|---|
+| D | An agent stops mid-task and its issue stays held for good | A claim lasts 30 minutes from the agent's last request and is then ended by the tracker; the issue returns to Ready with its comments. Proven with two agents through this server, the first one killed (`mcp_test.go`, phase 3 gate) |
+| E | An agent holds an issue for ever, or text in an issue tells it to | Only that agent's own requests renew its claim, it holds one issue, and a person takes it back at once. Holding an issue gives the five routine actions on it and nothing more |
+| E | An agent renews another agent's claim, or keeps its own alive while a person's answer is pending | Renewal is tied to the agent named on the request. A paused claim neither runs nor renews; the answer starts 30 minutes again (`agents_test.go`) |
+| E | An agent finishes work nobody reviewed, by merging its own pull request | **Not answered here or in the tracker.** A merge moves the linked issue to Done with no approver on record, by design: merging stays in GitHub, and the repository's branch rules decide who may. The tracker records the merge as GitHub's, with the login that merged, and can see nothing else. Until those rules require a person's review and bind the agents' GitHub account, this is the one way an agent closes an issue without a person |
+| S | Someone forges a delivery from GitHub | Each workspace's deliveries carry an HMAC-SHA256 of the body under a secret of that workspace's own, compared in constant time; without it, or with no secret configured, the address refuses everyone. A secret for one workspace signs nothing for another (`github_test.go`) |
+| T | A delivery is sent twice, or an old one again later | Its id is recorded in the transaction that acts on it, and a delivery that says what is already so writes nothing. Phase 3 gate (`github_test.go`). GitHub signs the body and not the id, so a captured delivery sent under a new id can repeat an ordinary move and cannot undo a merge |
+| E | Text in a pull request's title, branch or description, written by whoever opened it, steers the tracker or reaches an agent or a person | It is searched for issue keys and dropped: nothing of it is stored or shown. A pull request links one issue, of a project linked to its repository, and never from a fork. The database refuses any write in a delivery's transaction but a status, a holder and a pull request (`github_test.go`, `rls_test.go`) |
+| E | A delivery for one workspace changes another | The workspace is in the address and picks the secret; the transaction is confined by row-level security like any other (`github_test.go`) |
+
 *Self-applying approvals.* `propose_change` stores one exact change. A person approves or
 rejects it through the approval API; on approval the server has the tracker write it.
 
