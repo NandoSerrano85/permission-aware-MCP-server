@@ -551,6 +551,8 @@ evidence = [
   "internal/adapters/zendesk/zendesk_more_test.go::TestTheSecretIsSentOnlyToAskForAToken",
   "internal/adapters/zendesk/zendesk_more_test.go::TestTheRequestForATokenFollowsNoRedirectEither",
   "internal/adapters/zendesk/zendesk_more_test.go::TestCallsRefusedAtTheSameTimeFetchOneNewToken",
+  "internal/cli/shared_test.go::TestAtStartupASiteInPassingTroubleIsAskedAgain",
+  "internal/cli/realstack_test.go::TestNoFailureOfTheRealHTTPStackNamesTheSiteOrTheAccount",
 ]
 
 [[control]]
