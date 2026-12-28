@@ -104,6 +104,8 @@ ignore = ["S101"]
 "tests/*" = ["S105", "S106", "S108", "S603", "S607", "S608"]
 # Seeded generators make the benchmark data repeatable; nothing here is a secret.
 "evals/*" = ["S311"]
+# These give made-up accounts and page tokens to an adapter that talks to a stand-in.
+"evals/*_vectors.py" = ["S105", "S106", "S311"]
 
 [tool.mypy]
 strict = true
