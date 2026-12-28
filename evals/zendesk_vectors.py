@@ -12,7 +12,8 @@ from evals.adapter_vectors import answer, call, refusal, run, too_fast
 from ticketmcp.adapters.zendesk import ZendeskBackend, article_text
 
 URL = "https://example.zendesk.com"
-TOKEN = "not-a-real-token"
+# Made up, for an account that does not exist: the adapter talks to a stand-in.
+TOKEN = "not-a-real-token"  # noqa: S105
 CLIENT = {"client_id": "client-0001", "client_secret": "not-a-real-secret", "token": ""}
 NOTE = (
     'Asked <b>the user</b> to rejoin Wi-Fi & "wait".\n'

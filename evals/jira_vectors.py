@@ -50,12 +50,12 @@ TICKET = {
 }
 
 
-def page(*issues: Any, token: Any = None, last: Any = None) -> dict[str, Any]:
+def page(*issues: Any, cursor: Any = None, last: Any = None) -> dict[str, Any]:
     body: dict[str, Any] = {"issues": list(issues)}
     if last is not None:
         body["isLast"] = last
-    if token is not None:
-        body["nextPageToken"] = token
+    if cursor is not None:
+        body["nextPageToken"] = cursor
     return answer(200, body)
 
 
@@ -166,7 +166,7 @@ CASES: list[tuple[str, dict[str, str], list[dict[str, Any]], list[dict[str, Any]
         {},
         [search("printer", 2, ["ITS"], 1)],
         [
-            page(issue("ITS-1"), issue("ITS-2"), token="t-1"),
+            page(issue("ITS-1"), issue("ITS-2"), cursor="t-1"),
             page(issue("ITS-3"), last=True),
         ],
     ),
@@ -174,37 +174,37 @@ CASES: list[tuple[str, dict[str, str], list[dict[str, Any]], list[dict[str, Any]
         "a page that says it is the last ends the search",
         {},
         [search("printer", 3, ["ITS"])],
-        [page(issue("ITS-1"), token="t-1", last=True)],
+        [page(issue("ITS-1"), cursor="t-1", last=True)],
     ),
     (
         "an empty page ends the search",
         {},
         [search("printer", 3, ["ITS"])],
-        [page(issue("ITS-1"), token="t-1", last=False), page(token="t-2")],
+        [page(issue("ITS-1"), cursor="t-1", last=False), page(cursor="t-2")],
     ),
     (
         "a token that is a number",
         {},
         [search("printer", 2, ["ITS"])],
-        [page(issue("ITS-1"), token=7), page(issue("ITS-2"))],
+        [page(issue("ITS-1"), cursor=7), page(issue("ITS-2"))],
     ),
     (
         "more than was asked for is cut",
         {},
         [search("printer", 1, ["ITS"], 1)],
-        [page(issue("ITS-1"), issue("ITS-2"), issue("ITS-3"), token="t-1")],
+        [page(issue("ITS-1"), issue("ITS-2"), issue("ITS-3"), cursor="t-1")],
     ),
     (
         "the last of the thousand",
         {},
         [search("printer", 20, ["ITS"], 995)],
-        [page(*(issue(f"ITS-{n}") for n in range(1, 101)), token="t"), page(last=True)],
+        [page(*(issue(f"ITS-{n}") for n in range(1, 101)), cursor="t"), page(last=True)],
     ),
     (
         "too many short pages",
         {},
         [search("printer", 20, ["ITS"], 900)],
-        [page(issue("ITS-1"), token="t")],
+        [page(issue("ITS-1"), cursor="t")],
     ),
     (
         "fields of other kinds",
