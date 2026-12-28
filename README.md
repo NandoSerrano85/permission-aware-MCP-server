@@ -767,11 +767,11 @@ server.
 
 It has the four tools over stdio and in remote mode (`serve --http`), SQLite and
 PostgreSQL state, the sample tickets, ServiceNow (with one shared account, or as each
-person with `SERVICENOW_AUTH=per-user`), and the commands `approve`, `mode`,
-`state migrate`, `tools`, `audit show` and `audit verify`.
+person with `SERVICENOW_AUTH=per-user`), Jira Service Management and Zendesk, and the
+commands `approve`, `mode`, `state migrate`, `tools`, `audit show` and `audit verify`.
 
 It does not have these yet: the approval page and console, Slack, approval by push
-(CIBA), tenants, Cedar, tracing, signed checkpoints, and Jira and Zendesk.
+(CIBA), tenants, Cedar, tracing and signed checkpoints.
 This is on purpose, one part at a time. A setting for a part it lacks stops it at startup
 with an error that names the setting. It never starts and ignores one, because that would
 leave off a protection its operator asked for. A test checks every setting the Python
@@ -813,6 +813,51 @@ try on a sandbox before relying on it. It differs in these ways:
   only to one whose `sys_id` is letters, digits, hyphens and underscores. ServiceNow
   makes them of 32 letters and digits; one set by hand with another character in it is
   refused before anything is written.
+
+Its Jira and Zendesk backends are held to the Python server's in the same way: the same
+settings, the same requests, the same check of the scope file against the site at
+startup, and the same words when it does not start. The limits above on time, on an
+answer's length and on redirects apply to them too.
+
+**They have not been run against a real site.** Their tests replay what the Python server
+sends and what a stand-in answers, so they show that the two servers agree, not that Jira
+or Zendesk agrees with either. The requests and the answers they expect were also checked
+against each vendor's published reference, which found nothing to change and left some
+things the references do not say. Run
+[docs/JIRA_ZENDESK_SANDBOX_CHECKLIST.md](docs/JIRA_ZENDESK_SANDBOX_CHECKLIST.md) on a
+test site before pointing either backend at a site that matters.
+
+The check at startup asks little of the site. For Jira it is one request for each project
+the scope file names, one more for each of those that is a service desk, and one for the
+priorities if a risk rule names any. For Zendesk it is one request for each hundred groups
+the account has, and one for a token if it signs in as an OAuth client. A site in passing
+trouble is asked again: when it cannot be reached, answers HTTP 5xx or says to slow down,
+the server waits and asks again, up to three times in the whole check, after half a
+second, one second and two, or after as long as the site says if that is longer. It waits
+30 seconds in all at most. It does not ask again when the site took the whole time allowed
+to answer, or when asking again would not help: an account that is refused, a redirect, an
+answer in the wrong shape. Then it stops with the same words as the Python server, which
+asks once. Under a supervisor that restarts it, set a delay between restarts. After
+startup no call is ever made twice on a failure, so that no change is written twice.
+
+They differ from the Python server in these ways:
+
+- An id that Jira or Zendesk sends is checked before it goes into a request's path. A
+  Jira issue id must be letters, digits, hyphens and underscores, and a Zendesk ticket id
+  a whole number of at most twelve digits. Anything else is refused as an unexpected
+  response before a request is made.
+- A Zendesk ticket's or group's id must be a whole number in the answer. An id sent as
+  text, or with a decimal point, is an unexpected response.
+- A list or a record where text is expected is an unexpected response. The Python server
+  writes it out.
+- A Zendesk article with `<script/>` or `<style/>`, the tag written as its own end, has
+  what follows it left out, as a browser would. The two read badly formed HTML
+  differently in other small ways. Neither keeps a script's or a style sheet's text.
+- A site address is read as the Python server reads it: white space before it is dropped,
+  and a line end after it, such as the one a secret file ends with. A space after it is
+  refused by both. This server also refuses a host that is not a host name, with a space,
+  a backslash or a `%` in it.
+- The check at startup asks a site in passing trouble again, as described above.
 
 It logs one line for each request: method, path, status, user, time taken and the
 client's address. It never logs a header or a query, so never a token. The user is a name

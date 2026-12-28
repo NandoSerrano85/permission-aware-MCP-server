@@ -18,6 +18,20 @@ change what tools return.
   again. Pausing the server stops approvals too. A state store is a tracker server's or a
   ticket server's, never both: the Go server refuses to start on the other kind's.
 
+- Go server: `TICKET_MCP_BACKEND=jira` and `zendesk`, with the Python server's settings
+  (`JIRA_SITE_URL`, `JIRA_EMAIL`, `JIRA_API_TOKEN`, `JIRA_CLOUD_ID`, `JIRA_TRANSITIONS`;
+  `ZENDESK_URL` and either `ZENDESK_OAUTH_TOKEN` or `ZENDESK_CLIENT_ID` with
+  `ZENDESK_CLIENT_SECRET`). At startup it asks the site about the projects, groups,
+  states and priorities the scope file names, and does not start if one is missing or the
+  site cannot be asked. It sends the requests the Python server sends: `evals/vectors.json`
+  holds 246 recorded cases and 41 startup checks, which the Go tests replay. A site in
+  passing trouble at startup (unreachable, HTTP 5xx, or asking to slow down) is asked
+  again up to three times, within 30 seconds in all; the Python server asks once. The
+  README lists this and where it is stricter than the Python server about what a site
+  answers. **Not run against a live site.** The requests were checked against each
+  vendor's published reference; run `docs/JIRA_ZENDESK_SANDBOX_CHECKLIST.md` on a test
+  site before using either backend on one that matters.
+
 ### Changed
 
 - Tracker tools: the descriptions of `claim_issue`, `submit_for_review` and `ask_person`,

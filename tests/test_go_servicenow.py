@@ -12,7 +12,6 @@ import subprocess
 from pathlib import Path
 
 import pytest
-from conftest import ROOT
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import ec, rsa
 from test_go_remote import COMMANDS, GO, ISSUER, PUBLIC_URL, WAIT_SECONDS, scopes
@@ -316,26 +315,3 @@ def test_the_go_server_does_not_start_without_the_whole_oauth_client(
         "error: SERVICENOW_CLIENT_ID, SERVICENOW_CLIENT_SECRET and SERVICENOW_JWT_KEY_ID "
         "must all be set\n"
     )
-
-
-@pytest.mark.parametrize("backend", ["jira", "zendesk"])
-def test_a_backend_the_go_server_lacks_is_refused_not_served_with_samples(
-    backend: str, tmp_path: Path
-) -> None:
-    done = subprocess.run(
-        [*COMMANDS["go"], "serve"],
-        env={
-            "TICKET_MCP_USER": "alice",
-            "TICKET_MCP_SCOPES": str(ROOT / "config/scopes.toml"),
-            "TICKET_MCP_STATE": str(tmp_path / "state.sqlite"),
-            "TICKET_MCP_BACKEND": backend,
-        },
-        stdin=subprocess.DEVNULL,
-        capture_output=True,
-        encoding="utf-8",
-        timeout=WAIT_SECONDS,
-        check=False,
-    )
-    assert done.returncode == 2
-    assert "no Jira or Zendesk backend yet" in done.stderr
-    assert not (tmp_path / "state.sqlite").exists()

@@ -23,8 +23,9 @@ from typing import Any
 from mcp import Client
 from mcp.types import TextContent
 
-from evals import servicenow_vectors
+from evals import fit_vectors, jira_vectors, servicenow_vectors, zendesk_vectors
 from ticketmcp.adapters.fake_backend import FakeBackend
+from ticketmcp.adapters.http import search_words, site_base
 from ticketmcp.adapters.state_sqlite import SqliteState
 from ticketmcp.cli import load_policy
 from ticketmcp.domain import sanitize
@@ -33,6 +34,7 @@ from ticketmcp.domain.audit import GENESIS, chain_hash, hash_arguments
 from ticketmcp.domain.cursors import handle_key, term_binding
 from ticketmcp.domain.models import Change, Ticket
 from ticketmcp.domain.risk import RiskRules, approvals_needed, classify
+from ticketmcp.ports import BackendError
 from ticketmcp.server import build_server
 from ticketmcp.service import TicketService
 
@@ -324,7 +326,102 @@ def _unicode() -> dict[str, Any]:
         "casefold": {
             str(ord(c)): [ord(f) for f in c.casefold()] for c in every if c.casefold() != c
         },
+        "lower": {str(ord(c)): [ord(f) for f in c.lower()] for c in every if c.lower() != c},
+        "upper": {str(ord(c)): [ord(f) for f in c.upper()] for c in every if c.upper() != c},
+        "search_word": which(lambda c: search_words(c) != ""),
     }
+
+
+# Text whose case depends on what is beside a letter, or that changes length.
+WORDS = (
+    "",
+    "Printer OFFLINE",
+    "\u0391\u03a3",
+    "\u0391\u03a3 \u0392\u03a3\u0391 \u03a3",
+    "\u03a3\u0391\u03a3.",
+    "A\u03a3\u0301 \u03a3\u0301B",
+    "\u0130STANBUL \u0131\u015f\u0131k",
+    "stra\u00dfe \u1e9e \ufb01ts-1 \u017fts-1 \u0149",
+    "\u01c5 \u01c4 \u01c6",
+    'x" OR group:13 status<solved "y_z',
+    "caf\u00e9_\u4e2d\u6587 \u2460\uff12 \u00bd \u0661\u0662 a\u0301b",
+    "{NOFORMAT} {\uff2eoformat \u212a",
+    "tab\tand\nline\u2028end",
+)
+
+
+def _words() -> list[dict[str, str]]:
+    return [
+        {"text": t, "lower": t.lower(), "upper": t.upper(), "search_words": search_words(t)}
+        for t in WORDS
+    ]
+
+
+# Addresses an operator might set for a site, good and bad. None is a real site.
+ADDRESSES = (
+    "https://example.atlassian.net",
+    "https://example.atlassian.net/",
+    "https://example.atlassian.net/jira/servicedesk?x=1#y",
+    "https://EXAMPLE.Atlassian.NET",
+    "https://example.atlassian.net:443",
+    "https://example.atlassian.net:8443/",
+    "https://a.b.example.atlassian.net",
+    " https://example.atlassian.net",
+    "\t\n https://example.atlassian.net",
+    "https://example.atlassian.net ",
+    "https://example.atlassian.net\n",
+    "https://example.atlassian.net\r\n",
+    "https://example.atlassian.net\t",
+    "https://example.atlassian.net\u00a0",
+    "\u00a0https://example.atlassian.net",
+    "https://exam\nple.atlassian.net",
+    "https://exam ple.atlassian.net",
+    "https://example.atlassian.net /x",
+    "https:// example.atlassian.net",
+    "HTTPS://example.atlassian.net",
+    "http://example.atlassian.net",
+    "example.atlassian.net",
+    "//example.atlassian.net",
+    "https:example.atlassian.net",
+    "https:///example.atlassian.net",
+    "https://.atlassian.net",
+    "https://atlassian.net",
+    "https://example.atlassian.net.",
+    "https://example.atlassian.net.evil.example.test",
+    "https://evil.example.test/example.atlassian.net",
+    "https://evil.example.test?x=.atlassian.net",
+    "https://evil.example.test#.atlassian.net",
+    "https://example.atlassian.net@evil.example.test",
+    "https://evil.example.test@example.atlassian.net",
+    "https://evil.example.test\\@example.atlassian.net",
+    "https://evil.example.test\\.atlassian.net",
+    "https://example.atlassian.net\\@evil.example.test",
+    "https://evil.example.test%2f.atlassian.net",
+    "https://evil.example.test%00.atlassian.net",
+    "https://evil.example.test\x00.atlassian.net",
+    "https://[::1].atlassian.net",
+    "https://[::1]",
+    "https://exampleatlassian.net",
+    "https://example.atlassian.net\uff0eevil.example.test",
+    "https://\u0435xample.atlassian.net",
+    "https://example.atlassian\u3002net",
+    "ftp://example.atlassian.net",
+    "",
+    " ",
+)
+
+
+def _site_bases() -> list[dict[str, Any]]:
+    """What ``site_base`` makes of each address, or None where it refuses."""
+    out: list[dict[str, Any]] = []
+    for address in ADDRESSES:
+        base: str | None
+        try:
+            base = site_base(address, (".atlassian.net",), "refused")
+        except (BackendError, ValueError):
+            base = None
+        out.append({"address": address, "base": base})
+    return out
 
 
 def build() -> dict[str, Any]:
@@ -338,6 +435,11 @@ def build() -> dict[str, Any]:
         "risk": _risk(),
         "tool_arguments": asyncio.run(_tool_arguments()),
         "servicenow": servicenow_vectors.build(),
+        "jira": jira_vectors.build(),
+        "zendesk": zendesk_vectors.build(),
+        **fit_vectors.build(),
+        "words": _words(),
+        "site_base": _site_bases(),
         "unicode": _unicode(),
     }
 

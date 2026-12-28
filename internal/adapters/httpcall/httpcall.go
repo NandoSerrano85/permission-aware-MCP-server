@@ -108,6 +108,19 @@ func unreachable(err error) error {
 	return ports.BackendError("ticketing system unreachable (" + Kind(err) + ")")
 }
 
+// dialled reports whether a connection was never made. The dial can be inside another
+// operation: a proxy named in the environment that is not there fails as "proxyconnect".
+func dialled(err error) bool {
+	var operation *net.OpError
+	for errors.As(err, &operation) {
+		if operation.Op == "dial" {
+			return true
+		}
+		err = operation.Err
+	}
+	return false
+}
+
 // Kind names a failure to reach a server, in the words the Python server's HTTP library
 // has for it, so that both servers refuse a call alike. It never holds any of the error's
 // own text.
@@ -122,13 +135,17 @@ func Kind(err error) string {
 		hostname  x509.HostnameError
 		invalid   x509.CertificateInvalidError
 	)
-	dialling := errors.As(err, &lookup) || (errors.As(err, &operation) && operation.Op == "dial")
+	// What net/http says, with no type to tell it by, when TLS was to begin and the other end
+	// answered in plain HTTP. No connection was made that a request could go over.
+	notTLS := strings.Contains(err.Error(), "server gave HTTP response to HTTPS client")
+	dialling := errors.As(err, &lookup) || dialled(err)
+	errors.As(err, &operation)
 	timedOut := errors.Is(err, context.DeadlineExceeded) || errors.Is(err, os.ErrDeadlineExceeded) ||
 		(errors.As(err, &timeout) && timeout.Timeout())
 	switch {
 	case dialling && timedOut:
 		return "ConnectTimeout"
-	case dialling, errors.As(err, &record), errors.As(err, &verified), errors.As(err, &authority),
+	case dialling, notTLS, errors.As(err, &record), errors.As(err, &verified), errors.As(err, &authority),
 		errors.As(err, &hostname), errors.As(err, &invalid):
 		return "ConnectError"
 	case timedOut:
@@ -161,6 +178,20 @@ func Refused(answer Answer, now float64) error {
 var pythonFloat = regexp.MustCompile(`^[+-]?(?:(?:\d+(?:_\d+)*\.?(?:\d+(?:_\d+)*)?|\.\d+(?:_\d+)*)` +
 	`(?:[eE][+-]?\d+(?:_\d+)*)?|(?i:inf|infinity|nan))$`)
 
+// Float is Python's float() of text, and whether the text is a number there.
+func Float(text string) (float64, bool) {
+	text = strings.Map(asciiDigit, domain.Strip(text))
+	if !pythonFloat.MatchString(text) {
+		return 0, false
+	}
+	if strings.HasSuffix(strings.ToLower(text), "nan") {
+		return math.NaN(), true
+	}
+	// Too large to write down is an infinity: the error is not one.
+	value, _ := strconv.ParseFloat(strings.ReplaceAll(text, "_", ""), 64)
+	return value, true
+}
+
 // RetryAfter is how many seconds a Retry-After header asks for: a number of seconds, or a
 // date. Anything else, or nothing, is DefaultRetryAfter. Never below zero.
 func RetryAfter(value string, now float64) float64 {
@@ -169,14 +200,8 @@ func RetryAfter(value string, now float64) float64 {
 		return DefaultRetryAfter
 	}
 	text = strings.Map(asciiDigit, text)
-	var seconds float64
-	if pythonFloat.MatchString(text) {
-		if strings.HasSuffix(domain.Lower(text), "nan") {
-			return DefaultRetryAfter
-		}
-		// Too large to write down is as long as can be asked for: the error is not one.
-		seconds, _ = strconv.ParseFloat(strings.ReplaceAll(text, "_", ""), 64)
-	} else {
+	seconds, isNumber := Float(text)
+	if !isNumber {
 		when, err := date(text)
 		if err != nil {
 			return DefaultRetryAfter
@@ -210,10 +235,20 @@ func date(text string) (time.Time, error) {
 	return mail.ParseDate(text)
 }
 
+// Tabs and line ends, which the Python server drops from an address wherever they are.
+var notInAnAddress = strings.NewReplacer("\t", "", "\n", "", "\r", "")
+
 // SiteBase is https://<host> for an address on one of the vendor's own domains. Any other
 // address is refused with message, so that credentials go to no other host.
+//
+// White space is read as the Python server reads it, so that one setting means the same to
+// both: spaces and control characters before the address are dropped, and tabs and line
+// ends anywhere in it, such as the one a file ends with. A space after it is not. Beyond
+// that this is the stricter of the two: it accepts no address that the Python server
+// refuses, and it refuses a host that is not a host name.
 func SiteBase(address string, suffixes []string, message string) (string, error) {
-	parts, err := url.Parse(domain.Strip(address))
+	address = notInAnAddress.Replace(strings.TrimLeftFunc(address, func(r rune) bool { return r <= ' ' }))
+	parts, err := url.Parse(address)
 	if err != nil || parts.Scheme != "https" {
 		return "", ports.BackendError(message)
 	}

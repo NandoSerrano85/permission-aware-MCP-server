@@ -225,12 +225,16 @@ func TestAFailureSaysWhatKindItWasAndNothingOfItsCause(t *testing.T) {
 		{"ConnectError", x509.CertificateInvalidError{Cert: elsewhere, Reason: x509.Expired, Detail: told}},
 		{"ConnectError", &tls.CertificateVerificationError{Err: x509.HostnameError{Certificate: elsewhere, Host: "dev00000.service-now.com"}}},
 		{"ConnectError", tls.RecordHeaderError{Msg: told}},
+		{"ConnectError", &url.Error{Op: "Get", URL: address, Err: errors.New("http: server gave HTTP response to HTTPS client")}},
 		{"ReadTimeout", context.DeadlineExceeded},
 		{"ReadTimeout", &net.OpError{Op: "read", Net: "tcp", Addr: at, Err: os.ErrDeadlineExceeded}},
 		{"ReadError", &net.OpError{Op: "read", Net: "tcp", Addr: at, Err: errors.New(told)}},
 		{"WriteError", &net.OpError{Op: "write", Net: "tcp", Addr: at, Err: errors.New(told)}},
 		{"RemoteProtocolError", io.ErrUnexpectedEOF},
-		// A proxy that refuses, with its own address and the credentials for it.
+		// A proxy that is not there, and one that refuses, each with its own address and the
+		// credentials for it.
+		{"ConnectError", &net.OpError{Op: "proxyconnect", Net: "tcp", Addr: at, Err: &net.OpError{Op: "dial", Net: "tcp", Addr: at, Err: errors.New(told)}}},
+		{"ConnectTimeout", &net.OpError{Op: "proxyconnect", Net: "tcp", Addr: at, Err: &net.OpError{Op: "dial", Net: "tcp", Addr: at, Err: os.ErrDeadlineExceeded}}},
 		{"NetworkError", &net.OpError{Op: "proxyconnect", Net: "tcp", Addr: at, Err: errors.New(told)}},
 		{"NetworkError", &url.Error{Op: "Post", URL: address, Err: errors.New(told)}},
 		{"NetworkError", errors.New(told)},
@@ -265,5 +269,54 @@ func TestAFailureSaysWhatKindItWasAndNothingOfItsCause(t *testing.T) {
 			}}, 1000)
 			check(t, c.kind, err)
 		})
+	}
+}
+
+// An address means to this server what it means to the Python server, or it is refused.
+func TestASiteAddressIsReadAsThePythonServerReadsItOrRefused(t *testing.T) {
+	var file struct {
+		Addresses []struct {
+			Address string  `json:"address"`
+			Base    *string `json:"base"`
+		} `json:"site_base"`
+	}
+	data, err := os.ReadFile("../../../evals/vectors.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal(data, &file); err != nil {
+		t.Fatal(err)
+	}
+	if len(file.Addresses) < 45 {
+		t.Fatalf("%d addresses", len(file.Addresses))
+	}
+	// What the Python server takes for a host and this one does not: none is a host name.
+	stricter := map[string]bool{
+		"https://exam ple.atlassian.net": true, "https:// example.atlassian.net": true, "https://.atlassian.net": true,
+		"https://evil.example.test\\.atlassian.net": true, "https://evil.example.test%2f.atlassian.net": true,
+		"https://evil.example.test%00.atlassian.net": true, "https://evil.example.test\x00.atlassian.net": true,
+		"https://evil.example.test\\@example.atlassian.net": true,
+	}
+	for _, c := range file.Addresses {
+		base, err := httpcall.SiteBase(c.Address, []string{".atlassian.net"}, "refused")
+		switch {
+		case err != nil && err.Error() != "refused":
+			t.Errorf("%q: %v", c.Address, err)
+		case err == nil && (c.Base == nil || base != *c.Base):
+			t.Errorf("%q: %q here, and the Python server makes of it %v", c.Address, base, c.Base)
+		case err != nil && c.Base != nil && !stricter[c.Address]:
+			t.Errorf("%q: refused here, %q for the Python server", c.Address, *c.Base)
+		case err == nil && stricter[c.Address]:
+			t.Errorf("%q is taken", c.Address)
+		}
+		if err == nil && (!strings.HasPrefix(base, "https://") || !strings.HasSuffix(base, ".atlassian.net") ||
+			strings.ContainsAny(strings.TrimPrefix(base, "https://"), "/@:?#\\ ")) {
+			t.Errorf("%q: %q is not the vendor's host alone", c.Address, base)
+		}
+	}
+	// An account in the address is dropped, never sent.
+	withAccount := (&url.URL{Scheme: "https", User: url.UserPassword("someone", "word"), Host: "example.atlassian.net", Path: "/x"}).String()
+	if base, err := httpcall.SiteBase(withAccount, []string{".atlassian.net"}, "refused"); err != nil || base != "https://example.atlassian.net" {
+		t.Errorf("%q, %v", base, err)
 	}
 }
