@@ -24,9 +24,11 @@ import (
 	"time"
 
 	"github.com/NandoSerrano85/permission-aware-MCP-server/internal/adapters/fake"
+	"github.com/NandoSerrano85/permission-aware-MCP-server/internal/adapters/jira"
 	"github.com/NandoSerrano85/permission-aware-MCP-server/internal/adapters/postgres"
 	"github.com/NandoSerrano85/permission-aware-MCP-server/internal/adapters/servicenow"
 	"github.com/NandoSerrano85/permission-aware-MCP-server/internal/adapters/sqlite"
+	"github.com/NandoSerrano85/permission-aware-MCP-server/internal/adapters/zendesk"
 	"github.com/NandoSerrano85/permission-aware-MCP-server/internal/domain"
 	"github.com/NandoSerrano85/permission-aware-MCP-server/internal/mcpserver"
 	"github.com/NandoSerrano85/permission-aware-MCP-server/internal/ports"
@@ -448,11 +450,95 @@ func (a *App) unportedServer() error {
 	if tracing := domain.Lower(domain.Strip(a.Getenv("TICKET_MCP_TRACING"))); tracing != "" && tracing != "off" {
 		return problem("the Go server has no tracing yet: unset TICKET_MCP_TRACING or use the Python server")
 	}
-	if kind := a.backendKind(); kind == "jira" || kind == "zendesk" {
-		return problem("the Go server has no Jira or Zendesk backend yet: use the Python server for " +
-			"TICKET_MCP_BACKEND")
-	}
 	return nil
+}
+
+// site is a ticketing system that one integration account reads, and that can say what it
+// has of what a scope file names.
+type site interface {
+	ports.TicketBackend
+	io.Closer
+	// Fit is what can be checked without asking.
+	Fit() domain.Fit
+	DescribeSite(groups []string, priorities bool) (domain.Site, error)
+}
+
+// misfits is what the scope file names that the system lacks: first by shape, without
+// asking, then by asking the site.
+func misfits(policy *domain.ScopePolicy, backend site, transitions map[string]string) ([]string, error) {
+	if problems := policy.Unfit(backend.Fit()); len(problems) > 0 {
+		return problems, nil
+	}
+	var groups []string
+	for _, scope := range policy.Users {
+		groups = append(groups, scope.AssignmentGroups...)
+	}
+	rules := policy.Approvals
+	described, err := backend.DescribeSite(groups, len(rules.HighRiskPriorities) > 0 || len(rules.LowRiskPriorities) > 0)
+	if err != nil {
+		return nil, err
+	}
+	problems := policy.Unfit(domain.Fit{
+		States: described.States, SettableStates: described.States, Priorities: described.Priorities,
+		BadGroups: described.BadGroups, AnyCase: true,
+	})
+	if described.States != nil {
+		var other []string
+		for state := range transitions {
+			if _, has := described.States[state]; !has {
+				other = append(other, state)
+			}
+		}
+		if len(other) > 0 {
+			slices.Sort(other)
+			problems = append(problems, "JIRA_TRANSITIONS: "+domain.ReprList(other)+" are not statuses of these projects")
+		}
+	}
+	return problems, nil
+}
+
+// sharedAccount is Jira or Zendesk through one integration account. It refuses to start if
+// the scope file names something the system does not have, or the system cannot be asked.
+func (a *App) sharedAccount(kind string, policy *domain.ScopePolicy) (ports.TicketBackend, error) {
+	var (
+		backend     site
+		system      string
+		transitions map[string]string
+	)
+	if kind == "jira" {
+		system = jira.System
+		chosen, err := jira.ParseTransitions(a.Getenv("JIRA_TRANSITIONS"))
+		if err != nil {
+			return nil, cliError(err.Error())
+		}
+		made, err := jira.New(a.Getenv("JIRA_SITE_URL"), a.Getenv("JIRA_EMAIL"), a.Getenv("JIRA_API_TOKEN"), jira.Options{
+			CloudID: a.Getenv("JIRA_CLOUD_ID"), Transitions: chosen, Clock: a.Clock, Transport: a.Transport,
+		})
+		if err != nil {
+			return nil, cliError(err.Error())
+		}
+		backend, transitions = made, chosen
+	} else {
+		system = zendesk.System
+		made, err := zendesk.New(a.Getenv("ZENDESK_URL"), a.Getenv("ZENDESK_OAUTH_TOKEN"), zendesk.Options{
+			ClientID: a.Getenv("ZENDESK_CLIENT_ID"), ClientSecret: a.Getenv("ZENDESK_CLIENT_SECRET"),
+			Clock: a.Clock, Transport: a.Transport,
+		})
+		if err != nil {
+			return nil, cliError(err.Error())
+		}
+		backend = made
+	}
+	problems, err := misfits(policy, backend, transitions)
+	if err != nil {
+		_ = backend.Close()
+		return nil, problem("could not check the scope file against %s: %v", system, err)
+	}
+	if len(problems) > 0 {
+		_ = backend.Close()
+		return nil, problem("the scope file does not fit %s:\n  %s", system, strings.Join(problems, "\n  "))
+	}
+	return backend, nil
 }
 
 // backend is the ticketing system. With SERVICENOW_AUTH=per-user it is a connection for
@@ -461,6 +547,9 @@ func (a *App) backend(policy *domain.ScopePolicy, users []string) (ports.TicketB
 	switch a.backendKind() {
 	case "fake":
 		shared, err := fake.New(samples.Tickets)
+		return shared, nil, err
+	case "jira", "zendesk":
+		shared, err := a.sharedAccount(a.backendKind(), policy)
 		return shared, nil, err
 	case "servicenow":
 	default:

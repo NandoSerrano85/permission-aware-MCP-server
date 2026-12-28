@@ -456,8 +456,9 @@ func TestItDoesNotStartWithServiceNowSettingsThatCannotWork(t *testing.T) {
 		{"no user", with(account, "SERVICENOW_USER", ""), both},
 		{"another way to sign in", with(account, "SERVICENOW_AUTH", "oauth"), "SERVICENOW_AUTH must be 'shared' or 'per-user'"},
 		{"another backend", with(account, "TICKET_MCP_BACKEND", "snow"), "TICKET_MCP_BACKEND must be 'fake', 'servicenow', 'jira' or 'zendesk'"},
-		{"a backend not ported", with(account, "TICKET_MCP_BACKEND", "jira"),
-			"the Go server has no Jira or Zendesk backend yet: use the Python server for TICKET_MCP_BACKEND"},
+		{"another backend, with ServiceNow's settings", with(account, "TICKET_MCP_BACKEND", "jira"),
+			"JIRA_SITE_URL must be an https atlassian.net address"},
+		{"and another", with(account, "TICKET_MCP_BACKEND", "zendesk"), "ZENDESK_URL must be an https zendesk.com address"},
 		{"a shared account too", with(each, "SERVICENOW_USER", "svc_user"),
 			"SERVICENOW_AUTH=per-user calls ServiceNow as each person; unset SERVICENOW_USER and SERVICENOW_PASSWORD " +
 				"so no shared account is configured"},
