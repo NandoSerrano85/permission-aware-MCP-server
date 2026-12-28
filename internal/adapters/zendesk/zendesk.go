@@ -112,6 +112,11 @@ func (b *Backend) String() string { return "ZendeskBackend(<address and credenti
 // GoString is String, for %#v.
 func (b *Backend) GoString() string { return b.String() }
 
+// Retrying sets who is asked, after a call fails, whether to make it once more; nil is no
+// one, and each call is then made once. It is for the check at startup, and must be nil
+// again before a call is made for a user.
+func (b *Backend) Retrying(again func(err error, try int) bool) { b.caller.Again = again }
+
 // Close lets go of the connections.
 func (b *Backend) Close() error {
 	b.caller.Client.CloseIdleConnections()

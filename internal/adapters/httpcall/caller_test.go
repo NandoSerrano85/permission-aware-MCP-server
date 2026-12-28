@@ -2,6 +2,7 @@ package httpcall_test
 
 import (
 	"errors"
+	"fmt"
 	"math"
 	"net/http"
 	"net/url"
@@ -296,5 +297,77 @@ func TestTextIsANumberWhenPythonsFloatSaysSo(t *testing.T) {
 		if got, is := httpcall.Float(text); is {
 			t.Errorf("%q is %v", text, got)
 		}
+	}
+}
+
+// Which failures may pass if the call is made again later, and which will not.
+func TestWhichFailuresMayPass(t *testing.T) {
+	for _, c := range []struct {
+		failure error
+		wait    float64
+		may     bool
+	}{
+		{ports.BackendError("ticketing system unreachable (ConnectError)"), 0, true},
+		{ports.BackendError("ticketing system unreachable (RemoteProtocolError)"), 0, true},
+		{ports.BackendError("ticketing system unreachable (ReadTimeout)"), 0, true},
+		{ports.BackendError("ticketing system returned HTTP 500"), 0, true},
+		{ports.BackendError("ticketing system returned HTTP 503"), 0, true},
+		{ports.BackendError("ticketing system returned HTTP 599"), 0, true},
+		{ports.BackendError("ticketing system gave no token for the OAuth client (HTTP 502)"), 0, true},
+		{&ports.RateLimitedError{RetryAfter: 7}, 7, true},
+		{fmt.Errorf("wrapped: %w", &ports.RateLimitedError{RetryAfter: 2.5}), 2.5, true},
+		// An address that is not one stays wrong, and so does everything the system decided.
+		{ports.BackendError("ticketing system unreachable (InvalidURL)"), 0, false},
+		{ports.BackendError("ticketing system returned HTTP 400"), 0, false},
+		{ports.BackendError("ticketing system returned HTTP 404"), 0, false},
+		{ports.BackendError("ticketing system returned HTTP 302"), 0, false},
+		{ports.BackendError("ticketing system returned HTTP 409"), 0, false},
+		{ports.BackendError("ticketing system returned HTTP 5000"), 0, false},
+		{ports.BackendError("ticketing system returned HTTP 50"), 0, false},
+		{ports.BackendError("ticketing system gave no token for the OAuth client (HTTP 401)"), 0, false},
+		{ports.BackendError("ticketing system refused the account's credentials or role"), 0, false},
+		{httpcall.Unexpected, 0, false},
+		{ports.BackendError("JIRA_SITE_URL must be an https atlassian.net address"), 0, false},
+		{errors.New("ticketing system returned HTTP 503"), 0, false}, // not this package's to judge
+		{domain.InvalidInput("ticketing system unreachable (ConnectError)"), 0, false},
+	} {
+		if wait, may := httpcall.MayPass(c.failure); wait != c.wait || may != c.may {
+			t.Errorf("%v: %v, %v", c.failure, wait, may)
+		}
+	}
+	// Every failure of a call that this package words as unreachable is one of these.
+	for _, kind := range []string{"ConnectError", "ConnectTimeout", "ReadTimeout", "ReadError", "WriteError", "RemoteProtocolError", "NetworkError"} {
+		if _, may := httpcall.MayPass(ports.BackendError("ticketing system unreachable (" + kind + ")")); !may {
+			t.Errorf("%s does not pass", kind)
+		}
+	}
+}
+
+// Asked again only when someone is there to ask, and for as long as they say.
+func TestACallIsMadeAgainOnlyWhenAsked(t *testing.T) {
+	system := &standin.System{Answers: []standin.Answer{{Status: 503}, {Status: 503}, standin.OK(`{"a":1}`), {Status: 503}}}
+	caller := &httpcall.Caller{Base: "https://example.atlassian.net", Client: httpcall.NewClient(system), Sign: httpcall.Bearer("t"),
+		Clock: func() float64 { return 0 }}
+	var tries []int
+	caller.Again = func(err error, try int) bool {
+		if err == nil || err.Error() != "ticketing system returned HTTP 503" {
+			t.Errorf("asked about %v", err)
+		}
+		tries = append(tries, try)
+		return true
+	}
+	if _, err := caller.JSON(http.MethodGet, "/x", nil, nil, false); err != nil || len(system.Sent()) != 3 || fmt.Sprint(tries) != "[1 2]" {
+		t.Fatalf("%v after %d requests, asked %v", err, len(system.Sent()), tries)
+	}
+	// With no one to ask, once.
+	caller.Again = nil
+	if _, err := caller.JSON(http.MethodPost, "/x", nil, domain.Object{}, false); err == nil || len(system.Sent()) != 4 {
+		t.Fatalf("%v after %d requests", err, len(system.Sent()))
+	}
+	// And when the answer is no, once.
+	system = &standin.System{Answers: []standin.Answer{{Status: 503}, standin.OK(`{}`)}}
+	caller.Client, caller.Again = httpcall.NewClient(system), func(error, int) bool { return false }
+	if _, err := caller.JSON(http.MethodGet, "/x", nil, nil, false); err == nil || len(system.Sent()) != 1 {
+		t.Fatalf("%v after %d requests", err, len(system.Sent()))
 	}
 }

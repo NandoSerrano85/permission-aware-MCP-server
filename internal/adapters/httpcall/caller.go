@@ -2,9 +2,12 @@ package httpcall
 
 import (
 	"bytes"
+	"errors"
 	"net/http"
 	"net/url"
+	"regexp"
 	"strconv"
+	"strings"
 
 	"github.com/NandoSerrano85/permission-aware-MCP-server/internal/domain"
 	"github.com/NandoSerrano85/permission-aware-MCP-server/internal/ports"
@@ -40,6 +43,32 @@ type Caller struct {
 	Client *http.Client
 	Sign   Sign
 	Clock  func() float64 // seconds since 1970
+
+	// Again, when set, is asked after a call fails whether to make it once more: try is how
+	// many times it has been made. It is for the check at startup, which waits for a system
+	// in passing trouble and is the only thing running. A call made for a user is made once:
+	// a write must not be repeated on a guess.
+	Again func(err error, try int) bool
+}
+
+// Which failures say the system could not be reached, or that it is in trouble itself.
+var passing = regexp.MustCompile(`^ticketing system unreachable \([A-Za-z]+\)$|\bHTTP 5[0-9][0-9]\)?$`)
+
+// MayPass reports whether a failure may pass by itself if the call is made again later: the
+// system could not be reached, it answered that it is in trouble (HTTP 5xx), or it said to
+// slow down. wait is how many seconds it asked for when it said to slow down, and 0 for the
+// rest. A refusal of the account, an answer out of shape and an address that is not one do
+// not pass.
+func MayPass(err error) (wait float64, may bool) {
+	var limited *ports.RateLimitedError
+	if errors.As(err, &limited) {
+		return limited.RetryAfter, true
+	}
+	var failed ports.BackendError
+	if !errors.As(err, &failed) || strings.Contains(string(failed), "(InvalidURL)") {
+		return 0, false
+	}
+	return 0, passing.MatchString(string(failed))
 }
 
 // NewRequest makes a request that names this program, not the library. body may be nil.
@@ -64,6 +93,15 @@ func NewRequest(method, address string, body []byte) (*http.Request, error) {
 // body, and for a 404 when missingIsNil. body, when not nil, is sent as JSON. path is put
 // after Base as it is, so everything in it must be known to be safe there.
 func (c *Caller) JSON(method, path string, query url.Values, body any, missingIsNil bool) (any, error) {
+	for try := 1; ; try++ {
+		answer, err := c.once(method, path, query, body, missingIsNil)
+		if err == nil || c.Again == nil || !c.Again(err, try) {
+			return answer, err
+		}
+	}
+}
+
+func (c *Caller) once(method, path string, query url.Values, body any, missingIsNil bool) (any, error) {
 	var content []byte
 	if body != nil {
 		content = []byte(domain.Result.Encode(body))

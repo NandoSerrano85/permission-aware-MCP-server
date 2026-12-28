@@ -10,6 +10,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
+	"net"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -21,6 +23,7 @@ import (
 
 	"github.com/NandoSerrano85/permission-aware-MCP-server/internal/adapters/standin"
 	"github.com/NandoSerrano85/permission-aware-MCP-server/internal/domain"
+	"github.com/NandoSerrano85/permission-aware-MCP-server/internal/ports"
 )
 
 const (
@@ -50,7 +53,10 @@ func TestTheScopeFileIsCheckedAgainstTheSiteAsThePythonServerChecksIt(t *testing
 				t.Fatal(err)
 			}
 			system := &standin.System{Answers: c.Answers}
-			app := &App{Getenv: func(name string) string { return c.Env[name] }, Transport: system}
+			// Asked once, as the Python server asks: what this server does when a site is in
+			// passing trouble is in TestAtStartupASiteInPassingTroubleIsAskedAgain.
+			app := &App{Getenv: func(name string) string { return c.Env[name] }, Transport: system,
+				Wait: func(time.Duration) bool { return false }}
 			backend, err := app.sharedAccount(c.Backend, policy)
 			asked := []string{}
 			for _, request := range system.Sent() {
@@ -436,5 +442,196 @@ func TestItDoesNotStartWhenTheSiteCannotBeAskedOrLacksWhatTheScopeFileNames(t *t
 				}
 			}
 		})
+	}
+}
+
+// troubled is a site in trouble for a while: its first answers are trouble, and the rest
+// come from the site behind it.
+type troubled struct {
+	mu      sync.Mutex
+	trouble []any // an error, or a *standin.Answer
+	only    string
+	behind  *standin.System
+	asked   []string
+}
+
+func (s *troubled) RoundTrip(request *http.Request) (*http.Response, error) {
+	s.mu.Lock()
+	s.asked = append(s.asked, request.Method+" "+request.URL.Path)
+	var next any
+	if len(s.trouble) > 0 && (s.only == "" || s.only == request.URL.Path) {
+		next, s.trouble = s.trouble[0], s.trouble[1:]
+	}
+	s.mu.Unlock()
+	switch next := next.(type) {
+	case error:
+		return nil, next
+	case *standin.Answer:
+		return (&standin.System{Handle: func(standin.Sent) *standin.Answer { return next }}).RoundTrip(request)
+	}
+	return s.behind.RoundTrip(request)
+}
+
+func times(n int, trouble any) []any {
+	out := make([]any, n)
+	for i := range out {
+		out[i] = trouble
+	}
+	return out
+}
+
+// A moment's trouble at the site does not stop the server, and lasting trouble stops it
+// after a known time with the words it always had. The Python server asks once.
+func TestAtStartupASiteInPassingTroubleIsAskedAgain(t *testing.T) {
+	const ms = time.Millisecond
+	status := func(code int) *standin.Answer { return &standin.Answer{Status: code, Body: "echo " + apiToken} }
+	slow := func(seconds string) *standin.Answer {
+		return &standin.Answer{Status: 429, Headers: map[string]string{"Retry-After": seconds}}
+	}
+	told := "dial tcp " + jiraSite + " as bot@example.com:" + apiToken
+	refused := &net.OpError{Op: "dial", Net: "tcp", Err: errors.New(told)}
+	jiraEnv := map[string]string{"JIRA_SITE_URL": jiraSite, "JIRA_EMAIL": "bot@example.com", "JIRA_API_TOKEN": apiToken}
+	zendeskEnv := map[string]string{"ZENDESK_URL": zendeskSite, "ZENDESK_CLIENT_ID": "client-0001", "ZENDESK_CLIENT_SECRET": secret}
+	const jiraCheck, zendeskCheck = "could not check the scope file against Jira: ", "could not check the scope file against Zendesk: "
+	for _, c := range []struct {
+		name    string
+		kind    string
+		trouble []any
+		only    string
+		pauses  []time.Duration
+		asked   int
+		says    string
+	}{
+		{"nothing wrong", "jira", nil, "", nil, 2, ""},
+		{"HTTP 503 twice", "jira", times(2, status(503)), "", []time.Duration{500 * ms, 1000 * ms}, 4, ""},
+		{"HTTP 502 three times", "jira", times(3, status(502)), "", []time.Duration{500 * ms, 1000 * ms, 2000 * ms}, 5, ""},
+		{"HTTP 500 four times", "jira", times(4, status(500)), "", []time.Duration{500 * ms, 1000 * ms, 2000 * ms}, 4,
+			jiraCheck + "ticketing system returned HTTP 500"},
+		{"no connection, twice", "jira", times(2, refused), "", []time.Duration{500 * ms, 1000 * ms}, 4, ""},
+		{"no connection at all", "jira", times(9, refused), "", []time.Duration{500 * ms, 1000 * ms, 2000 * ms}, 4,
+			jiraCheck + "ticketing system unreachable (ConnectError)"},
+		{"a connection that breaks", "jira", times(1, io.ErrUnexpectedEOF), "", []time.Duration{500 * ms}, 3, ""},
+		// Trouble at the second thing asked draws on what the first left.
+		{"trouble at each thing asked", "jira", times(9, status(503)), "/rest/api/2/project/ITS/statuses",
+			[]time.Duration{500 * ms, 1000 * ms, 2000 * ms}, 5, jiraCheck + "ticketing system returned HTTP 503"},
+		// The site says how long to wait.
+		{"slow down for 3 s", "jira", times(1, slow("3")), "", []time.Duration{3000 * ms}, 3, ""},
+		// With no time named, the wait is the one a caller is told: ten seconds.
+		{"slow down, with no time", "jira", times(1, slow("")), "", []time.Duration{10000 * ms}, 3, ""},
+		{"slow down for 12 s, always", "jira", times(9, slow("12")), "", []time.Duration{12000 * ms, 12000 * ms}, 3,
+			jiraCheck + "ticketing system is rate limiting requests (asked to wait 12 s)"},
+		{"slow down for longer than it waits", "jira", times(9, slow("31")), "", nil, 1,
+			jiraCheck + "ticketing system is rate limiting requests (asked to wait 31 s)"},
+		// A wait too long to reckon with is not waited for, nor is the site asked sooner.
+		{"slow down for ever", "jira", times(9, slow("inf")), "", nil, 1,
+			jiraCheck + (&ports.RateLimitedError{RetryAfter: math.Inf(1)}).Error()},
+		{"slow down for longer than a clock can count", "jira", times(9, slow("1e300")), "", nil, 1,
+			jiraCheck + (&ports.RateLimitedError{RetryAfter: 1e300}).Error()},
+		{"slow down for exactly as long as it waits", "jira", times(1, slow("30")), "", []time.Duration{30000 * ms}, 3, ""},
+		// Trouble that asking again does not mend.
+		{"too slow to connect", "jira", times(9, &net.OpError{Op: "dial", Net: "tcp", Err: os.ErrDeadlineExceeded}), "", nil, 1,
+			jiraCheck + "ticketing system unreachable (ConnectTimeout)"},
+		{"too slow to answer", "jira", times(9, &net.OpError{Op: "read", Net: "tcp", Err: os.ErrDeadlineExceeded}), "", nil, 1,
+			jiraCheck + "ticketing system unreachable (ReadTimeout)"},
+		{"the account is refused", "jira", times(9, status(401)), "", nil, 1,
+			jiraCheck + "ticketing system refused the account's credentials or role"},
+		{"the account may not", "jira", times(9, status(403)), "", nil, 1,
+			jiraCheck + "ticketing system refused the account's credentials or role"},
+		{"a redirect", "jira", times(9, status(302)), "", nil, 1, jiraCheck + "ticketing system returned HTTP 302"},
+		{"HTTP 400", "jira", times(9, status(400)), "", nil, 1, jiraCheck + "ticketing system returned HTTP 400"},
+		{"an answer that is not JSON", "jira", times(9, &standin.Answer{Status: 200, Body: "<html>"}), "", nil, 1,
+			jiraCheck + "ticketing system returned an unexpected response"},
+		// Zendesk, where the first thing asked for is a token.
+		{"zendesk: nothing wrong", "zendesk", nil, "", nil, 2, ""},
+		{"zendesk: no token at first", "zendesk", times(2, status(503)), "/oauth/tokens", []time.Duration{500 * ms, 1000 * ms}, 4, ""},
+		{"zendesk: no token at all", "zendesk", times(9, refused), "/oauth/tokens", []time.Duration{500 * ms, 1000 * ms, 2000 * ms}, 4,
+			zendeskCheck + "ticketing system unreachable (ConnectError)"},
+		{"zendesk: no groups at first", "zendesk", times(1, status(500)), "/api/v2/groups", []time.Duration{500 * ms}, 3, ""},
+		{"zendesk: the client is refused", "zendesk", times(9, status(401)), "/oauth/tokens", nil, 1,
+			zendeskCheck + "ticketing system gave no token for the OAuth client (HTTP 401)"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			env, group, states, handle := jiraEnv, "ITS", `"Resolved"`, (&desk{status: "Open"}).jira
+			if c.kind == "zendesk" {
+				env, group, states, handle = zendeskEnv, "Support", `"pending"`, (&desk{status: "open"}).zendesk
+			}
+			policy, err := domain.ParsePolicy([]byte(fmt.Sprintf("[users.alice]\ntools = [\"search_tickets\", \"update_ticket\"]\n"+
+				"assignment_groups = [%q]\nmay_add_work_notes = true\nmay_set_states = [%s]\n", group, states)))
+			if err != nil {
+				t.Fatal(err)
+			}
+			site := &troubled{trouble: c.trouble, only: c.only, behind: &standin.System{Handle: handle}}
+			var pauses []time.Duration
+			started := false
+			app := &App{Getenv: func(name string) string { return env[name] }, Transport: site,
+				Clock: func() float64 { return 1_000_000 },
+				Wait: func(pause time.Duration) bool {
+					if started {
+						t.Error("it waits to ask again after the check")
+					}
+					pauses = append(pauses, pause)
+					return true
+				}}
+			backend, err := app.sharedAccount(c.kind, policy)
+			started = true
+			if fmt.Sprint(pauses) != fmt.Sprint(c.pauses) {
+				t.Errorf("it waited %v, not %v", pauses, c.pauses)
+			}
+			if len(site.asked) != c.asked {
+				t.Errorf("it asked %d times: %q", len(site.asked), site.asked)
+			}
+			var total time.Duration
+			for _, pause := range pauses {
+				total += pause
+			}
+			if total > 30*time.Second || len(pauses) > 3 {
+				t.Errorf("it waited %v in all, %d times", total, len(pauses))
+			}
+			if c.says != "" {
+				var known cliError
+				if err == nil || err.Error() != c.says || !errors.As(err, &known) {
+					t.Fatalf("%v", err)
+				}
+				for _, hidden := range []string{"not-a-real", "example.", "bot@", "client-0001", "echo", "dial tcp"} {
+					if strings.Contains(err.Error(), hidden) {
+						t.Fatalf("%q is shown", hidden)
+					}
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			// Started: from here a call is made once, whatever comes of it. A change above all.
+			for _, trouble := range []any{status(503), refused, slow("1")} {
+				site.mu.Lock()
+				site.trouble, site.only, site.asked = times(9, trouble), "", nil
+				site.mu.Unlock()
+				if _, err := backend.SearchTickets("printer", 5, []string{group}, 0); err == nil {
+					t.Fatal("a search of a site in trouble found something")
+				}
+				number, id, note := "ITS-1", "101", "n"
+				if c.kind == "zendesk" {
+					number, id = "1234", "1234"
+				}
+				_, err := backend.UpdateTicket(domain.Ticket{SysID: id, Number: number, Version: "v0"}, domain.Change{WorkNote: &note})
+				if err == nil {
+					t.Fatal("a change was written to a site in trouble")
+				}
+				if len(site.asked) != 2 {
+					t.Fatalf("%T: asked %q", trouble, site.asked)
+				}
+			}
+		})
+	}
+	// A test can say not to ask again, to see what the Python server would.
+	site := &troubled{trouble: times(1, status(503)), behind: &standin.System{Handle: (&desk{status: "Open"}).jira}}
+	policy, err := domain.ParsePolicy([]byte("[users.alice]\ntools = [\"search_tickets\"]\nassignment_groups = [\"ITS\"]\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	app := &App{Getenv: func(name string) string { return jiraEnv[name] }, Transport: site, Wait: func(time.Duration) bool { return false }}
+	if _, err := app.sharedAccount("jira", policy); err == nil || len(site.asked) != 1 {
+		t.Fatalf("%v, after %q", err, site.asked)
 	}
 }

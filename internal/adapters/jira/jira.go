@@ -137,6 +137,11 @@ func (b *Backend) String() string { return "JiraBackend(<address and credentials
 // GoString is String, for %#v.
 func (b *Backend) GoString() string { return b.String() }
 
+// Retrying sets who is asked, after a call fails, whether to make it once more; nil is no
+// one, and each call is then made once. It is for the check at startup, and must be nil
+// again before a call is made for a user.
+func (b *Backend) Retrying(again func(err error, try int) bool) { b.caller.Again = again }
+
 // Close lets go of the connections.
 func (b *Backend) Close() error {
 	b.caller.Client.CloseIdleConnections()
@@ -315,7 +320,8 @@ func (b *Backend) DescribeSite(groups []string, priorities bool) (domain.Site, e
 		}
 	}
 	if priorities {
-		// Deprecated, but its replacement asks for the right to administer Jira.
+		// Deprecated, with no date given for its removal. Its replacement is paged:
+		// /rest/api/2/priority/search. This is the one the Python server asks.
 		rows, err := get(b.caller, "/rest/api/2/priority", nil, false)
 		if err != nil {
 			return domain.Site{}, err

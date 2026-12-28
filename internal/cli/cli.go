@@ -24,6 +24,7 @@ import (
 	"time"
 
 	"github.com/NandoSerrano85/permission-aware-MCP-server/internal/adapters/fake"
+	"github.com/NandoSerrano85/permission-aware-MCP-server/internal/adapters/httpcall"
 	"github.com/NandoSerrano85/permission-aware-MCP-server/internal/adapters/jira"
 	"github.com/NandoSerrano85/permission-aware-MCP-server/internal/adapters/postgres"
 	"github.com/NandoSerrano85/permission-aware-MCP-server/internal/adapters/servicenow"
@@ -60,6 +61,11 @@ type App struct {
 	// Transport is for tests alone: it stands in for the network between the server and
 	// the ticketing system. Nil is the real one.
 	Transport http.RoundTripper
+
+	// Wait is for tests alone: it stands in for the pause before a ticketing system in
+	// passing trouble is asked again at startup, and may answer that it is not to be asked
+	// again. Nil pauses for as long as it is given.
+	Wait func(time.Duration) bool
 }
 
 // New is the release build's App: the real clock, and only listed users.
@@ -458,9 +464,49 @@ func (a *App) unportedServer() error {
 type site interface {
 	ports.TicketBackend
 	io.Closer
+	// Retrying sets who decides whether a call that failed is made once more.
+	Retrying(again func(err error, try int) bool)
 	// Fit is what can be checked without asking.
 	Fit() domain.Fit
 	DescribeSite(groups []string, priorities bool) (domain.Site, error)
+}
+
+// How long the check at startup waits before it asks again, each time it does, and the most
+// it waits in all. A system that says how long to wait is waited for that long, if that is
+// within the limit.
+var startupWaits = []time.Duration{500 * time.Millisecond, time.Second, 2 * time.Second}
+
+const startupPatience = 30 * time.Second
+
+// patience is how much the check at startup has left for a system in passing trouble: one
+// that could not be reached, that answered HTTP 5xx, or that said to slow down. Without it
+// a moment's trouble at the site stops the server, and whatever restarts the server asks
+// the site again at once. It is spent across the whole check, not for each call, so the
+// check ends after a known time whatever the scope file names.
+type patience struct {
+	wait   func(time.Duration) bool
+	asked  int
+	waited time.Duration
+}
+
+func (p *patience) again(err error, _ int) bool {
+	seconds, may := httpcall.MayPass(err)
+	// A system that took the whole time allowed to answer has been waited for already.
+	if !may || p.asked == len(startupWaits) || strings.HasSuffix(err.Error(), "Timeout)") {
+		return false
+	}
+	pause := startupWaits[p.asked]
+	if !(seconds <= startupPatience.Seconds()) { // also when it is not a number
+		return false
+	}
+	if told := time.Duration(seconds * float64(time.Second)); told > pause {
+		pause = told
+	}
+	if p.waited+pause > startupPatience {
+		return false
+	}
+	p.asked, p.waited = p.asked+1, p.waited+pause
+	return p.wait(pause)
 }
 
 // misfits is what the scope file names that the system lacks: first by shape, without
@@ -529,7 +575,14 @@ func (a *App) sharedAccount(kind string, policy *domain.ScopePolicy) (ports.Tick
 		}
 		backend = made
 	}
+	wait := a.Wait
+	if wait == nil {
+		wait = func(pause time.Duration) bool { time.Sleep(pause); return true }
+	}
+	// Only here: a call made for a user is made once, so that no write is sent twice.
+	backend.Retrying((&patience{wait: wait}).again)
 	problems, err := misfits(policy, backend, transitions)
+	backend.Retrying(nil)
 	if err != nil {
 		_ = backend.Close()
 		return nil, problem("could not check the scope file against %s: %v", system, err)
