@@ -518,6 +518,14 @@ evidence = [
   "tests/test_zendesk.py::test_an_approved_change_is_one_private_guarded_update",
   "tests/test_zendesk.py::test_a_public_comment_does_not_count_as_the_note",
   "tests/test_zendesk.py::test_the_server_refuses_a_scope_file_naming_what_zendesk_lacks",
+  "internal/adapters/jira/jira_test.go::TestItSendsAndReadsWhatThePythonAdapterDoes",
+  "internal/adapters/jira/jira_more_test.go::TestWhatIsNotAnIssuesKeyOrIdReachesNoPath",
+  "internal/adapters/jira/jira_more_test.go::TestCredentialsAreOnlyEverSentToAnAtlassianHostOverTLS",
+  "internal/adapters/zendesk/zendesk_test.go::TestItSendsAndReadsWhatThePythonAdapterDoes",
+  "internal/adapters/zendesk/zendesk_more_test.go::TestATicketWhoseIdIsNotOneIsNeitherReadNorWritten",
+  "internal/adapters/zendesk/zendesk_more_test.go::TestCredentialsAreOnlyEverSentToAZendeskHostOverTLS",
+  "internal/cli/shared_test.go::TestWithJiraAChangeIsPreviewedApprovedWrittenAndReadBack",
+  "internal/cli/shared_test.go::TestWithZendeskAChangeIsPreviewedApprovedWrittenAndReadBack",
 ]
 
 [[control]]
@@ -538,6 +546,11 @@ evidence = [
   "tests/test_zendesk.py::test_a_group_zendesk_does_not_have_stops_the_server",
   "tests/test_zendesk.py::test_no_token_is_a_backend_error_that_names_no_secret",
   "tests/test_zendesk.py::test_an_approved_change_is_written_once_when_the_token_has_ended",
+  "internal/cli/shared_test.go::TestTheScopeFileIsCheckedAgainstTheSiteAsThePythonServerChecksIt",
+  "internal/cli/shared_test.go::TestItDoesNotStartWhenTheSiteCannotBeAskedOrLacksWhatTheScopeFileNames",
+  "internal/adapters/zendesk/zendesk_more_test.go::TestTheSecretIsSentOnlyToAskForAToken",
+  "internal/adapters/zendesk/zendesk_more_test.go::TestTheRequestForATokenFollowsNoRedirectEither",
+  "internal/adapters/zendesk/zendesk_more_test.go::TestCallsRefusedAtTheSameTimeFetchOneNewToken",
 ]
 
 [[control]]
