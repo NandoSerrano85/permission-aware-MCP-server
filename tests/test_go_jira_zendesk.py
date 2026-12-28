@@ -107,6 +107,16 @@ SETTINGS: dict[str, tuple[dict[str, str], dict[str, str], str]] = {
         JIRA_ADDRESS,
     ),
     "jira: no scheme": (JIRA, {"JIRA_SITE_URL": "example.atlassian.net"}, JIRA_ADDRESS),
+    "jira: a space after the address": (
+        JIRA,
+        {"JIRA_SITE_URL": "https://example.atlassian.net "},
+        JIRA_ADDRESS,
+    ),
+    "jira: a space inside the address": (
+        JIRA,
+        {"JIRA_SITE_URL": "https://example. atlassian.net"},
+        JIRA_ADDRESS,
+    ),
     "jira: no email": (JIRA, {"JIRA_EMAIL": ""}, JIRA_BOTH),
     "jira: no token": (JIRA, {"JIRA_API_TOKEN": ""}, JIRA_BOTH),
     "jira: a cloud id that is not one": (
@@ -135,6 +145,11 @@ SETTINGS: dict[str, tuple[dict[str, str], dict[str, str], str]] = {
     "zendesk: another host": (
         ZENDESK,
         {"ZENDESK_URL": "https://example.zendesk.com.evil.example.test"},
+        ZENDESK_ADDRESS,
+    ),
+    "zendesk: a space after the address": (
+        ZENDESK,
+        {"ZENDESK_URL": "https://example.zendesk.com "},
         ZENDESK_ADDRESS,
     ),
     "zendesk: no way to sign in": (ZENDESK, {"ZENDESK_OAUTH_TOKEN": ""}, ONE_WAY),
@@ -188,8 +203,21 @@ def test_a_scope_file_of_the_wrong_shape_stops_both_servers_before_the_site_is_a
 @pytest.mark.parametrize("mode", ["stdio", "http"])
 @pytest.mark.parametrize(
     ("usual", "changes"),
-    [(JIRA, {}), (ZENDESK, {}), (ZENDESK, CLIENT)],
-    ids=["jira", "zendesk", "zendesk with a client"],
+    [
+        (JIRA, {}),
+        (ZENDESK, {}),
+        (ZENDESK, CLIENT),
+        # White space both servers drop: before the address, and a line end after it.
+        (JIRA, {"JIRA_SITE_URL": " \thttps://example.atlassian.net\n"}),
+        (ZENDESK, {"ZENDESK_URL": " https://example.zendesk.com\r\n"}),
+    ],
+    ids=[
+        "jira",
+        "zendesk",
+        "zendesk with a client",
+        "jira, with white space around the address",
+        "zendesk, with white space around the address",
+    ],
 )
 def test_a_site_that_cannot_be_reached_stops_both_servers_alike(
     usual: dict[str, str], changes: dict[str, str], mode: str, tmp_path: Path, keys_url: str

@@ -135,6 +135,9 @@ func Kind(err error) string {
 		hostname  x509.HostnameError
 		invalid   x509.CertificateInvalidError
 	)
+	// What net/http says, with no type to tell it by, when TLS was to begin and the other end
+	// answered in plain HTTP. No connection was made that a request could go over.
+	notTLS := strings.Contains(err.Error(), "server gave HTTP response to HTTPS client")
 	dialling := errors.As(err, &lookup) || dialled(err)
 	errors.As(err, &operation)
 	timedOut := errors.Is(err, context.DeadlineExceeded) || errors.Is(err, os.ErrDeadlineExceeded) ||
@@ -142,7 +145,7 @@ func Kind(err error) string {
 	switch {
 	case dialling && timedOut:
 		return "ConnectTimeout"
-	case dialling, errors.As(err, &record), errors.As(err, &verified), errors.As(err, &authority),
+	case dialling, notTLS, errors.As(err, &record), errors.As(err, &verified), errors.As(err, &authority),
 		errors.As(err, &hostname), errors.As(err, &invalid):
 		return "ConnectError"
 	case timedOut:
@@ -232,10 +235,20 @@ func date(text string) (time.Time, error) {
 	return mail.ParseDate(text)
 }
 
+// Tabs and line ends, which the Python server drops from an address wherever they are.
+var notInAnAddress = strings.NewReplacer("\t", "", "\n", "", "\r", "")
+
 // SiteBase is https://<host> for an address on one of the vendor's own domains. Any other
 // address is refused with message, so that credentials go to no other host.
+//
+// White space is read as the Python server reads it, so that one setting means the same to
+// both: spaces and control characters before the address are dropped, and tabs and line
+// ends anywhere in it, such as the one a file ends with. A space after it is not. Beyond
+// that this is the stricter of the two: it accepts no address that the Python server
+// refuses, and it refuses a host that is not a host name.
 func SiteBase(address string, suffixes []string, message string) (string, error) {
-	parts, err := url.Parse(domain.Strip(address))
+	address = notInAnAddress.Replace(strings.TrimLeftFunc(address, func(r rune) bool { return r <= ' ' }))
+	parts, err := url.Parse(address)
 	if err != nil || parts.Scheme != "https" {
 		return "", ports.BackendError(message)
 	}

@@ -25,7 +25,7 @@ from mcp.types import TextContent
 
 from evals import fit_vectors, jira_vectors, servicenow_vectors, zendesk_vectors
 from ticketmcp.adapters.fake_backend import FakeBackend
-from ticketmcp.adapters.http import search_words
+from ticketmcp.adapters.http import search_words, site_base
 from ticketmcp.adapters.state_sqlite import SqliteState
 from ticketmcp.cli import load_policy
 from ticketmcp.domain import sanitize
@@ -34,6 +34,7 @@ from ticketmcp.domain.audit import GENESIS, chain_hash, hash_arguments
 from ticketmcp.domain.cursors import handle_key, term_binding
 from ticketmcp.domain.models import Change, Ticket
 from ticketmcp.domain.risk import RiskRules, approvals_needed, classify
+from ticketmcp.ports import BackendError
 from ticketmcp.server import build_server
 from ticketmcp.service import TicketService
 
@@ -356,6 +357,73 @@ def _words() -> list[dict[str, str]]:
     ]
 
 
+# Addresses an operator might set for a site, good and bad. None is a real site.
+ADDRESSES = (
+    "https://example.atlassian.net",
+    "https://example.atlassian.net/",
+    "https://example.atlassian.net/jira/servicedesk?x=1#y",
+    "https://EXAMPLE.Atlassian.NET",
+    "https://example.atlassian.net:443",
+    "https://example.atlassian.net:8443/",
+    "https://a.b.example.atlassian.net",
+    " https://example.atlassian.net",
+    "\t\n https://example.atlassian.net",
+    "https://example.atlassian.net ",
+    "https://example.atlassian.net\n",
+    "https://example.atlassian.net\r\n",
+    "https://example.atlassian.net\t",
+    "https://example.atlassian.net\u00a0",
+    "\u00a0https://example.atlassian.net",
+    "https://exam\nple.atlassian.net",
+    "https://exam ple.atlassian.net",
+    "https://example.atlassian.net /x",
+    "https:// example.atlassian.net",
+    "HTTPS://example.atlassian.net",
+    "http://example.atlassian.net",
+    "example.atlassian.net",
+    "//example.atlassian.net",
+    "https:example.atlassian.net",
+    "https:///example.atlassian.net",
+    "https://.atlassian.net",
+    "https://atlassian.net",
+    "https://example.atlassian.net.",
+    "https://example.atlassian.net.evil.example.test",
+    "https://evil.example.test/example.atlassian.net",
+    "https://evil.example.test?x=.atlassian.net",
+    "https://evil.example.test#.atlassian.net",
+    "https://example.atlassian.net@evil.example.test",
+    "https://evil.example.test@example.atlassian.net",
+    "https://evil.example.test\\@example.atlassian.net",
+    "https://evil.example.test\\.atlassian.net",
+    "https://example.atlassian.net\\@evil.example.test",
+    "https://evil.example.test%2f.atlassian.net",
+    "https://evil.example.test%00.atlassian.net",
+    "https://evil.example.test\x00.atlassian.net",
+    "https://[::1].atlassian.net",
+    "https://[::1]",
+    "https://exampleatlassian.net",
+    "https://example.atlassian.net\uff0eevil.example.test",
+    "https://\u0435xample.atlassian.net",
+    "https://example.atlassian\u3002net",
+    "ftp://example.atlassian.net",
+    "",
+    " ",
+)
+
+
+def _site_bases() -> list[dict[str, Any]]:
+    """What ``site_base`` makes of each address, or None where it refuses."""
+    out: list[dict[str, Any]] = []
+    for address in ADDRESSES:
+        base: str | None
+        try:
+            base = site_base(address, (".atlassian.net",), "refused")
+        except (BackendError, ValueError):
+            base = None
+        out.append({"address": address, "base": base})
+    return out
+
+
 def build() -> dict[str, Any]:
     return {
         "about": "Synthetic golden vectors written by evals/vectors.py. Do not edit by hand.",
@@ -371,6 +439,7 @@ def build() -> dict[str, Any]:
         "zendesk": zendesk_vectors.build(),
         **fit_vectors.build(),
         "words": _words(),
+        "site_base": _site_bases(),
         "unicode": _unicode(),
     }
 

@@ -314,7 +314,7 @@ func TestCredentialsAreOnlyEverSentToAZendeskHostOverTLS(t *testing.T) {
 	}
 	// Whatever else the address holds, requests go to the host and nowhere else.
 	for _, address := range []string{
-		"https://EXAMPLE.Zendesk.com/", "https://example.zendesk.com:8443/x?y#z", " https://example.zendesk.com ",
+		"https://EXAMPLE.Zendesk.com/", "https://example.zendesk.com:8443/x?y#z", " https://example.zendesk.com\n",
 	} {
 		system := &standin.System{Handle: (&account{}).handle}
 		backend, err := zendesk.New(address, "", zendesk.Options{Transport: system, ClientID: clientID, ClientSecret: secret})

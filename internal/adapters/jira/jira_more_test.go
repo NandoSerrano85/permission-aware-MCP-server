@@ -116,7 +116,8 @@ func TestCredentialsAreOnlyEverSentToAnAtlassianHostOverTLS(t *testing.T) {
 		"https://example.atlassian.net@evil.example.test", "https://evil.example.test/.atlassian.net",
 		"https://evil.example.test#.atlassian.net", "https://evil.example.test?x=.atlassian.net", "example.atlassian.net",
 		"https://[::1]", "https://example.atlassian.net\\@evil.example.test", "https://exampleatlassian.net",
-		"https://example.atlassian.com", "https://api.atlassian.com",
+		"https://example.atlassian.com", "https://api.atlassian.com", "https://example.atlassian.net ",
+		"https://example.atlassian.net\u00a0", "https://exam ple.atlassian.net",
 	} {
 		if _, err := jira.New(address, email, token, jira.Options{}); err == nil || err.Error() != "JIRA_SITE_URL must be an https atlassian.net address" {
 			t.Fatalf("%q: %v", address, err)
@@ -135,7 +136,7 @@ func TestCredentialsAreOnlyEverSentToAnAtlassianHostOverTLS(t *testing.T) {
 	for address, options := range map[string]jira.Options{
 		"https://EXAMPLE.Atlassian.net/":            {},
 		"https://example.atlassian.net:8443/x?y#z":  {},
-		" https://example.atlassian.net ":           {},
+		" https://example.atlassian.net\n":          {},
 		"https://evil.example.test":                 {CloudID: cloud},
 		"":                                          {CloudID: strings.ToUpper(cloud)},
 		"https://example.atlassian.net/wiki/spaces": {CloudID: cloud},

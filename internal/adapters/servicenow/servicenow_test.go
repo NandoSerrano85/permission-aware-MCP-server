@@ -518,7 +518,7 @@ func TestCredentialsAreOnlyEverSentToAServiceNowHostOverTLS(t *testing.T) {
 	// Whatever else the address holds, requests go to the host and nowhere else.
 	for _, address := range []string{
 		"https://DEV00000.Service-Now.com/", "https://dev00000.service-now.com:8443/x?y#z",
-		"https://someone:pw@dev00000.service-now.com", " https://dev00000.service-now.com ", "https://dev.servicenow.com",
+		"https://someone:pw@dev00000.service-now.com", " https://dev00000.service-now.com\n", "https://dev.servicenow.com",
 	} {
 		stand := &instance{answers: []answer{rows}}
 		backend, err := servicenow.New(address, "svc_user", "not-a-real-password", servicenow.Options{Transport: stand})
