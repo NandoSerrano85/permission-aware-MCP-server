@@ -230,6 +230,22 @@ func number(n json.Number) string {
 	return Float(v)
 }
 
+// NumberText is a number as Python's str() writes it once read from JSON: an integer in
+// full, anything with a point or an exponent as a float, and inf, -inf and nan for what is
+// not a number of JSON's.
+func NumberText(n json.Number) string {
+	switch text := number(n); text {
+	case "Infinity":
+		return "inf"
+	case "-Infinity":
+		return "-inf"
+	case "NaN":
+		return "nan"
+	default:
+		return text
+	}
+}
+
 // Decode reads one JSON value, keeping the order of object members and the text of
 // numbers. A repeated member keeps its first place and its last value, as in Python.
 //

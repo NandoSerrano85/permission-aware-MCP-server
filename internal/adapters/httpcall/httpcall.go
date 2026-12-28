@@ -108,6 +108,19 @@ func unreachable(err error) error {
 	return ports.BackendError("ticketing system unreachable (" + Kind(err) + ")")
 }
 
+// dialled reports whether a connection was never made. The dial can be inside another
+// operation: a proxy named in the environment that is not there fails as "proxyconnect".
+func dialled(err error) bool {
+	var operation *net.OpError
+	for errors.As(err, &operation) {
+		if operation.Op == "dial" {
+			return true
+		}
+		err = operation.Err
+	}
+	return false
+}
+
 // Kind names a failure to reach a server, in the words the Python server's HTTP library
 // has for it, so that both servers refuse a call alike. It never holds any of the error's
 // own text.
@@ -122,7 +135,8 @@ func Kind(err error) string {
 		hostname  x509.HostnameError
 		invalid   x509.CertificateInvalidError
 	)
-	dialling := errors.As(err, &lookup) || (errors.As(err, &operation) && operation.Op == "dial")
+	dialling := errors.As(err, &lookup) || dialled(err)
+	errors.As(err, &operation)
 	timedOut := errors.Is(err, context.DeadlineExceeded) || errors.Is(err, os.ErrDeadlineExceeded) ||
 		(errors.As(err, &timeout) && timeout.Timeout())
 	switch {
@@ -161,6 +175,20 @@ func Refused(answer Answer, now float64) error {
 var pythonFloat = regexp.MustCompile(`^[+-]?(?:(?:\d+(?:_\d+)*\.?(?:\d+(?:_\d+)*)?|\.\d+(?:_\d+)*)` +
 	`(?:[eE][+-]?\d+(?:_\d+)*)?|(?i:inf|infinity|nan))$`)
 
+// Float is Python's float() of text, and whether the text is a number there.
+func Float(text string) (float64, bool) {
+	text = strings.Map(asciiDigit, domain.Strip(text))
+	if !pythonFloat.MatchString(text) {
+		return 0, false
+	}
+	if strings.HasSuffix(strings.ToLower(text), "nan") {
+		return math.NaN(), true
+	}
+	// Too large to write down is an infinity: the error is not one.
+	value, _ := strconv.ParseFloat(strings.ReplaceAll(text, "_", ""), 64)
+	return value, true
+}
+
 // RetryAfter is how many seconds a Retry-After header asks for: a number of seconds, or a
 // date. Anything else, or nothing, is DefaultRetryAfter. Never below zero.
 func RetryAfter(value string, now float64) float64 {
@@ -169,14 +197,8 @@ func RetryAfter(value string, now float64) float64 {
 		return DefaultRetryAfter
 	}
 	text = strings.Map(asciiDigit, text)
-	var seconds float64
-	if pythonFloat.MatchString(text) {
-		if strings.HasSuffix(domain.Lower(text), "nan") {
-			return DefaultRetryAfter
-		}
-		// Too large to write down is as long as can be asked for: the error is not one.
-		seconds, _ = strconv.ParseFloat(strings.ReplaceAll(text, "_", ""), 64)
-	} else {
+	seconds, isNumber := Float(text)
+	if !isNumber {
 		when, err := date(text)
 		if err != nil {
 			return DefaultRetryAfter

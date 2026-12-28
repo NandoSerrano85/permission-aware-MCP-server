@@ -109,6 +109,17 @@ func mapped(caser cases.Caser, s string, keep func(rune) bool) string {
 	return out.String() + caser.String(s[from:])
 }
 
+// IsWord reports whether a character is a letter or a digit of any script: what Python's
+// str.isalnum says, and what its regular expressions read as \w, less the underscore.
+func IsWord(r rune) bool { return (unicode.IsLetter(r) || unicode.IsNumber(r)) && !isNewer(r) }
+
+// SearchWords is the letters and digits of a search term, as lower-case words. Each
+// ticketing system's query language has its own operators, and none of them is a letter or
+// a digit. Lower case keeps a word such as OR from being read as one.
+func SearchWords(text string) string {
+	return strings.Join(strings.FieldsFunc(Lower(text), func(r rune) bool { return !IsWord(r) }), " ")
+}
+
 // Length is len() of a Python string: code points, not bytes.
 func Length(s string) int { return utf8.RuneCountInString(s) }
 

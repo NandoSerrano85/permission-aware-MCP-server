@@ -124,6 +124,136 @@ func (p *ScopePolicy) CheckChange(user string, change Change, _ *Ticket) string 
 	return ""
 }
 
+// Names are names a ticketing system has. Nil means each site defines its own, so there is
+// nothing to check against; an empty set means it has none.
+type Names map[string]struct{}
+
+// NamesOf is the set of these names.
+func NamesOf(names ...string) Names {
+	set := Names{}
+	for _, name := range names {
+		set[name] = struct{}{}
+	}
+	return set
+}
+
+func (n Names) sorted() []string {
+	names := make([]string, 0, len(n))
+	for name := range n {
+		names = append(names, name)
+	}
+	slices.Sort(names)
+	return names
+}
+
+// Site is what a live ticketing system says about what a scope file can name. States and
+// Priorities hold case-folded names. BadGroups maps a group the scope file names to why it
+// cannot be used.
+type Site struct {
+	States     Names
+	Priorities Names
+	BadGroups  map[string]string
+}
+
+// Fit is what a ticketing system understands of what a scope file can name. States and
+// Priorities hold case-folded names.
+type Fit struct {
+	States         Names // every state a ticket can be in
+	SettableStates Names // those a change may set
+	Priorities     Names
+	// GroupFormat is what an assignment group's name looks like, or nil for any.
+	GroupFormat *regexp.Regexp
+	// BadGroups maps a group to why the live system cannot use it.
+	BadGroups map[string]string
+	// AnyCase says the system matches state names whatever their case.
+	AnyCase bool
+}
+
+// distinct is the sorted names, each once.
+func distinct(names []string) []string {
+	sorted := slices.Clone(names)
+	slices.Sort(sorted)
+	return slices.Compact(sorted)
+}
+
+// Unfit is what the scope file names that the ticketing system does not have, one line
+// each. A misspelled state or priority in a risk rule would otherwise never match, and the
+// changes it was written for would need one approval.
+func (p *ScopePolicy) Unfit(fit Fit) []string {
+	problems := []string{}
+	users := make([]string, 0, len(p.Users))
+	for name := range p.Users {
+		users = append(users, name)
+	}
+	slices.Sort(users)
+	for _, name := range users {
+		scope := p.Users[name]
+		groups := distinct(scope.AssignmentGroups)
+		if fit.GroupFormat != nil {
+			var other []string
+			for _, group := range groups {
+				if !fit.GroupFormat.MatchString(group) {
+					other = append(other, group)
+				}
+			}
+			if len(other) > 0 {
+				problems = append(problems, fmt.Sprintf("users.%s.assignment_groups: not project keys: %s",
+					name, ReprList(other)))
+			}
+		}
+		for _, group := range groups {
+			if why, bad := fit.BadGroups[group]; bad {
+				problems = append(problems, fmt.Sprintf("users.%s.assignment_groups: %s %s", name, Repr(group), why))
+			}
+		}
+		if fit.SettableStates != nil {
+			fold := func(state string) string { return state }
+			if fit.AnyCase {
+				fold = Fold
+			}
+			have := Names{}
+			for state := range fit.SettableStates {
+				have[fold(state)] = struct{}{}
+			}
+			var other []string
+			for _, state := range distinct(scope.MaySetStates) {
+				if _, known := have[fold(state)]; !known {
+					other = append(other, state)
+				}
+			}
+			if len(other) > 0 {
+				problems = append(problems, fmt.Sprintf("users.%s.may_set_states: %s (use %s)",
+					name, ReprList(other), strings.Join(fit.SettableStates.sorted(), ", ")))
+			}
+		}
+	}
+	for _, rule := range []struct {
+		label  string
+		values []string
+		known  Names
+	}{
+		{"high_risk_states", p.Approvals.HighRiskStates, fit.States},
+		{"high_risk_priorities", p.Approvals.HighRiskPriorities, fit.Priorities},
+		{"low_risk_priorities", p.Approvals.LowRiskPriorities, fit.Priorities},
+	} {
+		if rule.known == nil {
+			continue
+		}
+		var other []string
+		for _, value := range rule.values {
+			if _, known := rule.known[Fold(value)]; !known {
+				other = append(other, value)
+			}
+		}
+		if len(other) > 0 {
+			slices.Sort(other)
+			problems = append(problems, fmt.Sprintf("approvals.%s: %s (there are %s)",
+				rule.label, ReprList(other), strings.Join(rule.known.sorted(), ", ")))
+		}
+	}
+	return problems
+}
+
 func stringList(value any) ([]string, bool) {
 	if value == nil {
 		return nil, true

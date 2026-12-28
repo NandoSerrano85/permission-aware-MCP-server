@@ -230,7 +230,10 @@ func TestAFailureSaysWhatKindItWasAndNothingOfItsCause(t *testing.T) {
 		{"ReadError", &net.OpError{Op: "read", Net: "tcp", Addr: at, Err: errors.New(told)}},
 		{"WriteError", &net.OpError{Op: "write", Net: "tcp", Addr: at, Err: errors.New(told)}},
 		{"RemoteProtocolError", io.ErrUnexpectedEOF},
-		// A proxy that refuses, with its own address and the credentials for it.
+		// A proxy that is not there, and one that refuses, each with its own address and the
+		// credentials for it.
+		{"ConnectError", &net.OpError{Op: "proxyconnect", Net: "tcp", Addr: at, Err: &net.OpError{Op: "dial", Net: "tcp", Addr: at, Err: errors.New(told)}}},
+		{"ConnectTimeout", &net.OpError{Op: "proxyconnect", Net: "tcp", Addr: at, Err: &net.OpError{Op: "dial", Net: "tcp", Addr: at, Err: os.ErrDeadlineExceeded}}},
 		{"NetworkError", &net.OpError{Op: "proxyconnect", Net: "tcp", Addr: at, Err: errors.New(told)}},
 		{"NetworkError", &url.Error{Op: "Post", URL: address, Err: errors.New(told)}},
 		{"NetworkError", errors.New(told)},

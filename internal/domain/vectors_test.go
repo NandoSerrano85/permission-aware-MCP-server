@@ -7,7 +7,9 @@ import (
 	"encoding/json"
 	"os"
 	"reflect"
+	"regexp"
 	"slices"
+	"strconv"
 	"testing"
 	"unicode"
 
@@ -74,7 +76,28 @@ type vectors struct {
 		NotPrintable    [][2]rune         `json:"not_printable"`
 		StrippedAsSpace [][2]rune         `json:"stripped_as_space"`
 		Casefold        map[string][]rune `json:"casefold"`
+		Lower           map[string][]rune `json:"lower"`
+		Upper           map[string][]rune `json:"upper"`
+		SearchWord      [][2]rune         `json:"search_word"`
 	} `json:"unicode"`
+	Words []struct {
+		Text        string `json:"text"`
+		Lower       string `json:"lower"`
+		Upper       string `json:"upper"`
+		SearchWords string `json:"search_words"`
+	} `json:"words"`
+	ScopeFit []struct {
+		Scopes string `json:"scopes"`
+		Has    struct {
+			States         *[]string         `json:"states"`
+			SettableStates *[]string         `json:"settable_states"`
+			Priorities     *[]string         `json:"priorities"`
+			GroupFormat    *string           `json:"group_format"`
+			BadGroups      map[string]string `json:"bad_groups"`
+			AnyCase        bool              `json:"any_case"`
+		} `json:"has"`
+		Problems []string `json:"problems"`
+	} `json:"scope_fit"`
 }
 
 func load(t testing.TB) vectors {
@@ -241,6 +264,7 @@ func TestUnicodeVectors(t *testing.T) {
 		"clean_text_removes": {v.CleanRemoves, removes},
 		"not_printable":      {v.NotPrintable, func(r rune) bool { return !IsPrintable(r) }},
 		"stripped_as_space":  {v.StrippedAsSpace, func(r rune) bool { return Strip(string(r)) == "" }},
+		"search_word":        {v.SearchWord, func(r rune) bool { return SearchWords(string(r)) != "" }},
 	} {
 		// A Go string cannot hold a surrogate, and no message holding a lone one is read.
 		for r := rune(0); r <= unicode.MaxRune; r++ {
@@ -271,6 +295,26 @@ func TestUnicodeVectors(t *testing.T) {
 	for code, folded := range got {
 		t.Errorf("casefold U+%04X: %U here, unchanged in Python", code, folded)
 	}
+	for name, c := range map[string]struct {
+		python map[string][]rune
+		ours   func(string) string
+	}{"lower": {v.Lower, Lower}, "upper": {v.Upper, Upper}} {
+		if len(c.python) < 1000 {
+			t.Fatalf("%s: %d letters", name, len(c.python))
+		}
+		for r := rune(0); r <= unicode.MaxRune; r++ {
+			if surrogate(r) {
+				continue
+			}
+			want, changes := c.python[strconv.Itoa(int(r))]
+			if !changes {
+				want = []rune{r}
+			}
+			if got := c.ours(string(r)); got != string(want) {
+				t.Errorf("%s U+%04X: %U here, %U in Python", name, r, []rune(got), want)
+			}
+		}
+	}
 	// U+A7D3 is old, and its capital, U+A7D2, is new.
 	for _, c := range []struct{ got, want string }{
 		{Upper("a\ua7d3b\ua7d2c"), "A\ua7d3B\ua7d2C"},
@@ -280,6 +324,53 @@ func TestUnicodeVectors(t *testing.T) {
 	} {
 		if c.got != c.want {
 			t.Errorf("%+q, want %+q", c.got, c.want)
+		}
+	}
+}
+
+func TestCaseAndSearchWordVectors(t *testing.T) {
+	v := load(t)
+	if len(v.Words) < 12 {
+		t.Fatalf("%d texts", len(v.Words))
+	}
+	for _, c := range v.Words {
+		if got := Lower(c.Text); got != c.Lower {
+			t.Errorf("lower %+q: %+q, Python %+q", c.Text, got, c.Lower)
+		}
+		if got := Upper(c.Text); got != c.Upper {
+			t.Errorf("upper %+q: %+q, Python %+q", c.Text, got, c.Upper)
+		}
+		if got := SearchWords(c.Text); got != c.SearchWords {
+			t.Errorf("search words %+q: %+q, Python %+q", c.Text, got, c.SearchWords)
+		}
+	}
+}
+
+func TestScopeFitVectors(t *testing.T) {
+	v := load(t)
+	if len(v.ScopeFit) < 15 {
+		t.Fatalf("%d cases", len(v.ScopeFit))
+	}
+	names := func(list *[]string) Names {
+		if list == nil {
+			return nil
+		}
+		return NamesOf(*list...)
+	}
+	for i, c := range v.ScopeFit {
+		policy, err := ParsePolicy([]byte(c.Scopes))
+		if err != nil {
+			t.Fatal(err)
+		}
+		fit := Fit{
+			States: names(c.Has.States), SettableStates: names(c.Has.SettableStates), Priorities: names(c.Has.Priorities),
+			BadGroups: c.Has.BadGroups, AnyCase: c.Has.AnyCase,
+		}
+		if c.Has.GroupFormat != nil {
+			fit.GroupFormat = regexp.MustCompile(`^(?:` + *c.Has.GroupFormat + `)$`)
+		}
+		if got := policy.Unfit(fit); !slices.Equal(got, c.Problems) {
+			t.Errorf("case %d:\ngot  %q\nwant %q", i, got, c.Problems)
 		}
 	}
 }
