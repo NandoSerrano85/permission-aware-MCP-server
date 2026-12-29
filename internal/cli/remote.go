@@ -44,6 +44,9 @@ func (a *App) remoteConfig() (remote.Config, error) {
 		PublicURL: a.Getenv("TICKET_MCP_PUBLIC_URL"), Issuer: a.Getenv("TICKET_MCP_ISSUER"),
 		JWKSURL:    a.Getenv("TICKET_MCP_JWKS_URL"),
 		Algorithms: a.list("TICKET_MCP_ALGORITHMS"), AllowedOrigins: a.list("TICKET_MCP_ALLOWED_ORIGINS"),
+		// Without a client for it there is no approval page.
+		ApprovalClientID:       a.Getenv("TICKET_MCP_APPROVAL_CLIENT_ID"),
+		ApprovalConnectOrigins: a.list("TICKET_MCP_APPROVAL_CONNECT_ORIGINS"),
 	}
 	if err := config.Check(); err != nil {
 		return remote.Config{}, cliError(err.Error())
@@ -69,15 +72,17 @@ func address(options map[string]string) (string, error) {
 	return net.JoinHostPort(host, strconv.Itoa(port)), nil
 }
 
+// NotYet names the parts of the Python server that this one does not have yet.
+var NotYet = []string{"Slack approval", "approval by push (CIBA)", "tenants", "Cedar policies", "tracing",
+	"signed audit checkpoints"}
+
 // serveHTTP serves every user whose requests carry an access token, until it is told to stop.
 func (a *App) serveHTTP(options map[string]string) error {
 	if a.Getenv("TICKET_MCP_USER") != "" {
 		return problem("TICKET_MCP_USER is not used in remote mode, where each request's token names its user; unset it")
 	}
-	for _, name := range []string{"TICKET_MCP_TENANTS", "TICKET_MCP_APPROVAL_CLIENT_ID", "TICKET_MCP_APPROVAL_CONNECT_ORIGINS"} {
-		if domain.Strip(a.Getenv(name)) != "" {
-			return problem("%s is set, and the Go server does not have it yet: use the Python server", name)
-		}
+	if domain.Strip(a.Getenv("TICKET_MCP_TENANTS")) != "" {
+		return problem("TICKET_MCP_TENANTS is set, and the Go server does not have it yet: use the Python server")
 	}
 	if err := a.unportedServer(); err != nil {
 		return err
@@ -119,6 +124,10 @@ func (a *App) serveHTTP(options map[string]string) error {
 	if err != nil {
 		return err
 	}
+	// Said each time it starts, so that nobody takes it for the whole server. A setting for
+	// one of these has already stopped it by now: see unportedServer.
+	log.Warn("the Go server is not the whole server yet", "lacks", strings.Join(NotYet, ", "),
+		"where", "use the Python server where one of these is relied on")
 	// From here on a signal to stop lets the requests under way finish.
 	stopping, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()

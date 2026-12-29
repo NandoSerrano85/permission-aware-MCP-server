@@ -58,6 +58,10 @@ evidence = [
   "tests/test_agent_level.py::test_10_token_is_bound_to_one_change",
   "tests/test_regressions.py::test_a_change_altered_after_approval_cannot_be_committed",
   "tests/test_regressions.py::test_a_change_altered_while_the_operator_reads_it_is_not_approved",
+  "internal/service/asshown_test.go::TestAChangeRewrittenJustBeforeAnApprovalIsWrittenIsNotApproved",
+  "internal/service/asshown_test.go::TestAChangeRewrittenJustBeforeItsTokenIsWrittenIsNotApproved",
+  "internal/service/asshown_test.go::TestAChangeRewrittenAtAnyMomentIsNeverWritten",
+  "internal/adapters/contract_test.go::TestSQLiteKeepsTheContract",
   "eval:write-01", "eval:write-04", "eval:write-05", "eval:write-06", "eval:write-14",
 ]
 
@@ -342,6 +346,22 @@ evidence = [
   "tests/test_approval_page.py::test_the_page_is_served_with_a_strict_policy",
   "tests/test_approval_page.py::test_the_page_has_no_inline_script_or_html_injection_sink",
   "tests/test_approval_page.py::test_a_high_risk_change_takes_two_operators_and_never_the_requester",
+  "internal/remote/page_test.go::TestThePageAnswersAsThePythonServersDoes",
+  "internal/remote/page_test.go::TestSomeoneWhoIsNotAnOperatorIsRefusedAndLogged",
+  "internal/remote/page_test.go::TestATokenWithoutTheApproveScopeIsRefused",
+  "internal/remote/page_test.go::TestAChangeDifferentFromTheOneShownIsNotApproved",
+  "internal/remote/page_test.go::TestThePageIsServedWithAStrictPolicy",
+  "internal/remote/page_test.go::TestThePageHasNoInlineScriptOrHTMLInjectionSink",
+  "internal/remote/page_test.go::TestThePagesFilesAreThePythonServersOwn",
+  "internal/remote/page_test.go::TestUnsafePageSettingsAreRefused",
+  "internal/remote/page_test.go::TestAHighRiskChangeTakesTwoOperatorsAndNeverTheRequester",
+  "internal/remote/page_test.go::TestTwoOperatorsApprovingAtTheSameMomentAreBothRecorded",
+  "tests/test_go_approval_page.py::test_the_page_shows_the_terminals_screen_in_both",
+  "internal/remote/page_guard_test.go::TestOneOperatorPressingManyTimesAtOnceCountsOnce",
+  "internal/remote/page_guard_test.go::TestASubjectThatOnlyLooksLikeAnOperatorsIsNobody",
+  "internal/remote/page_guard_test.go::TestWhatASignedOutRequestCostsIsBounded",
+  "internal/remote/page_guard_test.go::TestNoOtherSiteIsGivenLeaveToCallTheAPI",
+  "internal/remote/page_guard_test.go::TestTheRecordedAnswersKeepThePagesRules",
 ]
 
 [[control]]
@@ -387,6 +407,12 @@ evidence = [
   "tests/test_dashboard.py::test_only_signed_in_operators_see_it",
   "tests/test_dashboard.py::test_it_is_never_cached",
   "tests/test_approval_page.py::test_the_page_has_no_inline_script_or_html_injection_sink",
+  "internal/remote/page_test.go::TestTheConsoleListsWaitingChangesAndNeverANoteOrAToken",
+  "internal/remote/page_test.go::TestOnlySignedInOperatorsSeeTheConsole",
+  "internal/service/console_test.go::TestAnOverviewNamesNoNoteAndNoToken",
+  "tests/test_go_approval_page.py::test_the_console_is_alike",
+  "internal/remote/page_guard_test.go::TestNoRefusalCarriesANoteATokenOrAFingerprint",
+  "internal/remote/page_guard_test.go::TestTheAuditLogOfThePageHoldsNoNoteTokenOrFingerprint",
 ]
 
 [[control]]
@@ -402,6 +428,7 @@ evidence = [
   "tests/test_oversight.py::test_a_quick_approval_is_timed_from_the_first_showing",
   "tests/test_oversight.py::test_the_terminal_report_names_who_is_flagged_and_why",
   "tests/test_dashboard.py::test_review_health_is_timed_from_the_page_showing_the_change",
+  "internal/remote/page_test.go::TestTheConsoleListsWaitingChangesAndNeverANoteOrAToken",
 ]
 
 [[control]]
@@ -466,6 +493,7 @@ cosai = ["T2"]
 evidence = [
   "tests/test_machine_clients.py::test_an_enterprise_sign_in_uses_the_tools_but_cannot_approve",
   "tests/test_machine_clients.py::test_only_the_approval_pages_own_sign_in_approves",
+  "internal/remote/page_test.go::TestATokenIssuedToAnotherClientOrToAProgramCannotApprove",
   "tests/test_machine_clients.py::test_a_program_cannot_approve_in_an_operators_name",
   "tests/test_machine_clients.py::test_a_program_signs_in_with_its_own_credentials_and_waits_for_a_person",
   "tests/test_machine_clients.py::test_a_program_the_scope_file_takes_for_a_person_can_do_nothing",

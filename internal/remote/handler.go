@@ -19,7 +19,8 @@ import (
 	"github.com/NandoSerrano85/permission-aware-MCP-server/internal/service"
 )
 
-// Handler serves the MCP endpoint, and the document that names its authorization server.
+// Handler serves the MCP endpoint, the document that names its authorization server, and
+// the approval page when a client is set up for it.
 type Handler struct {
 	verifier   verifier
 	users      *directory
@@ -30,6 +31,7 @@ type Handler struct {
 	metadata   []byte
 	challenge  string // the part of a challenge that is always the same
 	posts      *mcpserver.Posts
+	page       *page // nil without a client for it
 }
 
 // New makes a Handler. base is what every user's service has in common; maxMessage is the
@@ -62,6 +64,13 @@ func New(config Config, base service.Config, log *slog.Logger, maxMessage int) (
 		challenge: fmt.Sprintf(`resource_metadata="%s", scope="%s %s"`, config.metadataURL(), ReadScope, WriteScope),
 	}
 	h.hosts, h.origins = config.Allowed()
+	if config.ApprovalClientID != "" {
+		// The verifier as it is when a request comes, not as it is now.
+		verify := func(text string) (token, error) { return h.verifier.verify(text) }
+		if h.page, err = newPage(config, base, verify, log); err != nil {
+			return nil, err
+		}
+	}
 	for _, algorithm := range config.algorithms() {
 		h.verifier.algorithms = append(h.verifier.algorithms, jose.SignatureAlgorithm(algorithm))
 	}
@@ -151,7 +160,9 @@ func (h *Handler) route(w http.ResponseWriter, r *http.Request) {
 	case mcpPath + "/", metadataPath + mcpPath + "/":
 		http.Redirect(w, r, strings.TrimSuffix(r.URL.Path, "/"), http.StatusTemporaryRedirect)
 	default:
-		plain(w, http.StatusNotFound, "Not Found")
+		if h.page == nil || !h.page.serve(w, r) {
+			plain(w, http.StatusNotFound, "Not Found")
+		}
 	}
 }
 

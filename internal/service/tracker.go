@@ -686,7 +686,8 @@ func (s *Service) CheckChange(id string) (domain.Object, error) {
 // was given its id, and no person is asked about it.
 func (s *Service) withdraw(pending domain.PendingChange) error {
 	now := s.Clock()
-	taken, err := s.State.Approve(pending.ChangeID, domain.HashToken(domain.Random(32), pending.Fingerprint), now, "void:limit")
+	taken, err := s.State.Approve(pending.ChangeID, pending.Fingerprint,
+		domain.HashToken(domain.Random(32), pending.Fingerprint), now, "void:limit")
 	if err != nil || !taken {
 		return err
 	}

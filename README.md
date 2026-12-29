@@ -767,15 +767,18 @@ server.
 
 It has the four tools over stdio and in remote mode (`serve --http`), SQLite and
 PostgreSQL state, the sample tickets, ServiceNow (with one shared account, or as each
-person with `SERVICENOW_AUTH=per-user`), Jira Service Management and Zendesk, and the
+person with `SERVICENOW_AUTH=per-user`), Jira Service Management and Zendesk, the
+approval page and the operators' console (`TICKET_MCP_APPROVAL_CLIENT_ID`), and the
 commands `approve`, `mode`, `state migrate`, `tools`, `audit show` and `audit verify`.
 
-It does not have these yet: the approval page and console, Slack, approval by push
-(CIBA), tenants, Cedar, tracing and signed checkpoints.
+It does not have these yet: Slack, approval by push (CIBA), tenants, Cedar, tracing and
+signed checkpoints.
 This is on purpose, one part at a time. A setting for a part it lacks stops it at startup
 with an error that names the setting. It never starts and ignores one, because that would
 leave off a protection its operator asked for. A test checks every setting the Python
-server reads against the Go server.
+server reads against the Go server. In remote mode it also says so in its log each time it
+starts, with a warning that lists these parts. Do not run it where one of them is relied
+on: use the Python server there.
 
 In remote mode it has limits the Python server lacks:
 
@@ -790,6 +793,43 @@ In remote mode it has limits the Python server lacks:
 | Stopping (`SIGTERM`, `SIGINT`) | 30 seconds for requests under way | They are cut off, and the exit status is 2 |
 
 Stopping ends open subscriptions at once. A second signal ends the server at once.
+
+Its approval page serves the Python server's own five files, byte for byte, and answers
+the page's calls with the same statuses, headers and JSON: `evals/vectors.json` holds
+351 requests to the Python server's page with its answers, which a Go test replays, and
+`tests/test_go_approval_page.py` runs both servers side by side. The page shows the
+screen that `ticket-mcp approve` prints. It is stricter than the Python server in these
+ways, none of which the page's own script runs into:
+
+- An origin in `TICKET_MCP_APPROVAL_CONNECT_ORIGINS` must be `https`, a host and at most a
+  port, in the characters of a host name (`*` for a wildcard). One with a query, a
+  fragment, a user name or other punctuation stops the server at startup, because it
+  would be written into the page's Content Security Policy as it is.
+- With the page on, the issuer's address must have a plain host too, for the same reason.
+- An approval must be UTF-8 JSON nested no deeper than 200 levels. Another encoding, a
+  byte order mark or deeper nesting is answered `400`.
+- `tz` on `/approve/api/overview` is read in the digits 0 to 9 only.
+- `/approve` followed by an encoded line break is `404`.
+- An approval that takes longer than a minute to arrive is answered `408`, by the limit
+  in the table above.
+
+It also writes an approval, and the token an approval completes, only to a change that is
+still stored with the fingerprint it compared: in SQLite the comparison is part of the
+statement that writes, and in PostgreSQL both happen in one transaction that holds the
+change's row. A change rewritten in between is refused with "this change was altered after
+it was shown; nothing was approved", and the refusal is in the audit log. An operator is
+whoever the scope file gives the token's `sub` to, compared exactly: nothing is trimmed
+or folded, so a subject that only looks like an operator's is nobody, and two users may
+not share a subject. One operator approving twice counts once, however close together.
+
+Before anyone has signed in, the server reads a request's path and its `Authorization`
+header and nothing else: headers past 64 KiB are answered `431`, the query and the body
+are not read, the access log keeps 200 characters of the path and no header, and nothing
+is written to the audit log. The page's API sends no `Access-Control` header and sets no
+cookie, so a page on another site cannot call it with an operator's sign-in.
+
+A change approved on a person's own device (CIBA) is not yet a thing the Go server does,
+so the page never reports one.
 
 Its ServiceNow backend sends the same requests as the Python server's: a test replays the
 Python server's requests and answers, written down in `evals/vectors.json`, against it.

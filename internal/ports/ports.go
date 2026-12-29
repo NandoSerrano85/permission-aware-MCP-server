@@ -84,15 +84,19 @@ type StateStore interface {
 	Cursor(key string) (*domain.SearchCursor, error)
 	PurgeCursors(expiredBefore float64) error
 
-	// Approve attaches an approval; false if the change is unknown, used or approved.
-	Approve(changeID, tokenHash string, tokenExpiresAt float64, approvedBy string) (bool, error)
+	// Approve attaches an approval to the change that has this fingerprint; false if the
+	// change is unknown, used or approved, or is stored with another fingerprint. The check
+	// and the write are one step in the store.
+	Approve(changeID, fingerprint, tokenHash string, tokenExpiresAt float64, approvedBy string) (bool, error)
 	// MarkUsed claims the change for one commit; false if it was already used.
 	MarkUsed(changeID string, at float64) (bool, error)
 	// RecordOutcome keeps what a claimed change's commit returned, once.
 	RecordOutcome(changeID, outcome string) (bool, error)
-	// AddApproval records one operator's approval, and returns whether it was new and
-	// every approver so far, oldest first.
-	AddApproval(changeID, approver string, at float64) (bool, []string, error)
+	// AddApproval records one operator's approval of the change that has this fingerprint,
+	// and returns whether it was new and every approver so far, oldest first. Nothing is
+	// recorded for a change that is not stored with that fingerprint: the check and the
+	// write are one step in the store.
+	AddApproval(changeID, fingerprint, approver string, at float64) (bool, []string, error)
 	Approvals(changeID string) ([]string, error)
 
 	// NoteShown records that an operator was shown a change. Only the first time counts.

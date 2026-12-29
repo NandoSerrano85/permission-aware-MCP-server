@@ -7,6 +7,7 @@ package service
 // low-risk change while an operator has switched automatic approval on.
 
 import (
+	"errors"
 	"fmt"
 	"reflect"
 	"slices"
@@ -234,9 +235,18 @@ func RecordApproval(state ports.StateStore, changeID, approver string, limits do
 			changeID, domain.Visible(approver)),
 			"you asked for this change; a high-risk change needs other operators")
 	}
-	added, approvers, err := state.AddApproval(changeID, approver, now)
+	// From here the store itself holds each write to the change that was just checked: an
+	// approval lands only on a change still stored with this fingerprint.
+	altered := func() error {
+		return refuse(changeID+" was altered after it was stored or shown; not approved",
+			"this change was altered after it was shown; nothing was approved")
+	}
+	added, approvers, err := state.AddApproval(changeID, pending.Fingerprint, approver, now)
 	if err != nil {
 		return none, err
+	}
+	if !added && !slices.Contains(approvers, approver) {
+		return none, altered()
 	}
 	if !added {
 		return none, ApprovalError("you have already approved this change; it needs a different operator")
@@ -252,12 +262,19 @@ func RecordApproval(state ports.StateStore, changeID, approver string, limits do
 		return progress, err
 	}
 	token := domain.Random(18)
-	approved, err := state.Approve(changeID, domain.HashToken(token, pending.Fingerprint),
+	approved, err := state.Approve(changeID, pending.Fingerprint, domain.HashToken(token, pending.Fingerprint),
 		now+float64(limits.ApprovalTokenMinutes*60), strings.Join(approvers, " and "))
 	if err != nil {
 		return none, err
 	}
 	if !approved {
+		stored, err := state.Pending(changeID)
+		if err != nil {
+			return none, err
+		}
+		if stored != nil && stored.Fingerprint != pending.Fingerprint {
+			return none, altered()
+		}
 		return none, ApprovalError("this change was already approved or committed")
 	}
 	detail := where
@@ -269,6 +286,33 @@ func RecordApproval(state ports.StateStore, changeID, approver string, limits do
 	}
 	progress.Token = token
 	return progress, nil
+}
+
+// ErrUnknownChange means that no pending change has the id.
+var ErrUnknownChange = errors.New("no pending change with this id")
+
+// ApproveAsShown records an approval given away from the terminal, of the change shown as
+// fingerprint: on the approval page. The operator saw the change some time before
+// approving it. If the stored change is no longer the one they saw, nothing is approved,
+// and the refusal is logged under session, with channel naming where it came from.
+func ApproveAsShown(state ports.StateStore, changeID, approver, fingerprint string, limits domain.Limits,
+	clock Clock, channel, session string) (Progress, error) {
+	pending, err := state.Pending(changeID)
+	if err != nil {
+		return Progress{}, err
+	}
+	if pending == nil {
+		return Progress{}, ErrUnknownChange
+	}
+	if fingerprint != pending.Fingerprint {
+		if _, err := state.AppendAudit(clock(), session, approver, "approve",
+			domain.HashArguments(domain.Object{{Key: "change_id", Value: changeID}}), "refused",
+			channel+": "+changeID+" differs from the change shown; not approved"); err != nil {
+			return Progress{}, err
+		}
+		return Progress{}, ApprovalError("this change differs from the one you were shown; nothing was approved")
+	}
+	return RecordApproval(state, changeID, approver, limits, clock, pending, channel)
 }
 
 // Approve approves a change one operator is enough for, and returns its one-time token.

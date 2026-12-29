@@ -18,6 +18,29 @@ change what tools return.
   again. Pausing the server stops approvals too. A state store is a tracker server's or a
   ticket server's, never both: the Go server refuses to start on the other kind's.
 
+- Go server: the approval page and the operators' console, with the Python server's
+  settings (`TICKET_MCP_APPROVAL_CLIENT_ID`, `TICKET_MCP_APPROVAL_CONNECT_ORIGINS`). It
+  serves the same five files and answers the page's calls with the same statuses, headers
+  and JSON: `evals/vectors.json` holds 351 recorded requests with the Python server's
+  answers, which the Go tests replay, and a new test file runs both servers side by side,
+  including operators approving at the same moment and the page's screen against the
+  terminal's. It is stricter about what may stand in the page's Content Security Policy
+  and about how an approval is encoded; the README lists each difference.
+
+- Go server: an approval, and the token an approval completes, is written only to a
+  change still stored with the fingerprint that was compared, in the same statement
+  (SQLite) or transaction (PostgreSQL). A change rewritten between the comparison and the
+  write is refused and the refusal is logged. `Approve` and `AddApproval` of the state
+  store take the fingerprint. New tests: one operator approving many times at once counts
+  once, on both stores and through the page; a subject that only looks like an operator's
+  is nobody; what a signed-out request can cost is bounded; no refusal carries a note, a
+  token or a fingerprint; and the page's rules are checked on the recorded answers
+  themselves, with a list of every field an answer may carry.
+
+- Go server: in remote mode it logs a warning each time it starts that names the parts
+  it lacks (Slack approval, approval by push, tenants, Cedar policies, tracing, signed
+  audit checkpoints). A setting for one of them still stops it at startup.
+
 - Go server: `TICKET_MCP_BACKEND=jira` and `zendesk`, with the Python server's settings
   (`JIRA_SITE_URL`, `JIRA_EMAIL`, `JIRA_API_TOKEN`, `JIRA_CLOUD_ID`, `JIRA_TRANSITIONS`;
   `ZENDESK_URL` and either `ZENDESK_OAUTH_TOKEN` or `ZENDESK_CLIENT_ID` with

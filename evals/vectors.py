@@ -23,7 +23,13 @@ from typing import Any
 from mcp import Client
 from mcp.types import TextContent
 
-from evals import fit_vectors, jira_vectors, servicenow_vectors, zendesk_vectors
+from evals import (
+    fit_vectors,
+    jira_vectors,
+    page_vectors,
+    servicenow_vectors,
+    zendesk_vectors,
+)
 from ticketmcp.adapters.fake_backend import FakeBackend
 from ticketmcp.adapters.http import search_words, site_base
 from ticketmcp.adapters.state_sqlite import SqliteState
@@ -440,6 +446,7 @@ def build() -> dict[str, Any]:
         **fit_vectors.build(),
         "words": _words(),
         "site_base": _site_bases(),
+        "approval_page": page_vectors.build(),
         "unicode": _unicode(),
     }
 

@@ -353,13 +353,16 @@ func (s *State) PurgePending(expiredBefore float64) error {
 	})
 }
 
-// AddApproval records one approval and returns every approver so far.
-func (s *State) AddApproval(changeID, approver string, at float64) (added bool, approvers []string, err error) {
+// AddApproval records one approval of the change stored with this fingerprint, and returns
+// every approver so far.
+func (s *State) AddApproval(changeID, fingerprint, approver string, at float64) (added bool, approvers []string, err error) {
 	s.turn.Lock()
 	defer s.turn.Unlock()
 	err = s.transaction(func(c conn) error {
 		if added, err = changedOne(c.exec(
-			"INSERT INTO approvals VALUES (?, ?, ?) ON CONFLICT DO NOTHING", changeID, approver, at)); err != nil {
+			"INSERT INTO approvals SELECT ?, ?, ? WHERE EXISTS "+
+				"(SELECT 1 FROM pending WHERE change_id = ? AND fingerprint = ?) ON CONFLICT DO NOTHING",
+			changeID, approver, at, changeID, fingerprint)); err != nil {
 			return err
 		}
 		approvers, err = names(c.query(approversQuery, changeID))
@@ -517,14 +520,15 @@ func (s *State) PurgeCursors(expiredBefore float64) error {
 	return err
 }
 
-// Approve attaches an approval. False if the change is unknown, used or already approved.
-func (s *State) Approve(changeID, tokenHash string, tokenExpiresAt float64, approvedBy string) (bool, error) {
+// Approve attaches an approval. False if the change is unknown, used or already approved,
+// or is not stored with this fingerprint.
+func (s *State) Approve(changeID, fingerprint, tokenHash string, tokenExpiresAt float64, approvedBy string) (bool, error) {
 	s.turn.Lock()
 	defer s.turn.Unlock()
 	return changedOne(s.db.Exec(
 		"UPDATE pending SET token_hash = ?, token_expires_at = ?, approved_by = ? "+
-			"WHERE change_id = ? AND used_at IS NULL AND token_hash IS NULL",
-		tokenHash, tokenExpiresAt, approvedBy, changeID))
+			"WHERE change_id = ? AND fingerprint = ? AND used_at IS NULL AND token_hash IS NULL",
+		tokenHash, tokenExpiresAt, approvedBy, changeID, fingerprint))
 }
 
 // MarkUsed claims the change for one commit. The WHERE clause makes this single-use.
