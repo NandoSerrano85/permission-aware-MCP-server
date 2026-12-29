@@ -58,6 +58,10 @@ evidence = [
   "tests/test_agent_level.py::test_10_token_is_bound_to_one_change",
   "tests/test_regressions.py::test_a_change_altered_after_approval_cannot_be_committed",
   "tests/test_regressions.py::test_a_change_altered_while_the_operator_reads_it_is_not_approved",
+  "internal/service/asshown_test.go::TestAChangeRewrittenJustBeforeAnApprovalIsWrittenIsNotApproved",
+  "internal/service/asshown_test.go::TestAChangeRewrittenJustBeforeItsTokenIsWrittenIsNotApproved",
+  "internal/service/asshown_test.go::TestAChangeRewrittenAtAnyMomentIsNeverWritten",
+  "internal/adapters/contract_test.go::TestSQLiteKeepsTheContract",
   "eval:write-01", "eval:write-04", "eval:write-05", "eval:write-06", "eval:write-14",
 ]
 
@@ -353,6 +357,11 @@ evidence = [
   "internal/remote/page_test.go::TestAHighRiskChangeTakesTwoOperatorsAndNeverTheRequester",
   "internal/remote/page_test.go::TestTwoOperatorsApprovingAtTheSameMomentAreBothRecorded",
   "tests/test_go_approval_page.py::test_the_page_shows_the_terminals_screen_in_both",
+  "internal/remote/page_guard_test.go::TestOneOperatorPressingManyTimesAtOnceCountsOnce",
+  "internal/remote/page_guard_test.go::TestASubjectThatOnlyLooksLikeAnOperatorsIsNobody",
+  "internal/remote/page_guard_test.go::TestWhatASignedOutRequestCostsIsBounded",
+  "internal/remote/page_guard_test.go::TestNoOtherSiteIsGivenLeaveToCallTheAPI",
+  "internal/remote/page_guard_test.go::TestTheRecordedAnswersKeepThePagesRules",
 ]
 
 [[control]]
@@ -402,6 +411,8 @@ evidence = [
   "internal/remote/page_test.go::TestOnlySignedInOperatorsSeeTheConsole",
   "internal/service/console_test.go::TestAnOverviewNamesNoNoteAndNoToken",
   "tests/test_go_approval_page.py::test_the_console_is_alike",
+  "internal/remote/page_guard_test.go::TestNoRefusalCarriesANoteATokenOrAFingerprint",
+  "internal/remote/page_guard_test.go::TestTheAuditLogOfThePageHoldsNoNoteTokenOrFingerprint",
 ]
 
 [[control]]
