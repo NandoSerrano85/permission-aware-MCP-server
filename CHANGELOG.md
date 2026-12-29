@@ -18,6 +18,15 @@ change what tools return.
   again. Pausing the server stops approvals too. A state store is a tracker server's or a
   ticket server's, never both: the Go server refuses to start on the other kind's.
 
+- Go server: the approval page and the operators' console, with the Python server's
+  settings (`TICKET_MCP_APPROVAL_CLIENT_ID`, `TICKET_MCP_APPROVAL_CONNECT_ORIGINS`). It
+  serves the same five files and answers the page's calls with the same statuses, headers
+  and JSON: `evals/vectors.json` holds 351 recorded requests with the Python server's
+  answers, which the Go tests replay, and a new test file runs both servers side by side,
+  including operators approving at the same moment and the page's screen against the
+  terminal's. It is stricter about what may stand in the page's Content Security Policy
+  and about how an approval is encoded; the README lists each difference.
+
 - Go server: `TICKET_MCP_BACKEND=jira` and `zendesk`, with the Python server's settings
   (`JIRA_SITE_URL`, `JIRA_EMAIL`, `JIRA_API_TOKEN`, `JIRA_CLOUD_ID`, `JIRA_TRANSITIONS`;
   `ZENDESK_URL` and either `ZENDESK_OAUTH_TOKEN` or `ZENDESK_CLIENT_ID` with

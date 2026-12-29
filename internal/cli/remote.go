@@ -44,6 +44,9 @@ func (a *App) remoteConfig() (remote.Config, error) {
 		PublicURL: a.Getenv("TICKET_MCP_PUBLIC_URL"), Issuer: a.Getenv("TICKET_MCP_ISSUER"),
 		JWKSURL:    a.Getenv("TICKET_MCP_JWKS_URL"),
 		Algorithms: a.list("TICKET_MCP_ALGORITHMS"), AllowedOrigins: a.list("TICKET_MCP_ALLOWED_ORIGINS"),
+		// Without a client for it there is no approval page.
+		ApprovalClientID:       a.Getenv("TICKET_MCP_APPROVAL_CLIENT_ID"),
+		ApprovalConnectOrigins: a.list("TICKET_MCP_APPROVAL_CONNECT_ORIGINS"),
 	}
 	if err := config.Check(); err != nil {
 		return remote.Config{}, cliError(err.Error())
@@ -74,10 +77,8 @@ func (a *App) serveHTTP(options map[string]string) error {
 	if a.Getenv("TICKET_MCP_USER") != "" {
 		return problem("TICKET_MCP_USER is not used in remote mode, where each request's token names its user; unset it")
 	}
-	for _, name := range []string{"TICKET_MCP_TENANTS", "TICKET_MCP_APPROVAL_CLIENT_ID", "TICKET_MCP_APPROVAL_CONNECT_ORIGINS"} {
-		if domain.Strip(a.Getenv(name)) != "" {
-			return problem("%s is set, and the Go server does not have it yet: use the Python server", name)
-		}
+	if domain.Strip(a.Getenv("TICKET_MCP_TENANTS")) != "" {
+		return problem("TICKET_MCP_TENANTS is set, and the Go server does not have it yet: use the Python server")
 	}
 	if err := a.unportedServer(); err != nil {
 		return err

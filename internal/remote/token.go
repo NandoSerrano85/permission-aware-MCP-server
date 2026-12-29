@@ -21,7 +21,8 @@ const leeway = 30
 type token struct {
 	subject string
 	scopes  []string
-	machine bool // issued to a program for itself, with no person
+	machine bool   // issued to a program for itself, with no person
+	client  string // the client it was issued to, or "unknown"
 }
 
 func (t token) has(scope string) bool { return slices.Contains(t.scopes, scope) }
@@ -104,7 +105,12 @@ func (v verifier) check(claims domain.Object) (token, error) {
 	if subject == "" {
 		return refuse("it has no subject")
 	}
-	return token{subject: subject, scopes: scopes(claims), machine: isMachine(claims, subject)}, nil
+	client := issuedTo(claims)
+	made := token{subject: subject, scopes: scopes(claims), machine: isMachine(claims, subject, client), client: client}
+	if client == "" {
+		made.client = "unknown"
+	}
+	return made, nil
 }
 
 // claimed is a claim that must be text, or "".
@@ -138,17 +144,21 @@ func isFor(audience any, server string) bool {
 	return audience == server
 }
 
+// issuedTo is the client a token was issued to, or "": client_id (RFC 9068), azp (Auth0,
+// Entra and Keycloak), cid (Okta) or appid (Entra's older tokens).
+func issuedTo(claims domain.Object) string {
+	for _, name := range []string{"client_id", "azp", "cid", "appid"} {
+		if client := claimed(claims, name); client != "" {
+			return client
+		}
+	}
+	return ""
+}
+
 // isMachine reports a token that says it was issued to a program for itself: its subject is
 // the client it was issued to (RFC 9068), or Entra's idtyp or Auth0's gty says so. Not every
 // authorization server says, so this is a backstop to `service = true` in the scope file.
-func isMachine(claims domain.Object, subject string) bool {
-	client := ""
-	// RFC 9068; Auth0, Entra and Keycloak; Okta; and Entra's older tokens.
-	for _, name := range []string{"client_id", "azp", "cid", "appid"} {
-		if client = claimed(claims, name); client != "" {
-			break
-		}
-	}
+func isMachine(claims domain.Object, subject, client string) bool {
 	return subject == client || claimed(claims, "idtyp") == "app" || claimed(claims, "gty") == "client-credentials"
 }
 

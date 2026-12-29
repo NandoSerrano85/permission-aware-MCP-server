@@ -45,6 +45,12 @@ type Config struct {
 	JWKSURL        string
 	Algorithms     []string // RS256 and ES256 when empty
 	AllowedOrigins []string
+	// ApprovalClientID is the OAuth client the approval page signs operators in with.
+	// Without it there is no approval page.
+	ApprovalClientID string
+	// ApprovalConnectOrigins are the origins the approval page may call besides the
+	// issuer's: a token endpoint on another host.
+	ApprovalConnectOrigins []string
 	// BackendFor, when set, is the ticketing system as each user's own account there. Each
 	// user is then held to their own rate limits by the ticketing system.
 	BackendFor func(user string) ports.TicketBackend
@@ -115,7 +121,42 @@ func (c Config) Check() error {
 				domain.Repr(origin))
 		}
 	}
+	if c.ApprovalClientID != "" &&
+		(domain.Strip(c.ApprovalClientID) == "" || !domain.Printable(c.ApprovalClientID)) {
+		return unsafe("the approval page's client id must be a non-empty string")
+	}
+	for _, origin := range c.ApprovalConnectOrigins {
+		parsed := split(origin)
+		if parsed.Scheme != "https" || !isSource(origin, parsed) {
+			return unsafe("approval page origin %s must be https and a host only, such as https://login.example.com",
+				domain.Repr(origin))
+		}
+	}
+	if issuer := split(c.Issuer); c.ApprovalClientID != "" && !isSource(issuer.Scheme+"://"+issuer.Host, issuer) {
+		return unsafe("the issuer's address is not one the approval page's security policy can name: " +
+			"it must be a scheme, a host and at most a port")
+	}
 	return nil
+}
+
+// isSource reports an origin that can stand in a content security policy as it is: a scheme,
+// a host and at most a port, in the characters a host name is written in. Anything else
+// could end the list of sources it stands in and start a directive of its own.
+func isSource(origin string, parsed *url.URL) bool {
+	_, host, found := strings.Cut(origin, "://")
+	if !found || parsed.Hostname() == "" || parsed.User != nil || host != parsed.Host {
+		return false
+	}
+	return strings.Trim(host, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789.-_*:[]") == ""
+}
+
+// connectSources is what the approval page may call: this server, the issuer, and the
+// origins it was given besides.
+func (c Config) connectSources() string {
+	issuer := split(c.Issuer)
+	origins := append([]string{issuer.Scheme + "://" + issuer.Host}, c.ApprovalConnectOrigins...)
+	slices.Sort(origins)
+	return strings.Join(append([]string{"'self'"}, slices.Compact(origins)...), " ")
 }
 
 func (c Config) resource() string { return strings.TrimRight(c.PublicURL, "/") }

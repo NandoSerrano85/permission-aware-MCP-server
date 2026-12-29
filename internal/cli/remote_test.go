@@ -2,9 +2,11 @@ package cli
 
 import (
 	"context"
+	"errors"
 	"io"
 	"net"
 	"net/http"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -106,5 +108,36 @@ func TestAServerThatCannotServeSaysSo(t *testing.T) {
 	err = serveUntil(context.Background(), &http.Server{}, listener, time.Second, func() { t.Error("released") })
 	if err == nil {
 		t.Fatal("no error")
+	}
+}
+
+// The approval page is on when a client is named for it, and its settings are the two the
+// Python server reads. tests/test_go_approval_page.py starts both servers with them.
+func TestThePagesSettingsAreTheOnesRead(t *testing.T) {
+	env := map[string]string{
+		"TICKET_MCP_PUBLIC_URL": "https://mcp.example.test/mcp", "TICKET_MCP_ISSUER": "https://idp.example.test",
+		"TICKET_MCP_JWKS_URL": "https://idp.example.test/keys", "TICKET_MCP_ALLOWED_ORIGINS": "https://app.example.test",
+	}
+	app := &App{Getenv: func(name string) string { return env[name] }}
+	config, err := app.remoteConfig()
+	if err != nil || config.ApprovalClientID != "" || config.ApprovalConnectOrigins != nil {
+		t.Fatalf("with neither set: %+v, %v", config, err)
+	}
+	env["TICKET_MCP_APPROVAL_CLIENT_ID"] = "approval-page"
+	env["TICKET_MCP_APPROVAL_CONNECT_ORIGINS"] = " https://tokens.example.test ,https://a.example.test,, "
+	config, err = app.remoteConfig()
+	if err != nil || config.ApprovalClientID != "approval-page" || !slices.Equal(config.ApprovalConnectOrigins,
+		[]string{"https://tokens.example.test", "https://a.example.test"}) {
+		t.Fatalf("with both set: %+v, %v", config, err)
+	}
+	if !slices.Equal(config.AllowedOrigins, []string{"https://app.example.test"}) {
+		t.Fatalf("%q", config.AllowedOrigins)
+	}
+	// And what is unsafe in them ends the command as any other setting does.
+	env["TICKET_MCP_APPROVAL_CONNECT_ORIGINS"] = "http://tokens.example.test"
+	_, err = app.remoteConfig()
+	var refused cliError
+	if !errors.As(err, &refused) || !strings.Contains(err.Error(), "approval page origin 'http://tokens.example.test' must be https") {
+		t.Fatalf("%v", err)
 	}
 }

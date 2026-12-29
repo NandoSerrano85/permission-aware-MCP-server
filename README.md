@@ -767,11 +767,12 @@ server.
 
 It has the four tools over stdio and in remote mode (`serve --http`), SQLite and
 PostgreSQL state, the sample tickets, ServiceNow (with one shared account, or as each
-person with `SERVICENOW_AUTH=per-user`), Jira Service Management and Zendesk, and the
+person with `SERVICENOW_AUTH=per-user`), Jira Service Management and Zendesk, the
+approval page and the operators' console (`TICKET_MCP_APPROVAL_CLIENT_ID`), and the
 commands `approve`, `mode`, `state migrate`, `tools`, `audit show` and `audit verify`.
 
-It does not have these yet: the approval page and console, Slack, approval by push
-(CIBA), tenants, Cedar, tracing and signed checkpoints.
+It does not have these yet: Slack, approval by push (CIBA), tenants, Cedar, tracing and
+signed checkpoints.
 This is on purpose, one part at a time. A setting for a part it lacks stops it at startup
 with an error that names the setting. It never starts and ignores one, because that would
 leave off a protection its operator asked for. A test checks every setting the Python
@@ -790,6 +791,28 @@ In remote mode it has limits the Python server lacks:
 | Stopping (`SIGTERM`, `SIGINT`) | 30 seconds for requests under way | They are cut off, and the exit status is 2 |
 
 Stopping ends open subscriptions at once. A second signal ends the server at once.
+
+Its approval page serves the Python server's own five files, byte for byte, and answers
+the page's calls with the same statuses, headers and JSON: `evals/vectors.json` holds
+351 requests to the Python server's page with its answers, which a Go test replays, and
+`tests/test_go_approval_page.py` runs both servers side by side. The page shows the
+screen that `ticket-mcp approve` prints. It is stricter than the Python server in these
+ways, none of which the page's own script runs into:
+
+- An origin in `TICKET_MCP_APPROVAL_CONNECT_ORIGINS` must be `https`, a host and at most a
+  port, in the characters of a host name (`*` for a wildcard). One with a query, a
+  fragment, a user name or other punctuation stops the server at startup, because it
+  would be written into the page's Content Security Policy as it is.
+- With the page on, the issuer's address must have a plain host too, for the same reason.
+- An approval must be UTF-8 JSON nested no deeper than 200 levels. Another encoding, a
+  byte order mark or deeper nesting is answered `400`.
+- `tz` on `/approve/api/overview` is read in the digits 0 to 9 only.
+- `/approve` followed by an encoded line break is `404`.
+- An approval that takes longer than a minute to arrive is answered `408`, by the limit
+  in the table above.
+
+A change approved on a person's own device (CIBA) is not yet a thing the Go server does,
+so the page never reports one.
 
 Its ServiceNow backend sends the same requests as the Python server's: a test replays the
 Python server's requests and answers, written down in `evals/vectors.json`, against it.

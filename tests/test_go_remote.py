@@ -780,6 +780,33 @@ SETTINGS: dict[str, tuple[dict[str, str | None], list[str]]] = {
     "port": ({}, ["--port", "70000"]),
     "tools": ({"TICKET_MCP_TOOLS": "no_such_tool"}, []),
     "read only": ({"TICKET_MCP_READ_ONLY": "maybe"}, []),
+    "page's client": ({"TICKET_MCP_APPROVAL_CLIENT_ID": " "}, []),
+    "page's client, unreadable": ({"TICKET_MCP_APPROVAL_CLIENT_ID": "page\x1b[2J"}, []),
+    "page's origin, http": (
+        {
+            "TICKET_MCP_APPROVAL_CLIENT_ID": "approval-page",
+            "TICKET_MCP_APPROVAL_CONNECT_ORIGINS": "https://a.example.test, http://b.example.test",
+        },
+        [],
+    ),
+    "page's origin, a path": (
+        {
+            "TICKET_MCP_APPROVAL_CLIENT_ID": "approval-page",
+            "TICKET_MCP_APPROVAL_CONNECT_ORIGINS": "https://a.example.test/token",
+        },
+        [],
+    ),
+    "page's origin, no host": (
+        {
+            "TICKET_MCP_APPROVAL_CLIENT_ID": "approval-page",
+            "TICKET_MCP_APPROVAL_CONNECT_ORIGINS": "https://",
+        },
+        [],
+    ),
+    "page's origin and no page": (
+        {"TICKET_MCP_APPROVAL_CONNECT_ORIGINS": "http://b.example.test"},
+        [],
+    ),
 }
 
 
@@ -822,6 +849,8 @@ SERVED = {
     "TICKET_MCP_JWKS_URL",
     "TICKET_MCP_ALGORITHMS",
     "TICKET_MCP_ALLOWED_ORIGINS",
+    "TICKET_MCP_APPROVAL_CLIENT_ID",
+    "TICKET_MCP_APPROVAL_CONNECT_ORIGINS",
     "TICKET_MCP_SCOPES",
     "TICKET_MCP_STATE",
     "TICKET_MCP_STATE_URL",
@@ -851,8 +880,6 @@ SERVED = {
 }
 # It does not start with one of these, each of a part that it does not have yet:
 NOT_PORTED = [
-    "TICKET_MCP_APPROVAL_CLIENT_ID",
-    "TICKET_MCP_APPROVAL_CONNECT_ORIGINS",
     "TICKET_MCP_TENANTS",
     "TICKET_MCP_TENANT",
     "TICKET_MCP_CIBA_CLIENT_ID",
