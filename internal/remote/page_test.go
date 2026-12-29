@@ -109,6 +109,16 @@ func seed(t *testing.T, state ports.StateStore, steps [][]json.RawMessage) (chan
 	for _, step := range steps {
 		text := func(i int) string { return read[string](t, step[i]) }
 		number := func(i int) float64 { return read[float64](t, step[i]) }
+		// stored is the fingerprint a change is stored with: these steps stand in for
+		// approvals given earlier, of the change as it was then.
+		stored := func(id string) string {
+			pending, err := state.Pending(id)
+			check(err)
+			if pending == nil {
+				t.Fatal("no change " + id)
+			}
+			return pending.Fingerprint
+		}
 		switch name := text(0); name {
 		case "pending":
 			made := read[struct {
@@ -134,10 +144,10 @@ func seed(t *testing.T, state ports.StateStore, steps [][]json.RawMessage) (chan
 			}))
 			changes = append(changes, made.ChangeID)
 		case "approval":
-			_, _, err := state.AddApproval(text(1), text(2), number(3))
+			_, _, err := state.AddApproval(text(1), stored(text(1)), text(2), number(3))
 			check(err)
 		case "approve":
-			_, err := state.Approve(text(1), text(2), number(3), text(4))
+			_, err := state.Approve(text(1), stored(text(1)), text(2), number(3), text(4))
 			check(err)
 		case "used":
 			_, err := state.MarkUsed(text(1), number(2))

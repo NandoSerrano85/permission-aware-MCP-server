@@ -105,6 +105,16 @@ func newDesk(t *testing.T) *desk {
 
 func (d *desk) clock() float64 { return d.now }
 
+// stored is a proposal as the store holds it.
+func (d *desk) stored(id string) domain.PendingChange {
+	d.t.Helper()
+	pending, err := d.state.Pending(id)
+	if err != nil || pending == nil {
+		d.t.Fatal(id, err)
+	}
+	return *pending
+}
+
 func (d *desk) agent(user string) *service.Service {
 	return service.New(service.Config{Tracker: d.tracker, Policy: d.policy, State: d.state, Clock: d.clock,
 		User: user, Session: "s-" + user})
@@ -375,7 +385,7 @@ func TestAProposalGivesTheAgentNothingThatCouldApplyIt(t *testing.T) {
 	refused(t, err, "a person approves it in the tracker's own inbox")
 	// Had a token been minted for it all the same, no commit would find the proposal.
 	token := "tok-" + domain.Random(12)
-	if ok, err := d.state.Approve(id, domain.HashToken(token, pending.Fingerprint), d.now+300, "ana"); err != nil || !ok {
+	if ok, err := d.state.Approve(id, pending.Fingerprint, domain.HashToken(token, pending.Fingerprint), d.now+300, "ana"); err != nil || !ok {
 		t.Fatal(ok, err)
 	}
 	_, err = d.agent("legacy").CommitChange(id, token)
@@ -687,7 +697,7 @@ func TestADecisionCutOffHalfWayStaysWhereApproversSeeItUntilItIsFinished(t *test
 
 	// A rejection the server stopped in the middle of: taken, never settled.
 	third := d.propose("builder", service.Proposed{Kind: "update", Issue: str(d.two), Priority: str("high")})
-	if taken, err := d.state.Approve(third, "h", d.now, "reject:person:Ana"); err != nil || !taken {
+	if taken, err := d.state.Approve(third, d.stored(third).Fingerprint, "h", d.now, "reject:person:Ana"); err != nil || !taken {
 		t.Fatal(taken, err)
 	}
 	if got := listed(people); len(got) != 1 || got[0].ID != third || got[0].Unfinished != "rejection" {

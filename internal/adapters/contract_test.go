@@ -81,7 +81,7 @@ func work(job []string) error {
 			}
 		}
 	case "approve":
-		_, _, err = state.AddApproval("chg_1", "op"+job[3], 1_001)
+		_, _, err = state.AddApproval("chg_1", printed, "op"+job[3], 1_001)
 	}
 	return err
 }
@@ -174,10 +174,13 @@ func text(s string) *string { return &s }
 
 func number(f float64) *float64 { return &f }
 
+// printed is the fingerprint every change of these tests is stored with.
+var printed = strings.Repeat("f", 64)
+
 func pending(id string, expiresAt float64) domain.PendingChange {
 	return domain.PendingChange{
 		ChangeID: id, User: "alice", TicketNumber: "INC0010001", TicketSysID: "sys1", TicketVersion: "3",
-		Change: domain.Change{WorkNote: text("checked the logs")}, Fingerprint: strings.Repeat("f", 64),
+		Change: domain.Change{WorkNote: text("checked the logs")}, Fingerprint: printed,
 		CreatedAt: 1_000, ExpiresAt: expiresAt, Risk: domain.Normal, ApprovalsNeeded: 1,
 	}
 }
@@ -252,9 +255,9 @@ var contract = []struct {
 	{"a change is approved once", func(t *testing.T, s store, _ place) {
 		hash := strings.Repeat("h", 64)
 		must(t, s.AddPending(pending("chg_1", 2_000)))
-		yes(t)(s.Approve("chg_1", hash, 1_300, "operator"))
-		no(t)(s.Approve("chg_1", strings.Repeat("x", 64), 1_300, "someone else"))
-		no(t)(s.Approve("chg_nope", hash, 1_300, "operator"))
+		yes(t)(s.Approve("chg_1", printed, hash, 1_300, "operator"))
+		no(t)(s.Approve("chg_1", printed, strings.Repeat("x", 64), 1_300, "someone else"))
+		no(t)(s.Approve("chg_nope", printed, hash, 1_300, "operator"))
 		want := pending("chg_1", 2_000)
 		want.TokenHash, want.TokenExpiresAt, want.ApprovedBy = &hash, number(1_300), text("operator")
 		same(t, found(t, s, "chg_1"), &want)
@@ -286,7 +289,7 @@ var contract = []struct {
 			}
 		}
 		same(t, winners, 1)
-		no(t)(s.Approve("chg_1", strings.Repeat("h", 64), 1, "late")) // a used change cannot be approved
+		no(t)(s.Approve("chg_1", printed, strings.Repeat("h", 64), 1, "late")) // a used change cannot be approved
 	}},
 	{"audit entries chain and filter by session", func(t *testing.T, s store, _ place) {
 		for i := range 5 {
@@ -368,7 +371,7 @@ var contract = []struct {
 			new  bool
 			want []string
 		}{{"bob", true, []string{"bob"}}, {"bob", false, []string{"bob"}}, {"carol", true, []string{"bob", "carol"}}} {
-			added, so, err := s.AddApproval("chg_1", step.who, float64(1_001+len(step.want)))
+			added, so, err := s.AddApproval("chg_1", printed, step.who, float64(1_001+len(step.want)))
 			must(t, err)
 			same(t, []any{added, so}, []any{step.new, step.want})
 		}
@@ -380,7 +383,7 @@ var contract = []struct {
 			must(t, s.AddPending(pending(id, 2_000)))
 			seen := make([]int, 2)
 			together(2, func(n int) {
-				_, so, err := s.AddApproval(id, []string{"bob", "carol"}[n], 1_001)
+				_, so, err := s.AddApproval(id, printed, []string{"bob", "carol"}[n], 1_001)
 				if err != nil {
 					t.Error(err)
 				}
@@ -388,6 +391,45 @@ var contract = []struct {
 			})
 			same(t, slices.Max(seen), 2) // someone must see that the change now has both approvals
 		}
+	}},
+	{"one operator approving many times at once counts once", func(t *testing.T, s store, _ place) {
+		for n := range 20 {
+			id := fmt.Sprintf("chg_%d", n)
+			change := pending(id, 2_000)
+			change.Risk, change.ApprovalsNeeded = domain.High, 2
+			must(t, s.AddPending(change))
+			new := make([]bool, 6)
+			together(6, func(n int) {
+				added, so, err := s.AddApproval(id, printed, "bob", 1_001)
+				if err != nil || len(so) != 1 {
+					t.Error(so, err)
+				}
+				new[n] = added
+			})
+			same(t, len(slices.DeleteFunc(new, func(added bool) bool { return !added })), 1)
+			approvers(t, s, id, "bob")
+		}
+	}},
+	{"an approval lands only on the change that was fingerprinted", func(t *testing.T, s store, _ place) {
+		other := strings.Repeat("e", 64)
+		must(t, s.AddPending(pending("chg_1", 2_000)))
+		for _, stale := range []string{other, "", strings.ToUpper(printed), printed + " ", "%"} {
+			added, so, err := s.AddApproval("chg_1", stale, "bob", 1_001)
+			must(t, err)
+			same(t, []any{added, so}, []any{false, []string{}})
+			no(t)(s.Approve("chg_1", stale, strings.Repeat("h", 64), 1_300, "bob"))
+		}
+		// Nor on a change that is not there, whatever its fingerprint is said to be.
+		added, so, err := s.AddApproval("chg_nope", printed, "bob", 1_001)
+		must(t, err)
+		same(t, []any{added, so}, []any{false, []string{}})
+		approvers(t, s, "chg_1")
+		want := pending("chg_1", 2_000)
+		same(t, found(t, s, "chg_1"), &want) // and it has no token
+		added, so, err = s.AddApproval("chg_1", printed, "bob", 1_001)
+		must(t, err)
+		same(t, []any{added, so}, []any{true, []string{"bob"}})
+		yes(t)(s.Approve("chg_1", printed, strings.Repeat("h", 64), 1_300, "bob"))
 	}},
 	{"operators approving at once from many processes are all recorded", func(t *testing.T, s store, at place) {
 		must(t, s.AddPending(pending("chg_1", 2_000)))
@@ -397,7 +439,7 @@ var contract = []struct {
 	{"approvals go with their expired change", func(t *testing.T, s store, _ place) {
 		for id, expires := range map[string]float64{"chg_old": 1_500, "chg_new": 5_000} {
 			must(t, s.AddPending(pending(id, expires)))
-			_, _, err := s.AddApproval(id, "bob", 1_001)
+			_, _, err := s.AddApproval(id, printed, "bob", 1_001)
 			must(t, err)
 		}
 		must(t, s.PurgePending(2_000))

@@ -257,7 +257,8 @@ const (
 // number of approvals and rejections at once, one gets it. No token comes of it: the
 // hash kept is of random text that is thrown away.
 func (d *Desk) claim(pending domain.PendingChange, mark string) (bool, error) {
-	return d.State.Approve(pending.ChangeID, domain.HashToken(domain.Random(32), pending.Fingerprint), d.Clock(), mark)
+	return d.State.Approve(pending.ChangeID, pending.Fingerprint,
+		domain.HashToken(domain.Random(32), pending.Fingerprint), d.Clock(), mark)
 }
 
 // unfinished reports a proposal that was taken for this kind of decision, by anyone,

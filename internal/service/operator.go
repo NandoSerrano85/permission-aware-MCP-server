@@ -235,9 +235,18 @@ func RecordApproval(state ports.StateStore, changeID, approver string, limits do
 			changeID, domain.Visible(approver)),
 			"you asked for this change; a high-risk change needs other operators")
 	}
-	added, approvers, err := state.AddApproval(changeID, approver, now)
+	// From here the store itself holds each write to the change that was just checked: an
+	// approval lands only on a change still stored with this fingerprint.
+	altered := func() error {
+		return refuse(changeID+" was altered after it was stored or shown; not approved",
+			"this change was altered after it was shown; nothing was approved")
+	}
+	added, approvers, err := state.AddApproval(changeID, pending.Fingerprint, approver, now)
 	if err != nil {
 		return none, err
+	}
+	if !added && !slices.Contains(approvers, approver) {
+		return none, altered()
 	}
 	if !added {
 		return none, ApprovalError("you have already approved this change; it needs a different operator")
@@ -253,12 +262,19 @@ func RecordApproval(state ports.StateStore, changeID, approver string, limits do
 		return progress, err
 	}
 	token := domain.Random(18)
-	approved, err := state.Approve(changeID, domain.HashToken(token, pending.Fingerprint),
+	approved, err := state.Approve(changeID, pending.Fingerprint, domain.HashToken(token, pending.Fingerprint),
 		now+float64(limits.ApprovalTokenMinutes*60), strings.Join(approvers, " and "))
 	if err != nil {
 		return none, err
 	}
 	if !approved {
+		stored, err := state.Pending(changeID)
+		if err != nil {
+			return none, err
+		}
+		if stored != nil && stored.Fingerprint != pending.Fingerprint {
+			return none, altered()
+		}
 		return none, ApprovalError("this change was already approved or committed")
 	}
 	detail := where

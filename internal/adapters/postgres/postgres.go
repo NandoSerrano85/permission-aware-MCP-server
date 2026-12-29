@@ -393,11 +393,12 @@ func (s *State) PurgePending(expiredBefore float64) error {
 	return err
 }
 
-// Approve attaches an approval. False if the change is unknown, used or already approved.
-func (s *State) Approve(changeID, tokenHash string, tokenExpiresAt float64, approvedBy string) (bool, error) {
+// Approve attaches an approval. False if the change is unknown, used or already approved,
+// or is not stored with this fingerprint.
+func (s *State) Approve(changeID, fingerprint, tokenHash string, tokenExpiresAt float64, approvedBy string) (bool, error) {
 	changed, err := s.exec("UPDATE pending SET token_hash = $1, token_expires_at = $2, approved_by = $3 "+
-		"WHERE change_id = $4 AND used_at IS NULL AND token_hash IS NULL",
-		tokenHash, tokenExpiresAt, approvedBy, changeID)
+		"WHERE change_id = $4 AND fingerprint = $5 AND used_at IS NULL AND token_hash IS NULL",
+		tokenHash, tokenExpiresAt, approvedBy, changeID, fingerprint)
 	return err == nil && changed == 1, err
 }
 
@@ -416,19 +417,25 @@ func (s *State) RecordOutcome(changeID, outcome string) (bool, error) {
 
 const approversQuery = "SELECT approver FROM approvals WHERE change_id = $1 ORDER BY at, approver"
 
-// AddApproval records one approval and returns every approver so far.
-func (s *State) AddApproval(changeID, approver string, at float64) (added bool, approvers []string, err error) {
+// AddApproval records one approval of the change stored with this fingerprint, and returns
+// every approver so far.
+func (s *State) AddApproval(changeID, fingerprint, approver string, at float64) (added bool, approvers []string, err error) {
 	err = s.transaction(func(t tx) error {
 		// One approval of a change at a time: two at once would each count only their own,
-		// and a change that needs both would never be approved.
-		if _, err := t.exec("SELECT 1 FROM pending WHERE change_id = $1 FOR UPDATE", changeID); err != nil {
-			return err
-		}
-		changed, err := t.exec("INSERT INTO approvals VALUES ($1, $2, $3) ON CONFLICT DO NOTHING", changeID, approver, at)
+		// and a change that needs both would never be approved. The row is held until the
+		// approval is in, so the change cannot become another one in between.
+		asShown, err := t.exec("SELECT 1 FROM pending WHERE change_id = $1 AND fingerprint = $2 FOR UPDATE",
+			changeID, fingerprint)
 		if err != nil {
 			return err
 		}
-		added = changed == 1
+		if asShown == 1 {
+			changed, err := t.exec("INSERT INTO approvals VALUES ($1, $2, $3) ON CONFLICT DO NOTHING", changeID, approver, at)
+			if err != nil {
+				return err
+			}
+			added = changed == 1
+		}
 		approvers, err = list(t, pgx.RowTo[string], approversQuery, changeID)
 		return err
 	})
