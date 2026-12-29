@@ -776,7 +776,9 @@ signed checkpoints.
 This is on purpose, one part at a time. A setting for a part it lacks stops it at startup
 with an error that names the setting. It never starts and ignores one, because that would
 leave off a protection its operator asked for. A test checks every setting the Python
-server reads against the Go server.
+server reads against the Go server. In remote mode it also says so in its log each time it
+starts, with a warning that lists these parts. Do not run it where one of them is relied
+on: use the Python server there.
 
 In remote mode it has limits the Python server lacks:
 
@@ -810,6 +812,21 @@ ways, none of which the page's own script runs into:
 - `/approve` followed by an encoded line break is `404`.
 - An approval that takes longer than a minute to arrive is answered `408`, by the limit
   in the table above.
+
+It also writes an approval, and the token an approval completes, only to a change that is
+still stored with the fingerprint it compared: in SQLite the comparison is part of the
+statement that writes, and in PostgreSQL both happen in one transaction that holds the
+change's row. A change rewritten in between is refused with "this change was altered after
+it was shown; nothing was approved", and the refusal is in the audit log. An operator is
+whoever the scope file gives the token's `sub` to, compared exactly: nothing is trimmed
+or folded, so a subject that only looks like an operator's is nobody, and two users may
+not share a subject. One operator approving twice counts once, however close together.
+
+Before anyone has signed in, the server reads a request's path and its `Authorization`
+header and nothing else: headers past 64 KiB are answered `431`, the query and the body
+are not read, the access log keeps 200 characters of the path and no header, and nothing
+is written to the audit log. The page's API sends no `Access-Control` header and sets no
+cookie, so a page on another site cannot call it with an operator's sign-in.
 
 A change approved on a person's own device (CIBA) is not yet a thing the Go server does,
 so the page never reports one.

@@ -72,6 +72,10 @@ func address(options map[string]string) (string, error) {
 	return net.JoinHostPort(host, strconv.Itoa(port)), nil
 }
 
+// NotYet names the parts of the Python server that this one does not have yet.
+var NotYet = []string{"Slack approval", "approval by push (CIBA)", "tenants", "Cedar policies", "tracing",
+	"signed audit checkpoints"}
+
 // serveHTTP serves every user whose requests carry an access token, until it is told to stop.
 func (a *App) serveHTTP(options map[string]string) error {
 	if a.Getenv("TICKET_MCP_USER") != "" {
@@ -120,6 +124,10 @@ func (a *App) serveHTTP(options map[string]string) error {
 	if err != nil {
 		return err
 	}
+	// Said each time it starts, so that nobody takes it for the whole server. A setting for
+	// one of these has already stopped it by now: see unportedServer.
+	log.Warn("the Go server is not the whole server yet", "lacks", strings.Join(NotYet, ", "),
+		"where", "use the Python server where one of these is relied on")
 	// From here on a signal to stop lets the requests under way finish.
 	stopping, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()

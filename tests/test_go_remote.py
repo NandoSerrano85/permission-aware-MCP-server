@@ -931,6 +931,34 @@ def test_no_setting_of_the_python_server_is_unknown_to_the_go_server() -> None:
     assert "does not export or sign the log yet" in done.stderr
 
 
+def test_the_go_server_says_at_startup_what_it_lacks(tmp_path: Path, keys_url: str) -> None:
+    """Nobody should take it for the whole server: it says so each time it starts."""
+    lacks = [
+        "Slack approval",
+        "approval by push (CIBA)",
+        "tenants",
+        "Cedar policies",
+        "tracing",
+        "signed audit checkpoints",
+    ]
+    server = Remote("go", tmp_path, keys_url)
+    try:
+        said = server.log.read_text(encoding="utf-8")
+    finally:
+        server.close()
+    notice = [line for line in said.splitlines() if "not the whole server yet" in line]
+    assert len(notice) == 1, said
+    assert "level=WARN" in notice[0]
+    assert f'lacks="{", ".join(lacks)}"' in notice[0]
+    # The README says the same, and each of them is a setting that stops it: see NOT_PORTED.
+    readme = " ".join((ROOT / "README.md").read_text(encoding="utf-8").split())
+    assert (
+        "It does not have these yet: Slack, approval by push (CIBA), tenants, Cedar, tracing "
+        "and signed checkpoints." in readme
+    )
+    assert "says so in its log each time it starts" in readme
+
+
 @pytest.mark.parametrize("name", NOT_PORTED)
 def test_a_part_that_is_not_ported_yet_is_refused_not_ignored(
     name: str, tmp_path: Path, keys_url: str
