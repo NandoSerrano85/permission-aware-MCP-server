@@ -13,11 +13,13 @@ import (
 	"net"
 	"net/http"
 	"net/mail"
+	"net/netip"
 	"net/url"
 	"os"
 	"regexp"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 	"unicode"
 
@@ -53,8 +55,10 @@ const (
 func NewClient(transport http.RoundTripper) *http.Client {
 	if transport == nil {
 		transport = &http.Transport{
-			Proxy:                  http.ProxyFromEnvironment,
-			DialContext:            (&net.Dialer{Timeout: stepWithin, KeepAlive: 30 * time.Second}).DialContext,
+			Proxy: proxy,
+			DialContext: func(ctx context.Context, network, address string) (net.Conn, error) {
+				return dialer(address).DialContext(ctx, network, address)
+			},
 			TLSClientConfig:        &tls.Config{MinVersion: tls.VersionTLS12},
 			TLSHandshakeTimeout:    stepWithin,
 			ResponseHeaderTimeout:  stepWithin,
@@ -68,6 +72,41 @@ func NewClient(transport http.RoundTripper) *http.Client {
 		Timeout:       callWithin,
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 	}
+}
+
+// ThisMachine reports whether host is this machine: a loopback address, or the name
+// localhost, which a client of NewClient connects to at a loopback address or not at all.
+func ThisMachine(host string) bool {
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	address, err := netip.ParseAddr(host)
+	return err == nil && address.IsLoopback()
+}
+
+// proxy is the environment's, but for this machine, which plain http may be spoken to:
+// net/http makes that exception for localhost in small letters only.
+func proxy(request *http.Request) (*url.URL, error) {
+	if ThisMachine(request.URL.Hostname()) {
+		return nil, nil
+	}
+	return http.ProxyFromEnvironment(request)
+}
+
+func dialer(address string) *net.Dialer {
+	made := &net.Dialer{Timeout: stepWithin, KeepAlive: 30 * time.Second}
+	if host, _, err := net.SplitHostPort(address); err == nil && ThisMachine(host) {
+		made.Control = onlyHere
+	}
+	return made
+}
+
+// onlyHere refuses to connect to an address, as resolved, that is not this machine's.
+func onlyHere(_, resolved string, _ syscall.RawConn) error {
+	if to, err := netip.ParseAddrPort(resolved); err != nil || !to.Addr().IsLoopback() {
+		return errors.New("this machine's name leads to another")
+	}
+	return nil
 }
 
 // Answer is what a ticketing system sent back.

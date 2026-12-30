@@ -5,6 +5,7 @@ package remote_test
 
 import (
 	"log/slog"
+	"math"
 	"net/http"
 	"strings"
 	"testing"
@@ -32,34 +33,39 @@ func idToken(changes claims) string {
 func TestOnlyAValidIDTokenForThePushClientIsBelieved(t *testing.T) {
 	keys := newIssuer(t, public("k1", key))
 	config := remote.Config{PublicURL: publicURL, Issuer: issuer, JWKSURL: keys.URL}
-	verify := config.IDTokens(pushClient, now)
+	verify, asked := config.IDTokens(pushClient, now), math.Floor(now())+0.9
 	for name, text := range map[string]string{
 		"ordinary": idToken(nil), "among other audiences": idToken(claims{"aud": []string{"x", pushClient}}),
-		"with a nonce": idToken(claims{"nonce": "n", "auth_time": 1, "azp": pushClient}),
+		"with a nonce":              idToken(claims{"nonce": "n", "auth_time": 1, "azp": pushClient}),
+		"by a clock that is behind": idToken(claims{"iat": int(asked) - 30}),
 	} {
-		if subject, err := verify(text); err != nil || subject != carol {
+		if subject, err := verify(text, asked); err != nil || subject != carol {
 			t.Errorf("%s: %q, %v", name, subject, err)
 		}
 	}
 	ago := now() - 600
 	for name, text := range map[string]string{
-		"nothing":                "",
-		"not a token":            "id-token-carol",
-		"for this server's API":  idToken(claims{"aud": publicURL}),
-		"for no audience":        idToken(claims{"aud": nil}),
-		"for the page's client":  idToken(claims{"aud": pageClient}),
-		"of another issuer":      idToken(claims{"iss": "https://other.example.test"}),
-		"expired":                idToken(claims{"iat": int(ago), "exp": int(ago) + 300}),
-		"with no end":            idToken(claims{"exp": nil}),
-		"with no beginning":      idToken(claims{"iat": nil}),
-		"about nobody":           idToken(claims{"sub": nil}),
-		"about an empty name":    idToken(claims{"sub": ""}),
-		"signed by another":      sign(with(claims{"aud": pushClient, "sub": carol}), jose.RS256, "k1", otherKey),
-		"with a key not there":   sign(with(claims{"aud": pushClient, "sub": carol}), jose.RS256, "k2", key),
-		"signed by our secret":   sign(with(claims{"aud": pushClient, "sub": carol}), jose.HS256, "k1", []byte(strings.Repeat("s", 32))),
-		"with another algorithm": sign(with(claims{"aud": pushClient, "sub": carol}), jose.RS512, "k1", key),
+		"nothing":                  "",
+		"not a token":              "id-token-carol",
+		"for this server's API":    idToken(claims{"aud": publicURL}),
+		"for no audience":          idToken(claims{"aud": nil}),
+		"for the page's client":    idToken(claims{"aud": pageClient}),
+		"of another issuer":        idToken(claims{"iss": "https://other.example.test"}),
+		"expired":                  idToken(claims{"iat": int(ago), "exp": int(ago) + 300}),
+		"with no end":              idToken(claims{"exp": nil}),
+		"with no beginning":        idToken(claims{"iat": nil}),
+		"about nobody":             idToken(claims{"sub": nil}),
+		"about an empty name":      idToken(claims{"sub": ""}),
+		"signed by another":        sign(with(claims{"aud": pushClient, "sub": carol}), jose.RS256, "k1", otherKey),
+		"with a key not there":     sign(with(claims{"aud": pushClient, "sub": carol}), jose.RS256, "k2", key),
+		"signed by our secret":     sign(with(claims{"aud": pushClient, "sub": carol}), jose.HS256, "k1", []byte(strings.Repeat("s", 32))),
+		"not signed":               unsigned(with(claims{"aud": pushClient, "sub": carol})),
+		"made before the question": idToken(claims{"iat": int(asked) - 31}),
+		"given to another client":  idToken(claims{"aud": []string{pushClient, pageClient}, "azp": pageClient}),
+		"given to nobody that is":  idToken(claims{"azp": 7}),
+		"with another algorithm":   sign(with(claims{"aud": pushClient, "sub": carol}), jose.RS512, "k1", key),
 	} {
-		if subject, err := verify(text); err == nil || subject != "" {
+		if subject, err := verify(text, asked); err == nil || subject != "" {
 			t.Errorf("%s: believed to be %q", name, subject)
 		} else if text != "" && strings.Contains(err.Error(), text) {
 			t.Errorf("%s: the refusal holds the token", name)
@@ -79,9 +85,9 @@ func TestKeysThatCannotBeFetchedAreNamedWithoutTheirAddress(t *testing.T) {
 		w.Header().Set("Content-Length", "100") // and then no more: the answer is cut short
 	}
 	config := remote.Config{PublicURL: publicURL, Issuer: issuer, JWKSURL: keys.URL + "/secret-path"}
-	_, short := config.IDTokens(pushClient, now)(idToken(nil))
+	_, short := config.IDTokens(pushClient, now)(idToken(nil), now())
 	keys.Close()
-	_, gone := config.IDTokens(pushClient, now)(idToken(nil))
+	_, gone := config.IDTokens(pushClient, now)(idToken(nil), now())
 	for _, err := range []error{short, gone} {
 		if err == nil || !strings.Contains(err.Error(), "cannot fetch the issuer's keys: ") ||
 			strings.Contains(err.Error(), "127.0.0.1") || strings.Contains(err.Error(), "secret-path") {

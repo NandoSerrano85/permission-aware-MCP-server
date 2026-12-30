@@ -5,7 +5,11 @@ package service_test
 // without a token.
 
 import (
+	"fmt"
+	"maps"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/NandoSerrano85/permission-aware-MCP-server/internal/domain"
@@ -17,6 +21,7 @@ type pusher struct {
 	asks    int
 	changes []domain.PendingChange
 	fails   bool
+	secret  string
 	order   *[]string
 }
 
@@ -31,7 +36,7 @@ func (p *pusher) Send(pending domain.PendingChange) int {
 	return p.asks
 }
 
-func (p *pusher) ReleaseToken(changeID string) string { return "release of " + changeID }
+func (p *pusher) ReleaseToken(changeID string) string { return p.secret + "release of " + changeID }
 
 func (p *pusher) Released(pending domain.PendingChange) bool {
 	return pending.TokenHash != nil &&
@@ -149,6 +154,73 @@ func TestAReleasedChangeIsCommittedByItsIDAlone(t *testing.T) {
 	must(t, err)
 	if repeat, _ := again.Get("repeat"); repeat != true {
 		t.Errorf("a second commit said %v", again)
+	}
+}
+
+// Whoever's session it is, one commit of a released change writes, however many come at once.
+func TestAReleasedChangeIsWrittenOnceHoweverManyCommitItAtOnce(t *testing.T) {
+	w := newWorld(t)
+	p := &pusher{asks: 1}
+	result, err := w.pushing(p, "alice").PreviewChange(moderate, ptr("Rebooted the AP."), inProgress)
+	must(t, err)
+	changeID := text(t, result, "change_id")
+	must(t, w.released(p, changeID))
+	w.policy.Limits.CallsPerMinute, w.policy.Limits.AllUsersCallsPerMinute = 1000, 1000
+	const commits = 24
+	var group sync.WaitGroup
+	var first atomic.Int32
+	for i := range commits {
+		session := w.serviceWith(service.Config{User: "alice", Push: p, Session: fmt.Sprintf("s-%d", i)})
+		group.Go(func() {
+			written, err := session.CommitChange(changeID, "")
+			if err != nil {
+				if !strings.Contains(err.Error(), "already being committed") {
+					t.Errorf("refused with %v", err)
+				}
+				return
+			}
+			if _, repeat := written.Get("repeat"); !repeat {
+				first.Add(1)
+			}
+		})
+	}
+	group.Wait()
+	if first.Load() != 1 || len(w.fake.Notes(moderate)) != 1 {
+		t.Errorf("%d commits wrote, and the ticket has %d new notes", first.Load(), len(w.fake.Notes(moderate)))
+	}
+}
+
+// What an operator can do about a change they approved and nobody has committed yet.
+func TestAReleaseThatIsTakenBackIsNotCommitted(t *testing.T) {
+	released := func(t *testing.T) (*world, *pusher, string) {
+		w := newWorld(t)
+		p := &pusher{asks: 1}
+		result, err := w.pushing(p, "alice").PreviewChange(moderate, nil, inProgress)
+		must(t, err)
+		changeID := text(t, result, "change_id")
+		must(t, w.released(p, changeID))
+		return w, p, changeID
+	}
+	for _, mode := range []string{"read-only", "paused"} {
+		w, p, changeID := released(t)
+		_, err := service.SetMode(w.state, mode, "bob", w.clock)
+		must(t, err)
+		_, err = w.pushing(p, "alice").CommitChange(changeID, "")
+		refused(t, err, mode)
+	}
+	w, p, changeID := released(t)
+	_, err := w.pushing(&pusher{secret: "another "}, "alice").CommitChange(changeID, "")
+	refused(t, err, "was not released by push") // the push client has a new secret
+	_, err = w.service("alice").CommitChange(changeID, "")
+	refused(t, err, domain.TokenRefused) // push approvals are switched off
+	narrowed := *w.policy
+	narrowed.Users = maps.Clone(w.policy.Users)
+	narrowed.Users["alice"] = domain.UserScope{}
+	w.policy = &narrowed
+	_, err = w.pushing(p, "alice").CommitChange(changeID, "")
+	refused(t, err) // she may no longer write
+	if len(w.fake.Notes(moderate)) != 0 || w.pending(changeID).UsedAt != nil {
+		t.Error("something was written")
 	}
 }
 

@@ -377,9 +377,9 @@ func hs256WithPublicKey() string {
 	return text + "." + base64.RawURLEncoding.EncodeToString(mac.Sum(nil))
 }
 
-func unsigned() string {
-	return base64.RawURLEncoding.EncodeToString([]byte(`{"alg":"none"}`)) + "." +
-		base64.RawURLEncoding.EncodeToString(must(json.Marshal(with(nil)))) + "."
+func unsigned(c claims) string {
+	return base64.RawURLEncoding.EncodeToString([]byte(`{"alg":"none","kid":"k1"}`)) + "." +
+		base64.RawURLEncoding.EncodeToString(must(json.Marshal(c))) + "."
 }
 
 func TestATokenWithACriticalExtensionIsRefused(t *testing.T) {
@@ -438,7 +438,7 @@ func TestABadTokenIsRefused(t *testing.T) {
 		"algorithm not allowed":  sign(with(nil), jose.PS256, "k1", key),
 		"other kind of key":      sign(with(nil), jose.ES256, "k1", must(ecdsa.GenerateKey(elliptic.P256(), rand.Reader))),
 		"HS256 with public key":  hs256WithPublicKey(),
-		"unsigned":               unsigned(),
+		"unsigned":               unsigned(with(nil)),
 		"signature removed":      parts[0] + "." + parts[1] + ".",
 		"claims changed":         parts[0] + "." + strings.Split(token(bob, "tickets:read"), ".")[1] + "." + parts[2],
 		"garbage":                "not-a-jwt",

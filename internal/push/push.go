@@ -102,8 +102,8 @@ type Config struct {
 	Policy   *domain.ScopePolicy
 	State    ports.StateStore
 	Issuer   string
-	// Verify checks an ID token issued to this client, and says who it is about.
-	Verify func(idToken string) (subject string, err error)
+	// Verify checks an ID token issued to this client since asked, and says who it is about.
+	Verify func(idToken string, asked float64) (subject string, err error)
 	Clock  service.Clock
 	Log    *slog.Logger
 }
@@ -113,7 +113,7 @@ type request struct {
 	operator, subject string
 	shown             domain.PendingChange
 	started           ciba.Started
-	deadline          float64
+	asked, deadline   float64
 }
 
 // Approvals sends pushes, follows each to its answer and records the approvals.
@@ -301,7 +301,7 @@ func (p *Approvals) start(operator string, pending domain.PendingChange, binding
 		return false, err
 	}
 	made := request{operator: operator, subject: scope.Subject, shown: pending, started: started,
-		deadline: now + min(float64(lifetime), started.ExpiresIn)}
+		asked: now, deadline: now + min(float64(lifetime), started.ExpiresIn)}
 	p.spawn(func() { p.follow(made) })
 	return true, nil
 }
@@ -367,7 +367,7 @@ func (p *Approvals) poll(r request) error {
 
 func (p *Approvals) approve(r request, idToken string) error {
 	changeID := r.shown.ChangeID
-	subject, err := p.Verify(idToken)
+	subject, err := p.Verify(idToken, r.asked)
 	if err != nil {
 		p.Log.Warn("an ID token was refused", "change", changeID, "reason", err)
 	}

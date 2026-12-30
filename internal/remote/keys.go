@@ -29,10 +29,11 @@ const (
 
 // client fetches the issuer's keys. It follows no redirect: the keys decide who may sign
 // in, so they come from the address that was configured and no other.
-var client = &http.Client{
-	Timeout:       fetchTimeout,
-	CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
-}
+var client = func() *http.Client {
+	made := httpcall.NewClient(nil)
+	made.Timeout = fetchTimeout
+	return made
+}()
 
 // Key is a public key as its issuer published it.
 type Key struct {

@@ -138,12 +138,14 @@ over an API with different ways to get them wrong. Both use one integration acco
 
 | | Threat | Answer |
 |---|---|---|
-| E | An agent sends push after push until someone presses yes | One unanswered push per operator in each process, a few a minute per operator and per requester across them, and ten minutes without any after a rejection (C31) |
+| E | An agent sends push after push until someone presses yes | A few a minute per operator and per requester, and ten minutes without any after a rejection, both kept in the state store and so shared by every process on it; one unanswered push per operator in each process (C31) |
 | T | The operator approves a short message that hides part of the change | Only a change that fits in the binding message is pushed, never shortened; more only where the deployment says the app shows `authorization_details` (C31) |
 | S | An approval from someone other than the operator asked | The ID token must be signed by the issuer, for the push client, with that operator's `sub` (C31) |
+| S | An earlier approval is passed off as the answer to this request | An ID token names no change. The provider gives it for this request's id, over TLS, to the client that asked. The Go server also refuses one made before the operator was asked (C31) |
+| I | The discovery document sends the client secret somewhere it can be read | Only `https`, or `http` on this machine; no redirect is followed. In the Go server the name `localhost` must lead to a loopback address, and nothing for this machine goes through a proxy (C31) |
 | T | The change is altered while the phone is asking | The approval is of the fingerprint sent; a different stored change is refused (C31, C04) |
 | T | Someone who can write the state store alters a change a push released | The stored token is derived from the client secret, which is not stored; a changed change no longer matches it (C31) |
-| E | A change released by push is committed without the person wanting it yet | Accepted: the operator approved that exact change, and only the requester's session can commit it, once, before it expires. The agent can do so as soon as it is approved |
+| E | A change released by push is committed without the person wanting it yet | Accepted: the operator approved that exact change, and only an agent signed in as the requester can commit it, once, before it expires. It can do so as soon as the change is approved. An operator who thinks again can switch the server to `read-only`, which stops every commit |
 | I | The auth request id or ID token leaks | Both stay in memory and are never logged or audited (C31) |
 | D | An identity provider that is slow, or answers without end, holds up previews | In the Go server one call takes 10 seconds at most, and 1 MiB of an answer is read; operators are asked in turn, and the limit of three a minute for one requester bounds how many. A provider in trouble is asked once for a preview, not once for each operator (C31) |
 

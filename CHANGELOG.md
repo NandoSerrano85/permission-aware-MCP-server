@@ -5,6 +5,12 @@ change what tools return.
 
 ## Unreleased
 
+### Security
+
+- Go server: what is sent to `localhost` over plain HTTP goes to a loopback address or is
+  not sent, whatever the name resolves to, and never through a proxy named in the
+  environment, however the name is spelled.
+
 ### Added
 
 - Go server: approving by push through your identity provider (OpenID Connect CIBA, poll
@@ -13,8 +19,10 @@ change what tools return.
   when they cannot work. `evals/vectors.json` now holds 177 recorded cases of what the
   Python server pushes, asks, waits for and writes down, which the Go tests replay, and
   `tests/test_go_push.py` runs both servers side by side, each with a stand-in identity
-  provider. The README lists what differs. It has not been used with a real identity
-  provider: `docs/PUSH_SANDBOX_CHECKLIST.md` is the list to run with a test one first.
+  provider. The README lists what differs: among it, the Go server also refuses an ID
+  token made before the operator was asked, or given to another client. It has not been
+  used with a real identity provider: `docs/PUSH_SANDBOX_CHECKLIST.md` is the list to run
+  with a test one first.
 
 - Go server: approving in Slack, with the Python server's four settings
   (`SLACK_BOT_TOKEN`, `SLACK_SIGNING_SECRET`, `TICKET_MCP_SLACK_CHANNEL`,

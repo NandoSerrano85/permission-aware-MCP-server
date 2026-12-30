@@ -18,7 +18,6 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
-	"net/netip"
 	"net/url"
 	"regexp"
 	"slices"
@@ -185,18 +184,10 @@ func safeEndpoint(found domain.Object, name string) (string, error) {
 	if err != nil || parsed.Hostname() == "" {
 		return "", failed("the discovery document has no %s", name)
 	}
-	if parsed.Scheme != "https" && (parsed.Scheme != "http" || !isLoopback(parsed.Hostname())) {
+	if parsed.Scheme != "https" && (parsed.Scheme != "http" || !httpcall.ThisMachine(parsed.Hostname())) {
 		return "", failed("the %s must use https", name)
 	}
 	return address, nil
-}
-
-func isLoopback(host string) bool {
-	if strings.EqualFold(host, "localhost") {
-		return true
-	}
-	address, err := netip.ParseAddr(host)
-	return err == nil && address.IsLoopback()
 }
 
 // do sends a request and reads the answer. One that is too long is as good as none.

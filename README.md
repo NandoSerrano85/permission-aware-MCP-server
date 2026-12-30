@@ -388,8 +388,9 @@ may_approve = true
 
 In remote mode the server can have your identity provider ask an operator on their own
 phone, using OpenID Connect CIBA (poll mode). **It is tested against a stand-in
-provider only, not Auth0, Okta, Keycloak or any other.** Register a second client at the
-issuer, confidential, with the CIBA grant and nothing else, then set:
+provider only, not Auth0, Okta, Keycloak or any other. Leave it off in production until
+`docs/PUSH_SANDBOX_CHECKLIST.md` has been run with a test tenant of yours.** Register a
+second client at the issuer, confidential, with the CIBA grant and nothing else, then set:
 
 ```bash
 export TICKET_MCP_CIBA_CLIENT_ID=...
@@ -412,6 +413,10 @@ token, so none is issued when a push completes the approval. The person the chan
 proposed for tells their agent to commit it, and the agent does so with the `change_id`
 alone. The preview says when a push was sent. Every other check at commit is unchanged:
 only that person, once, before it expires, with the ticket and the change as previewed.
+It is the person who is checked, not the session: any agent signed in as them may commit
+it. With no token to hold back, an approval given on a phone cannot be taken back one
+change at a time. Until it is committed or expires (`approval_token_minutes`),
+`ticket-mcp mode read-only` stops every commit at once.
 
 **Only what the phone can show is pushed.** The binding message holds 64 characters, so
 by default a push goes out only for a state change with no work note that is not high
@@ -420,13 +425,19 @@ operators' authentication app displays `authorization_details`, set
 `TICKET_MCP_CIBA_SHOWS_DETAILS=1` and register the type `ticket_change` for this server's
 API; every change is then pushed with its ticket, state, whole note, requester and risk.
 Check on a real phone that the app shows all of it before you set this. The setting is
-your word for it: the server cannot tell.
+your word for it: the server cannot tell. The longest note, 2,000 characters, makes a
+request of up to about 25 KB. If your provider refuses one for its length, the audit log
+has `push-failed`, nothing shorter is sent, and the change waits for another way of
+approving.
 
-**A push cannot easily be used to wear an operator down.** One unanswered push per
-operator in each server process, and across all of them at most two a minute to an
-operator and three a minute for one requester. With several replicas, an operator can
-therefore have more than one waiting. A rejection closes the change, and no push goes out
-for that requester for ten minutes. An ignored push changes nothing: the change still waits for the page, the terminal or Slack.
+**A push cannot easily be used to wear an operator down.** At most two a minute go to an
+operator and three a minute out for one requester. A rejection closes the change, and no
+push goes out for that requester for ten minutes. These limits are kept in the state
+store, so they outlive a restart and hold for every server process that uses the same
+store: across machines, that means PostgreSQL. One limit is each process's own: an
+operator has one unanswered push at a time from it, so with several replicas, or after a
+restart, they can have more than one waiting. An ignored push changes nothing: the change
+still waits for the page, the terminal or Slack.
 
 An approval counts only with an ID token, signed by the issuer for the push client,
 naming the operator who was asked. Like Slack's, push approvals count in the
@@ -859,7 +870,13 @@ to run with a test provider first. What differs in the Go server:
 - `true` in place of a number of seconds is not a number, and the usual one is used.
 - A rejection is carried out as far as it can be. If the state store fails at one step,
   such as the pause in pushes, the others, such as closing the change, still happen.
+- An ID token made more than 30 seconds before the operator was asked is refused, and so is
+  one whose `azp` names another client.
+- What goes to `localhost` goes to a loopback address or is not sent, and never through a
+  proxy named in the environment.
 - The log says why an ID token was refused. It never holds the token.
+- `login_hint` and `authorization_details` hold the same JSON, written without spaces.
+- If the state store fails after one of two pushes was sent, the preview says that one was.
 - Push approvals with `TICKET_MCP_BACKEND=tracker` stop the server at startup: a tracker's
   proposals are decided in its own inbox.
 

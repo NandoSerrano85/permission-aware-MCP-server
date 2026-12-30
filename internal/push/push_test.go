@@ -10,6 +10,7 @@ import (
 	"errors"
 	"io"
 	"log/slog"
+	"math"
 	"net"
 	"net/http"
 	"net/url"
@@ -286,7 +287,7 @@ func newWorld(t *testing.T, scopes string, details bool) *world {
 	w.Approvals = New(Config{
 		Settings: settings, Client: must(ciba.NewClient(settings, all.Issuer, all.Resource, w.side)),
 		Policy: must(domain.ParsePolicy([]byte(all.Scopes[scopes]))), State: w.state, Issuer: all.Issuer,
-		Verify: func(text string) (string, error) {
+		Verify: func(text string, _ float64) (string, error) {
 			if subject, known := all.People[text]; known {
 				return subject, nil
 			}
@@ -686,11 +687,110 @@ func TestFollowingStopsWhenTheStoreCannotBeRead(t *testing.T) {
 	}
 }
 
+// An ID token holds nothing of the change. It answers this request because the provider gives
+// it for this request's id, and because it was made since.
+func TestAnIDTokenIsCheckedAgainstWhenItsOperatorWasAsked(t *testing.T) {
+	w := newWorld(t, "carol", false)
+	p := w.proposed("chg_1", "alice")
+	sentAt, checked := w.now, 0.0
+	w.Verify = func(_ string, asked float64) (string, error) {
+		checked = asked
+		return "", errors.New("it was issued before the person was asked")
+	}
+	w.side.answers = [][]any{begun("req-1", ""), code("authorization_pending"), approvedBy("carol")}
+	if w.Send(p) != 1 {
+		t.Fatal("not sent")
+	}
+	w.followNext()
+	if checked != sentAt || w.now == sentAt {
+		t.Errorf("checked against %v, asked at %v", checked, sentAt)
+	}
+	if w.pending("chg_1").TokenHash != nil || len(w.audit("refused")) != 1 {
+		t.Errorf("approved, or not audited: %q", w.audit("refused"))
+	}
+}
+
+// The limits and the pause are in the state store, so neither another server process nor a
+// restart begins them anew. Only the push that awaits an answer is known to one process.
+func TestTheLimitsAndThePauseOutliveAProcessAndAreSharedByAll(t *testing.T) {
+	w := newWorld(t, "carol", false)
+	another := func() *Approvals { // on its own connection to the same store
+		state := must(sqlite.Open(w.path))
+		t.Cleanup(func() { _ = state.Close() })
+		config := w.Config
+		config.State = state
+		made := New(config)
+		made.spawn = w.spawn
+		return made
+	}
+	w.now -= math.Mod(w.now, 60)
+	w.side.empty = func() [][]any { return [][]any{begun("req", "")} }
+	sent := 0
+	for i := range 6 {
+		sent += another().Send(w.proposed("chg_"+strings.Repeat("x", i+1), "alice"))
+	}
+	if sent != perOperatorAMinute {
+		t.Errorf("six processes sent one operator %d pushes in a minute", sent)
+	}
+	w.now += 60
+	w.side.empty = nil
+	w.side.answers = [][]any{begun("req", ""), code("access_denied")}
+	w.jobs = nil
+	if another().Send(w.proposed("chg_no", "alice")) != 1 {
+		t.Fatal("not sent")
+	}
+	w.wait(5)
+	first := another()
+	first.wait = w.wait
+	if err := first.reject(request{operator: "carol", shown: w.pending("chg_no")}); err != nil {
+		t.Fatal(err)
+	}
+	asked := len(w.side.sent)
+	w.now += afterRejectionSeconds - 1
+	if another().Send(w.proposed("chg_paused", "alice")) != 0 || len(w.side.sent) != asked {
+		t.Error("a new process pushes during the pause")
+	}
+	w.now++
+	w.side.answers = [][]any{begun("req", "")}
+	if another().Send(w.proposed("chg_after", "alice")) != 1 {
+		t.Error("the pause does not end")
+	}
+}
+
+// The longest note there can be, in the characters that take most room, is still a request
+// of an ordinary size, and it is sent whole.
+func TestTheLargestChangeIsAnOrdinaryRequest(t *testing.T) {
+	w := newWorld(t, "carol", true)
+	p := w.proposed("chg_1", "alice")
+	note := strings.Repeat("\U0001F512", domain.MaxNoteChars)
+	p.Change.WorkNote = &note
+	w.side.answers = [][]any{said(413, "too large"), begun("req-1", "")}
+	if w.Send(p) != 0 || len(w.audit("push-failed")) != 1 ||
+		!strings.Contains(w.audit("push-failed")[0], "answered 413 (no error code)") {
+		t.Errorf("a refusal for its length: %q", w.audit("push-failed"))
+	}
+	if w.Send(p) != 1 {
+		t.Fatal("not sent")
+	}
+	form := url.Values{}
+	for name, value := range w.side.sent[1][2].(map[string]any) {
+		form.Set(name, value.(string))
+	}
+	if !strings.Contains(string(must(json.Marshal(decoded(w.side.sent[1:])))), note) {
+		t.Error("the note was not sent whole")
+	}
+	if size := len(form.Encode()); size > 64<<10 {
+		t.Errorf("%d bytes", size)
+	} else {
+		t.Logf("%d bytes", size)
+	}
+}
+
 func TestAPanicWhileFollowingIsLoggedWithoutWhatItSaid(t *testing.T) {
 	w := newWorld(t, "carol", false)
 	p := w.proposed("chg_1", "alice")
 	w.side.answers = [][]any{begun("req-1", ""), approvedBy("carol")}
-	w.Verify = func(string) (string, error) { panic("holding a secret note") }
+	w.Verify = func(string, float64) (string, error) { panic("holding a secret note") }
 	if w.Send(p) != 1 {
 		t.Fatal("not sent")
 	}

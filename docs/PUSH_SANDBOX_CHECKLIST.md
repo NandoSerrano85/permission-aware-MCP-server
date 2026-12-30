@@ -79,8 +79,9 @@ Only if the operators' app displays `authorization_details`. Register the type
       takes effect up to one interval after it is given. A few seconds is what to want: if
       it is a minute or more, do not rely on rejections by push.
 - [ ] Whether the ID token's `aud` is the push client's id, its `sub` the user's subject,
-      and its algorithm the one the server accepts. If not, the audit log has a `refused`
-      line and the server's log says why.
+      and its algorithm the one the server accepts; and, for the Go server, whether its
+      `iat` is no earlier than the push and its `azp`, if it has one, the push client's id.
+      If not, the audit log has a `refused` line and the server's log says why.
 - [ ] How long it takes to answer the request that starts a push. A preview waits for it,
       up to 10 seconds for each operator it asks, one after another.
 
