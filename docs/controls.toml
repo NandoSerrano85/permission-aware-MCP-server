@@ -378,6 +378,21 @@ evidence = [
   "tests/test_slack.py::test_text_the_agent_wrote_is_never_formatted_by_slack",
   "tests/test_slack.py::test_an_operators_press_sends_the_token_to_them_alone_and_updates_the_channel",
   "tests/test_slack.py::test_answers_go_only_to_slacks_response_urls",
+  "internal/remote/slack_test.go::TestThePressEndpointAnswersAsThePythonServersDoes",
+  "internal/remote/slack_test.go::TestAnUnsignedForgedOrOldPressApprovesNothingAndIsLogged",
+  "internal/remote/slack_test.go::TestACopyOfARealPressApprovesNothingMore",
+  "internal/remote/slack_test.go::TestNothingIsReadOfARequestThatIsNotSlacks",
+  "internal/remote/slack_test.go::TestSomeoneWhoIsNotAnOperatorIsRefusedPrivatelyAndLoggedInSlack",
+  "internal/remote/slack_test.go::TestAPressFromAnotherWorkspaceIsRefused",
+  "internal/remote/slack_test.go::TestAChangeAlteredSinceItWasPostedIsNotApproved",
+  "internal/remote/slack_test.go::TestTwoOperatorsPressingAtTheSameMomentAreBothRecorded",
+  "internal/remote/slack_test.go::TestAnOperatorsPressSendsTheTokenToThemAloneAndUpdatesTheChannel",
+  "internal/remote/slack_test.go::TestNoLogLineHoldsASecretATokenANoteOrAnAddress",
+  "internal/adapters/slack/slack_test.go::TestTextTheAgentWroteIsNeverFormattedBySlack",
+  "internal/adapters/slack/slack_test.go::TestTheMessageShowsTheScreenTheTerminalShows",
+  "internal/adapters/slack/slack_test.go::TestAnswersGoOnlyToSlacksResponseURLs",
+  "internal/adapters/slack/slack_test.go::TestTheSettingsPrintNoCredential",
+  "tests/test_go_slack.py::test_a_press_is_decided_alike_and_calls_go_only_to_slack",
 ]
 
 [[control]]

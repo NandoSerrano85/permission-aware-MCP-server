@@ -7,6 +7,16 @@ change what tools return.
 
 ### Added
 
+- Go server: approving in Slack, with the Python server's four settings
+  (`SLACK_BOT_TOKEN`, `SLACK_SIGNING_SECRET`, `TICKET_MCP_SLACK_CHANNEL`,
+  `TICKET_MCP_SLACK_TEAM_ID`) and the same refusals when they cannot work. It posts the
+  same message and answers `/slack/actions` the same way: `evals/vectors.json` now holds
+  154 recorded requests with the Python server's answers and what it sent to Slack, which
+  the Go tests replay, and `tests/test_go_slack.py` runs both servers side by side behind
+  a proxy that lets nothing reach Slack. It is stricter about a press's timestamp and
+  shape and about where an answer may be sent; the README lists each difference. It has
+  not been used against Slack itself.
+
 - Go server: `TICKET_MCP_BACKEND=tracker` fronts the Zentik issue tracker. Ten tools:
   reads, five routine writes to the issue an agent holds (the automatic tier), and
   `propose_change`, which stores one exact change for a person to decide. `ticket-mcp
@@ -38,8 +48,8 @@ change what tools return.
   themselves, with a list of every field an answer may carry.
 
 - Go server: in remote mode it logs a warning each time it starts that names the parts
-  it lacks (Slack approval, approval by push, tenants, Cedar policies, tracing, signed
-  audit checkpoints). A setting for one of them still stops it at startup.
+  it lacks (approval by push, tenants, Cedar policies, tracing, signed audit
+  checkpoints). A setting for one of them still stops it at startup.
 
 - Go server: `TICKET_MCP_BACKEND=jira` and `zendesk`, with the Python server's settings
   (`JIRA_SITE_URL`, `JIRA_EMAIL`, `JIRA_API_TOKEN`, `JIRA_CLOUD_ID`, `JIRA_TRANSITIONS`;

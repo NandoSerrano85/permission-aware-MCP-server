@@ -67,6 +67,12 @@ type OutcomeCount struct {
 	Calls         int
 }
 
+// ApprovalNotifier tells operators that a change awaits their approval: in Slack. It
+// returns at once and fails quietly: a preview never waits for it and never fails by it.
+type ApprovalNotifier interface {
+	AwaitingApproval(pending domain.PendingChange)
+}
+
 // StateStore holds pending changes and the audit log, shared by the server and the
 // operator's commands.
 type StateStore interface {

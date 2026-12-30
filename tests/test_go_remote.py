@@ -851,6 +851,10 @@ SERVED = {
     "TICKET_MCP_ALLOWED_ORIGINS",
     "TICKET_MCP_APPROVAL_CLIENT_ID",
     "TICKET_MCP_APPROVAL_CONNECT_ORIGINS",
+    "SLACK_BOT_TOKEN",  # all four or none: see tests/test_go_slack.py
+    "SLACK_SIGNING_SECRET",
+    "TICKET_MCP_SLACK_CHANNEL",
+    "TICKET_MCP_SLACK_TEAM_ID",
     "TICKET_MCP_SCOPES",
     "TICKET_MCP_STATE",
     "TICKET_MCP_STATE_URL",
@@ -885,10 +889,6 @@ NOT_PORTED = [
     "TICKET_MCP_CIBA_CLIENT_ID",
     "TICKET_MCP_CIBA_CLIENT_SECRET",
     "TICKET_MCP_CIBA_SHOWS_DETAILS",
-    "SLACK_BOT_TOKEN",
-    "SLACK_SIGNING_SECRET",
-    "TICKET_MCP_SLACK_CHANNEL",
-    "TICKET_MCP_SLACK_TEAM_ID",
     "TICKET_MCP_CEDAR_POLICIES",
     "TICKET_MCP_POLICY_ENGINE",
     "TICKET_MCP_TRACING",
@@ -934,7 +934,6 @@ def test_no_setting_of_the_python_server_is_unknown_to_the_go_server() -> None:
 def test_the_go_server_says_at_startup_what_it_lacks(tmp_path: Path, keys_url: str) -> None:
     """Nobody should take it for the whole server: it says so each time it starts."""
     lacks = [
-        "Slack approval",
         "approval by push (CIBA)",
         "tenants",
         "Cedar policies",
@@ -953,8 +952,8 @@ def test_the_go_server_says_at_startup_what_it_lacks(tmp_path: Path, keys_url: s
     # The README says the same, and each of them is a setting that stops it: see NOT_PORTED.
     readme = " ".join((ROOT / "README.md").read_text(encoding="utf-8").split())
     assert (
-        "It does not have these yet: Slack, approval by push (CIBA), tenants, Cedar, tracing "
-        "and signed checkpoints." in readme
+        "It does not have these yet: approval by push (CIBA), tenants, Cedar, tracing and "
+        "signed checkpoints." in readme
     )
     assert "says so in its log each time it starts" in readme
 

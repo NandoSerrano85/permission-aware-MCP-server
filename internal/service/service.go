@@ -13,6 +13,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"math"
 	"slices"
 	"strconv"
@@ -70,6 +71,8 @@ type Config struct {
 	// TokenCheck is why the access token of the request at hand may not call a tool, or "".
 	// Nil where there is no token, over stdio.
 	TokenCheck func(tool string) string
+	// Notifier tells operators that a change awaits them (Slack); nil to leave it to the user.
+	Notifier ports.ApprovalNotifier
 }
 
 // Service is scoped reads and approved writes for one user in one server session.
@@ -636,11 +639,26 @@ func (s *Service) PreviewChange(number string, workNote, state *string) (domain.
 	if risk == domain.High {
 		who = fmt.Sprintf("%d different human operators, other than %s, must each approve", needed, s.User)
 	}
+	s.tellOperators(pending)
 	return append(result, domain.Field{Key: "next_step", Value: fmt.Sprintf(
 		"Nothing has been written. %s this change: in a terminal with ticket-mcp "+
 			"approve %s, on the approval page, or in Slack where it is set "+
 			"up. The approval token is shown to the operator only. Ask the user for it; do "+
 			"not guess it.", who, pending.ChangeID)}), nil
+}
+
+// tellOperators says that a change awaits approval, where there is somewhere to say it. A
+// notifier must never cost the preview: whatever goes wrong in it is logged and no more.
+func (s *Service) tellOperators(pending domain.PendingChange) {
+	if s.Notifier == nil {
+		return
+	}
+	defer func() {
+		if recover() != nil { // whatever it was is not written down: it may hold the note
+			slog.Error("could not tell operators about a change", "change", pending.ChangeID)
+		}
+	}()
+	s.Notifier.AwaitingApproval(pending)
 }
 
 // CommitChange applies a previewed change, if an operator approved exactly that change.

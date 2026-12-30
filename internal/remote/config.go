@@ -51,6 +51,9 @@ type Config struct {
 	// ApprovalConnectOrigins are the origins the approval page may call besides the
 	// issuer's: a token endpoint on another host.
 	ApprovalConnectOrigins []string
+	// Slack is set where operators approve in Slack too. Without it there is no endpoint
+	// for Slack to call.
+	Slack *Slack
 	// BackendFor, when set, is the ticketing system as each user's own account there. Each
 	// user is then held to their own rate limits by the ticketing system.
 	BackendFor func(user string) ports.TicketBackend

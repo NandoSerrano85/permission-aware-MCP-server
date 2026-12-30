@@ -768,11 +768,12 @@ server.
 It has the four tools over stdio and in remote mode (`serve --http`), SQLite and
 PostgreSQL state, the sample tickets, ServiceNow (with one shared account, or as each
 person with `SERVICENOW_AUTH=per-user`), Jira Service Management and Zendesk, the
-approval page and the operators' console (`TICKET_MCP_APPROVAL_CLIENT_ID`), and the
-commands `approve`, `mode`, `state migrate`, `tools`, `audit show` and `audit verify`.
+approval page and the operators' console (`TICKET_MCP_APPROVAL_CLIENT_ID`), approving in
+Slack (the four `SLACK_` and `TICKET_MCP_SLACK_` settings), and the commands `approve`,
+`mode`, `state migrate`, `tools`, `audit show` and `audit verify`.
 
-It does not have these yet: Slack, approval by push (CIBA), tenants, Cedar, tracing and
-signed checkpoints.
+It does not have these yet: approval by push (CIBA), tenants, Cedar, tracing and signed
+checkpoints.
 This is on purpose, one part at a time. A setting for a part it lacks stops it at startup
 with an error that names the setting. It never starts and ignores one, because that would
 leave off a protection its operator asked for. A test checks every setting the Python
@@ -830,6 +831,38 @@ cookie, so a page on another site cannot call it with an operator's sign-in.
 
 A change approved on a person's own device (CIBA) is not yet a thing the Go server does,
 so the page never reports one.
+
+Approving in Slack works as [above](#approving-in-slack), with the same four settings, the
+same message and the same answers: `evals/vectors.json` holds 154 requests to the Python
+server's `/slack/actions` with what it answered and what it then sent to Slack, which a Go
+test replays, and `tests/test_go_slack.py` runs both servers side by side. No test reaches
+Slack: in the tests a stand-in takes its place, and the two servers run behind a proxy that
+lets nothing out. So nothing here shows that Slack accepts the message or delivers the
+token; try it in a test workspace before relying on it. The Go server is stricter than the
+Python server in these ways, none of which a request from Slack runs into:
+
+- The timestamp of a press must be 1 to 18 digits, 0 to 9. A sign, a space or an
+  underscore in it is answered `401`.
+- A press must be UTF-8 JSON nested no deeper than 200 levels, or it is answered `400`.
+  One whose team, user or actions are of another kind than Slack sends is refused, or
+  ignored, and never fails the request.
+- An answer goes to `https://hooks.slack.com` and to nothing else: a response URL with a
+  user name, any port, or a host that only reads like Slack's is refused, and the host
+  that is called is the server's own constant, not the one the press named.
+- A change id in a press that is not shaped like one is answered as unknown, without a
+  look in the store.
+- A call to Slack takes at most 10 seconds in all and follows no redirect. At most 1 MiB
+  of Slack's answer is read, and at most 64 characters of the reason Slack gives are
+  logged.
+- It does not start with Slack's settings and `TICKET_MCP_BACKEND=tracker`, whose
+  proposals are decided in the tracker.
+- Told to stop, it first finishes telling Slack what it has already decided.
+
+A press that Slack signed is good for five minutes and Slack's signature has nothing in it
+that is used up, on either server. Sent a second time it is the same operator approving
+the same change: it counts once, no second token is made, and the copy is told that the
+change was already approved. Until a request's signature has been checked the server reads
+at most 64 KiB of it and two of its headers, and nothing from the store.
 
 Its ServiceNow backend sends the same requests as the Python server's: a test replays the
 Python server's requests and answers, written down in `evals/vectors.json`, against it.
