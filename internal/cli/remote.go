@@ -12,6 +12,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/NandoSerrano85/permission-aware-MCP-server/internal/adapters/slack"
 	"github.com/NandoSerrano85/permission-aware-MCP-server/internal/domain"
 	"github.com/NandoSerrano85/permission-aware-MCP-server/internal/remote"
 )
@@ -73,8 +74,7 @@ func address(options map[string]string) (string, error) {
 }
 
 // NotYet names the parts of the Python server that this one does not have yet.
-var NotYet = []string{"Slack approval", "approval by push (CIBA)", "tenants", "Cedar policies", "tracing",
-	"signed audit checkpoints"}
+var NotYet = []string{"approval by push (CIBA)", "tenants", "Cedar policies", "tracing", "signed audit checkpoints"}
 
 // serveHTTP serves every user whose requests carry an access token, until it is told to stop.
 func (a *App) serveHTTP(options map[string]string) error {
@@ -105,6 +105,24 @@ func (a *App) serveHTTP(options map[string]string) error {
 	if !policy.HasSubjects() {
 		return problem("no user in the scope file has a subject, so no token could be accepted")
 	}
+	inSlack, err := a.slackSettings()
+	if err != nil {
+		return err
+	}
+	if inSlack != nil {
+		if a.backendKind() == trackerKind {
+			return problem("Slack approvals are not for TICKET_MCP_BACKEND=tracker, whose proposals a person decides " +
+				"in the tracker's own inbox")
+		}
+		operators := false
+		for _, scope := range policy.Users {
+			operators = operators || (scope.SlackUser != "" && scope.MayApprove)
+		}
+		if !operators {
+			return problem("Slack approvals are set up but no user in the scope file has both slack_user " +
+				"and may_approve, so no press could be accepted")
+		}
+	}
 	var users []string // the ones a token can be for
 	for name, scope := range policy.Users {
 		if scope.Subject != "" {
@@ -120,6 +138,15 @@ func (a *App) serveHTTP(options map[string]string) error {
 		config.BackendFor = everyone.For
 	}
 	log := slog.New(slog.NewTextHandler(a.Stderr, nil))
+	finish := func() {}
+	if inSlack != nil {
+		// One client for both: what is posted to the channel, and what a press is answered.
+		client := slack.NewClient(inSlack.BotToken, a.SlackTransport)
+		defer client.Close()
+		notifier := slack.NewNotifier(client, inSlack.Channel, log)
+		base.Notifier, finish = notifier, notifier.Wait
+		config.Slack = &remote.Slack{Settings: *inSlack, Answers: client}
+	}
 	handler, err := remote.New(config, base, log, longest)
 	if err != nil {
 		return err
@@ -138,11 +165,16 @@ func (a *App) serveHTTP(options map[string]string) error {
 	server := remote.NewServer(handler)
 	server.ErrorLog = slog.NewLogLogger(log.Handler(), slog.LevelWarn)
 	log.Info("serving", "address", listener.Addr().String(), "public_url", config.PublicURL)
-	return serveUntil(stopping, server, listener, stopWithin, func() {
+	err = serveUntil(stopping, server, listener, stopWithin, func() {
 		stop() // a second signal ends it at once
 		log.Info("stopping once the requests under way are answered")
 		handler.Close()
 	})
+	// What Slack was still being told when the last request was answered. Each call to it
+	// ends within its own time limit.
+	handler.Finish()
+	finish()
+	return err
 }
 
 // serveUntil serves until stopping is done. Then it calls release, which ends what would

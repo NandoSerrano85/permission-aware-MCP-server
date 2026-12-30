@@ -128,6 +128,7 @@ func seed(t *testing.T, state ports.StateStore, steps [][]json.RawMessage) (chan
 				TicketSysID     string  `json:"ticket_sys_id"`
 				TicketVersion   string  `json:"ticket_version"`
 				WorkNote        *string `json:"work_note"`
+				LongNote        []any   `json:"long_note"` // what repeats, and how often
 				State           *string `json:"state"`
 				Fingerprint     string  `json:"fingerprint"`
 				CreatedAt       float64 `json:"created_at"`
@@ -135,6 +136,10 @@ func seed(t *testing.T, state ports.StateStore, steps [][]json.RawMessage) (chan
 				Risk            string  `json:"risk"`
 				ApprovalsNeeded int     `json:"approvals_needed"`
 			}](t, step[1])
+			if made.LongNote != nil {
+				whole := strings.Repeat(made.LongNote[0].(string), int(made.LongNote[1].(float64)))
+				made.WorkNote = &whole
+			}
 			check(state.AddPending(domain.PendingChange{
 				ChangeID: made.ChangeID, User: made.User, TicketNumber: made.TicketNumber,
 				TicketSysID: made.TicketSysID, TicketVersion: made.TicketVersion,

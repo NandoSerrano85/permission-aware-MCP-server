@@ -28,6 +28,7 @@ import (
 	"github.com/NandoSerrano85/permission-aware-MCP-server/internal/adapters/jira"
 	"github.com/NandoSerrano85/permission-aware-MCP-server/internal/adapters/postgres"
 	"github.com/NandoSerrano85/permission-aware-MCP-server/internal/adapters/servicenow"
+	"github.com/NandoSerrano85/permission-aware-MCP-server/internal/adapters/slack"
 	"github.com/NandoSerrano85/permission-aware-MCP-server/internal/adapters/sqlite"
 	"github.com/NandoSerrano85/permission-aware-MCP-server/internal/adapters/zendesk"
 	"github.com/NandoSerrano85/permission-aware-MCP-server/internal/domain"
@@ -61,6 +62,10 @@ type App struct {
 	// Transport is for tests alone: it stands in for the network between the server and
 	// the ticketing system. Nil is the real one.
 	Transport http.RoundTripper
+
+	// SlackTransport is for tests alone: it stands in for the network between the server
+	// and Slack. Nil is the real one.
+	SlackTransport http.RoundTripper
 
 	// Wait is for tests alone: it stands in for the pause before a ticketing system in
 	// passing trouble is asked again at startup, and may answer that it is not to be asked
@@ -440,10 +445,35 @@ func (a *App) maxMessage() (int, error) {
 	return limit, nil
 }
 
+// Slack approvals' settings: all four, or none.
+var slackVariables = []string{"SLACK_BOT_TOKEN", "SLACK_SIGNING_SECRET", "TICKET_MCP_SLACK_CHANNEL",
+	"TICKET_MCP_SLACK_TEAM_ID"}
+
+// slackSettings is how operators approve in Slack, from the environment; nil when none of
+// it is set. A refusal names what is missing and never what is set.
+func (a *App) slackSettings() (*slack.Settings, error) {
+	values := map[string]string{}
+	var missing []string
+	for _, name := range slackVariables {
+		if values[name] = domain.Strip(a.Getenv(name)); values[name] == "" {
+			missing = append(missing, name)
+		}
+	}
+	switch {
+	case len(missing) == len(slackVariables):
+		return nil, nil
+	case missing != nil:
+		return nil, problem("Slack approvals need %s", strings.Join(missing, ", "))
+	}
+	return &slack.Settings{
+		BotToken: values["SLACK_BOT_TOKEN"], SigningSecret: values["SLACK_SIGNING_SECRET"],
+		Channel: values["TICKET_MCP_SLACK_CHANNEL"], TeamID: values["TICKET_MCP_SLACK_TEAM_ID"],
+	}, nil
+}
+
 // unportedServer refuses the server's settings for parts that are not ported yet.
 func (a *App) unportedServer() error {
-	for _, name := range []string{"SLACK_BOT_TOKEN", "SLACK_SIGNING_SECRET", "TICKET_MCP_SLACK_CHANNEL",
-		"TICKET_MCP_SLACK_TEAM_ID", "TICKET_MCP_CIBA_CLIENT_ID", "TICKET_MCP_CIBA_CLIENT_SECRET",
+	for _, name := range []string{"TICKET_MCP_CIBA_CLIENT_ID", "TICKET_MCP_CIBA_CLIENT_SECRET",
 		"TICKET_MCP_CIBA_SHOWS_DETAILS", "TICKET_MCP_CEDAR_POLICIES"} {
 		if domain.Strip(a.Getenv(name)) != "" {
 			return problem("%s is set, and the Go server does not have it yet: use the Python server", name)
@@ -716,6 +746,11 @@ func (a *App) serve() error {
 	if a.Getenv("TICKET_MCP_TENANTS") != "" {
 		return problem("TICKET_MCP_TENANTS is for remote mode (serve --http), where each request's token " +
 			"is checked against its tenant")
+	}
+	if settings, err := a.slackSettings(); err != nil {
+		return err
+	} else if settings != nil {
+		return problem("Slack approvals need remote mode (serve --http), where Slack can reach the server")
 	}
 	if err := a.unportedServer(); err != nil {
 		return err

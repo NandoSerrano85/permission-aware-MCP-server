@@ -28,6 +28,7 @@ from evals import (
     jira_vectors,
     page_vectors,
     servicenow_vectors,
+    slack_vectors,
     zendesk_vectors,
 )
 from ticketmcp.adapters.fake_backend import FakeBackend
@@ -447,6 +448,7 @@ def build() -> dict[str, Any]:
         "words": _words(),
         "site_base": _site_bases(),
         "approval_page": page_vectors.build(),
+        "slack": slack_vectors.build(),
         "unicode": _unicode(),
     }
 

@@ -178,6 +178,13 @@ func newRig(t *testing.T, extra string) *rig {
 // newRigWith is newRig with a change to how the server is set up.
 func newRigWith(t *testing.T, extra string, change func(*remote.Config)) *rig {
 	t.Helper()
+	return newRigOf(t, extra, func(config *remote.Config, _ *service.Config, _ *slog.Logger) { change(config) })
+}
+
+// newRigOf is newRig with a change to how the server is set up and to what every user's
+// service is made of. log is the server's own.
+func newRigOf(t *testing.T, extra string, change func(config *remote.Config, base *service.Config, log *slog.Logger)) *rig {
+	t.Helper()
 	text := string(must(os.ReadFile("../../config/scopes.toml")))
 	for name, subject := range users {
 		header := "[users." + name + "]\n"
@@ -193,11 +200,11 @@ func newRigWith(t *testing.T, extra string, change func(*remote.Config)) *rig {
 	state := must(sqlite.Open(filepath.Join(t.TempDir(), "state.sqlite")))
 	t.Cleanup(func() { _ = state.Close() })
 	config := remote.Config{PublicURL: publicURL, Issuer: issuer, JWKSURL: newIssuer(t, public("k1", key)).URL}
-	change(&config)
 	logs := &logged{}
-	handler, err := remote.New(config, service.Config{
-		Backend: must(fake.New(samples.Tickets)), Policy: policy, State: state, Clock: now,
-	}, slog.New(slog.NewTextHandler(logs, nil)), 0)
+	log := slog.New(slog.NewTextHandler(logs, nil))
+	base := service.Config{Backend: must(fake.New(samples.Tickets)), Policy: policy, State: state, Clock: now}
+	change(&config, &base, log)
+	handler, err := remote.New(config, base, log, 0)
 	if err != nil {
 		t.Fatal(err)
 	}

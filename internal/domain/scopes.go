@@ -76,6 +76,17 @@ func (p *ScopePolicy) UserForSubject(subject string) (user string, found bool) {
 	return "", false
 }
 
+// UserForSlack is the user whose slack_user is this Slack member id. Never a name match,
+// and the id as it is written: a member id in other letters is nobody's.
+func (p *ScopePolicy) UserForSlack(member string) (user string, found bool) {
+	for name, scope := range p.Users {
+		if member != "" && scope.SlackUser == member { // no two users have the same
+			return name, true
+		}
+	}
+	return "", false
+}
+
 // CheckTool says whether this user may call this tool at all.
 func (p *ScopePolicy) CheckTool(user, tool string) string {
 	scope, ok := p.Users[user]

@@ -448,7 +448,7 @@ func queryOf(raw string) map[string]string {
 			continue
 		}
 		name, value, _ := strings.Cut(pair, "=")
-		asked[unquote(name)] = unquote(value)
+		asked[unquote(name, true)] = unquote(value, true)
 	}
 	return asked
 }
@@ -465,9 +465,10 @@ func unhex(b byte) (byte, bool) {
 	return 0, false
 }
 
-// unquote undoes the escaping of one name or value of a query. What is escaped is UTF-8,
-// and bytes sent as they are, are Latin-1, as the Python server takes them.
-func unquote(text string) string {
+// unquote undoes the escaping of one name or value of a query or a form. What is escaped
+// is UTF-8. Bytes sent as they are, are Latin-1 in a query, as the Python server takes
+// them, and stay what they are in a form, which is UTF-8 throughout.
+func unquote(text string, latin1 bool) string {
 	var out strings.Builder
 	var escaped []byte
 	flush := func() {
@@ -479,7 +480,11 @@ func unquote(text string) string {
 		switch {
 		case b >= 0x80:
 			flush()
-			out.WriteRune(rune(b))
+			if latin1 {
+				out.WriteRune(rune(b))
+			} else {
+				out.WriteByte(b)
+			}
 			continue
 		case b == '+':
 			b = ' '

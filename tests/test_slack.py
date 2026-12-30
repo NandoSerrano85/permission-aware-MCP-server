@@ -7,6 +7,7 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
+import logging
 import time
 import tomllib
 from collections.abc import Iterator
@@ -14,6 +15,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlencode
 
+import anyio
 import httpx
 import pytest
 from starlette.testclient import TestClient
@@ -280,6 +282,20 @@ def test_the_signature_must_match_and_be_recent() -> None:
     assert not signature_is_valid("other", stamp, body, good, now)
     assert not signature_is_valid(SECRET, "soon", body, good, now)
     assert not signature_is_valid(SECRET, stamp, body, "", now)
+    assert not signature_is_valid(SECRET, stamp, body, good[:-1] + "\u00e9", now)
+    unkeyed = "v0=" + hmac.new(b"", b"v0:1000000:" + body, hashlib.sha256).hexdigest()
+    assert not signature_is_valid("", stamp, body, unkeyed, now), "no secret signs nothing"
+
+
+@pytest.mark.parametrize(
+    "stamp",
+    ["+1000000", "1_000_000", " 1000000", "1000000\n", "\uff11000000", "0" * 12 + "1000000", ""],
+)
+def test_a_timestamp_is_digits_and_nothing_else(stamp: str) -> None:
+    body = b"payload=x"
+    base = b"v0:" + stamp.encode() + b":" + body
+    signed = "v0=" + hmac.new(SECRET.encode(), base, hashlib.sha256).hexdigest()
+    assert not signature_is_valid(SECRET, stamp, body, signed, 1_000_000.0)
 
 
 def test_an_unsigned_forged_or_replayed_press_approves_nothing(world: World) -> None:
@@ -301,6 +317,76 @@ def test_other_kinds_of_interaction_are_ignored(world: World) -> None:
     response = world.press(CAROL, payload={"type": "view_submission", "response_url": RESPONSE_URL})
     assert response.status_code == 200
     assert world.slack.responses == []
+
+
+def _press_with(world: World, **parts: Any) -> dict[str, Any]:
+    payload: dict[str, Any] = {
+        "type": "block_actions",
+        "team": {"id": TEAM},
+        "user": {"id": CAROL},
+        "response_url": RESPONSE_URL,
+        "actions": [{"action_id": APPROVE_ACTION, "value": world.button_value()}],
+    }
+    return {**payload, **parts}
+
+
+def test_a_press_of_another_button_is_answered_and_does_nothing(world: World) -> None:
+    change_id = world.preview()
+    other = _press_with(world, actions=[{"action_id": "another", "value": world.button_value()}])
+    assert world.press(CAROL, payload=other).status_code == 200
+    assert world.press(CAROL, payload=_press_with(world, actions=[])).status_code == 200
+    assert world.slack.responses == []
+    assert world.state.approvals(change_id) == []
+
+
+@pytest.mark.parametrize(
+    "parts",
+    [
+        {"type": None},
+        {"type": 7},
+        {"actions": None},
+        {"actions": "ticketmcp_approve"},
+        {"actions": {"action_id": APPROVE_ACTION}},
+        {"actions": [APPROVE_ACTION]},
+        {"response_url": None},
+        {"response_url": [RESPONSE_URL]},
+        {"team": TEAM},
+        {"team": 7},
+        {"user": CAROL},
+        {"user": [CAROL]},
+        {"user": ""},
+    ],
+)
+def test_a_signed_request_of_another_shape_is_refused_and_logged(
+    world: World, parts: dict[str, Any], caplog: pytest.LogCaptureFixture
+) -> None:
+    change_id = world.preview()
+    with caplog.at_level(logging.WARNING, logger="ticketmcp.slack_actions"):
+        assert world.press(CAROL, payload=_press_with(world, **parts)).status_code == 400
+    assert [r.getMessage() for r in caplog.records][-1].startswith("Slack action refused: ")
+    assert world.button_value() not in caplog.text
+    assert world.state.approvals(change_id) == []
+    assert world.slack.responses == []
+    assert [row for row in world.audit() if row[1] == "slack"] == []
+
+
+@pytest.mark.parametrize("payload", ["[]", "5", "null", '"block_actions"', "{}"])
+def test_a_payload_that_is_no_interaction_is_refused_and_logged(
+    world: World, payload: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    with caplog.at_level(logging.WARNING, logger="ticketmcp.slack_actions"):
+        assert world.signed(urlencode({"payload": payload}).encode()).status_code == 400
+    assert caplog.records[-1].getMessage() == "Slack action refused: not an interaction"
+
+
+def test_a_payload_nested_too_deeply_is_refused(world: World) -> None:
+    def nested(levels: int) -> bytes:
+        deep = '{"type": "view_submission", "in": ' + "[" * levels + "]" * levels + "}"
+        return urlencode({"payload": deep}).encode()
+
+    assert world.signed(nested(200)).status_code == 200
+    assert world.signed(nested(201)).status_code == 400
+    assert world.signed(b"payload=" + b"[" * 30_000).status_code == 400
 
 
 # --- who may press ------------------------------------------------------------------------
@@ -369,6 +455,32 @@ def test_a_change_altered_since_it_was_posted_is_not_approved(world: World) -> N
 def test_a_press_on_an_unknown_change_is_answered(world: World) -> None:
     world.press(CAROL, "chg_gone:abc")
     assert world.slack.responses[-1][1]["text"] == "Not approved: no pending change with this id."
+    assert [row for row in world.audit() if row[1] == "slack"] == []
+
+
+def test_a_copy_of_a_real_press_approves_nothing_more_and_is_logged(world: World) -> None:
+    change_id = world.preview()
+    value = world.button_value()
+    world.press(CAROL, value)
+    token_hash = world.state.get_pending(change_id).token_hash
+    world.slack.responses.clear()
+    for member, name in ((CAROL, "carol"), (CAROL, "carol"), (DANA, "dana")):
+        assert world.press(member, value).status_code == 200
+        (_, answer) = world.slack.responses.pop()
+        assert answer["text"] == "Not approved: this change was already approved or committed."
+        assert world.audit()[-1] == (
+            name,
+            "slack",
+            "refused",
+            f"slack: {change_id} pressed again; nothing more was approved",
+        )
+    assert world.state.approvals(change_id) == ["carol"]
+    assert world.state.get_pending(change_id).token_hash == token_hash, "no second token"
+    # A press that names another change than the one shown is logged as that, and no more.
+    world.press(DANA, f"{change_id}:{'0' * 64}")
+    assert "differs from the change shown" in world.audit()[-1][3]
+    assert sum(1 for row in world.audit() if "pressed again" in row[3]) == 3
+    assert sum(1 for row in world.audit() if row[2] == "approved") == 1
 
 
 def test_a_high_risk_change_takes_two_operators_in_slack(tmp_path: Path) -> None:
@@ -387,6 +499,12 @@ def test_a_high_risk_change_takes_two_operators_in_slack(tmp_path: Path) -> None
         w.slack.responses.clear()
         w.press(CAROL, value)
         assert "already approved this change" in w.slack.responses[-1][1]["text"]
+        assert w.audit()[-1] == (
+            "carol",
+            "slack",
+            "refused",
+            f"slack: {change_id} pressed again; nothing more was approved",
+        )
         w.slack.responses.clear()
         w.press(DANA, value)
         (_, private), (_, public) = w.slack.responses
@@ -402,15 +520,114 @@ def test_a_high_risk_change_takes_two_operators_in_slack(tmp_path: Path) -> None
         "https://hooks.slack.com.evil.example/x",
         "https://evil.example/x",
         "https://hooks.slack.com:8443/x",
+        "https://hooks.slack.com:/x",
+        "https://user@hooks.slack.com/x",
+        "https://hooks.slack.com@evil.example/x",
+        "https://hooks.slac\u212a.com/x",
+        "https://hooks.slack.com\n/x",
+        " https://hooks.slack.com/x",
+        "https://hooks.slack.com/a b",
+        "https://[hooks.slack.com/x",
+        "https://hooks.slack.com./x",
+        "https://hooksxslack.com/x",
+        "https://hooks.slackxcom/x",
+        "https://hooks.slack.com/x%zz",
+        "https://hooks.slack.com/x%2",
+        "//hooks.slack.com/x",
+        "",
     ],
 )
-def test_answers_go_only_to_slacks_response_urls(world: World, url: str) -> None:
+def test_a_press_to_be_answered_anywhere_but_slack_is_refused_before_it_approves(
+    world: World, url: str, caplog: pytest.LogCaptureFixture
+) -> None:
     change_id = world.preview()
-    world.press(CAROL, response_url=url)
+    with caplog.at_level(logging.WARNING, logger="ticketmcp.slack_actions"):
+        assert world.press(CAROL, response_url=url).status_code == 400
+    assert caplog.records[-1].getMessage() == (
+        "Slack action refused: a press to be answered somewhere that is not Slack's"
+    )
+    assert "evil" not in caplog.text
     assert world.slack.responses == [], "nothing is sent to a URL that is not Slack's"
-    assert world.state.approvals(change_id) == ["carol"]
+    assert world.state.approvals(change_id) == [], "and nothing is approved for it"
+    assert world.state.get_pending(change_id).token_hash is None
+    assert [row for row in world.audit() if row[1] == "slack"] == []
     with pytest.raises(SlackError, match="not Slack's"):
         world.slack.client().respond(url, {"text": "x"})
+
+
+@pytest.mark.parametrize(
+    ("url", "called"),
+    [
+        ("https://hooks.slack.com/actions/T0TEAM001/1/abc", ""),
+        ("HTTPS://HOOKS.SLACK.COM/actions/x", "https://hooks.slack.com/actions/x"),
+        ("https://hooks.slack.com/actions/x?a=1&b=%2F", ""),
+    ],
+)
+def test_a_press_is_answered_at_slacks_own_address(world: World, url: str, called: str) -> None:
+    change_id = world.preview()
+    assert world.press(CAROL, response_url=url).status_code == 200
+    assert world.state.approvals(change_id) == ["carol"]
+    assert [sent for sent, _ in world.slack.responses] == [called or url] * 2
+
+
+def _asked(world: World, chunks: Iterator[bytes], headers: dict[str, str]) -> tuple[int, int]:
+    """The status a request with this body is answered with, and how many pieces of the
+    body were taken to answer it."""
+    taken = 0
+
+    async def receive() -> dict[str, Any]:
+        nonlocal taken
+        chunk = next(chunks, None)
+        if chunk is None:
+            await anyio.sleep_forever()
+        taken += 1
+        return {"type": "http.request", "body": chunk, "more_body": True}
+
+    sent: list[dict[str, Any]] = []
+
+    async def send(message: Any) -> None:
+        sent.append(dict(message))
+
+    scope = {
+        "type": "http",
+        "asgi": {"version": "3.0"},
+        "http_version": "1.1",
+        "method": "POST",
+        "scheme": "http",
+        "path": "/slack/actions",
+        "raw_path": b"/slack/actions",
+        "root_path": "",
+        "query_string": b"",
+        "headers": [
+            (k.encode(), v.encode()) for k, v in ({"host": "127.0.0.1:8000"} | headers).items()
+        ],
+        "server": ("127.0.0.1", 8000),
+        "client": ("127.0.0.1", 50000),
+    }
+
+    async def ask() -> None:
+        with anyio.fail_after(20):  # a server that waited for ever would fail here
+            await world.client.app(scope, receive, send)
+
+    anyio.run(ask)
+    return next(m for m in sent if m["type"] == "http.response.start")["status"], taken
+
+
+def test_no_more_of_a_request_is_read_than_a_press_may_be_long(
+    world: World, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    megabyte = b"x" * (1 << 20)
+    # Sent in pieces with no length given: reading stops at the first piece past the limit.
+    assert _asked(world, iter([megabyte] * 200), {}) == (413, 1)
+    assert _asked(world, iter([b"x" * 1024] * 200), {}) == (413, 65)
+    # A length that is too long is refused without reading any of it.
+    assert _asked(world, iter([megabyte] * 200), {"content-length": str(200 << 20)}) == (413, 0)
+    said = [record.getMessage() for record in caplog.records if record.levelname == "WARNING"]
+    assert said == ["Slack action refused: longer than a press is read"] * 3
+    # A body that never ends, or never comes, is given up on.
+    monkeypatch.setattr("ticketmcp.slack_actions._BODY_SECONDS", 0.05)
+    assert _asked(world, iter([b"payload="]), {}) == (408, 1)
+    assert _asked(world, iter([]), {}) == (408, 0)
 
 
 # --- the client and the settings ------------------------------------------------------------

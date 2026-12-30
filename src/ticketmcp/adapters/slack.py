@@ -10,11 +10,11 @@ The bot token and signing secret come from the environment and are never logged.
 from __future__ import annotations
 
 import logging
+import re
 import threading
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from typing import Any
-from urllib.parse import urlsplit
 
 import httpx
 from opentelemetry.trace import SpanKind
@@ -30,6 +30,12 @@ log = logging.getLogger(__name__)
 
 API_URL = "https://slack.com/api/chat.postMessage"
 RESPONSE_HOST = "hooks.slack.com"
+# Slack's host for response URLs, then nothing, or a path, query or fragment of visible
+# ASCII in which a "%" starts an escape. No user name, no port, and no other host.
+_RESPONSE_URL = re.compile(
+    r"https://hooks\.slack\.com(?:[/?#](?:[!-$&-~]|%[0-9A-Fa-f]{2})*)?",
+    re.ASCII | re.IGNORECASE,
+)
 APPROVE_ACTION = "ticketmcp_approve"
 # Slack allows 3000 characters in one text object and 50 blocks in one message.
 _CHUNK = 2900
@@ -199,8 +205,7 @@ class SlackClient:
         Raises:
             SlackError: if the URL is not Slack's, or Slack cannot be reached.
         """
-        url = urlsplit(response_url)
-        if url.scheme != "https" or url.hostname != RESPONSE_HOST or url.port is not None:
+        if not is_response_url(response_url):
             raise SlackError("the response URL is not Slack's")
         with telemetry.span(
             "Slack response_url", {"http.request.method": "POST"}, kind=SpanKind.CLIENT
@@ -215,6 +220,12 @@ class SlackClient:
 
     def close(self) -> None:
         self._http.close()
+
+
+def is_response_url(response_url: str) -> bool:
+    """Whether this is an address on Slack's host for response URLs, over https, with no
+    port, user name or password, and nothing in it but visible ASCII."""
+    return _RESPONSE_URL.fullmatch(response_url) is not None
 
 
 def _in_background(job: Callable[[], None]) -> None:

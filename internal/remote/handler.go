@@ -31,7 +31,8 @@ type Handler struct {
 	metadata   []byte
 	challenge  string // the part of a challenge that is always the same
 	posts      *mcpserver.Posts
-	page       *page // nil without a client for it
+	page       *page         // nil without a client for it
+	slack      *slackActions // nil without Slack's settings
 }
 
 // New makes a Handler. base is what every user's service has in common; maxMessage is the
@@ -71,6 +72,11 @@ func New(config Config, base service.Config, log *slog.Logger, maxMessage int) (
 			return nil, err
 		}
 	}
+	if config.Slack != nil {
+		if h.slack, err = newSlackActions(*config.Slack, base, log); err != nil {
+			return nil, err
+		}
+	}
 	for _, algorithm := range config.algorithms() {
 		h.verifier.algorithms = append(h.verifier.algorithms, jose.SignatureAlgorithm(algorithm))
 	}
@@ -79,6 +85,14 @@ func New(config Config, base service.Config, log *slog.Logger, maxMessage int) (
 
 // Close ends the open subscriptions. Requests under way are not cut off.
 func (h *Handler) Close() { h.posts.Close() }
+
+// Finish returns once Slack has been told what came of every press answered so far, or
+// could not be. Each answer ends within the Slack client's time limit.
+func (h *Handler) Finish() {
+	if h.slack != nil {
+		h.slack.finish()
+	}
+}
 
 // NewServer is an HTTP server for a Handler, with limits on how long a client may take to
 // send a request. It sets none on answering one: each answer sets its own.
@@ -160,7 +174,7 @@ func (h *Handler) route(w http.ResponseWriter, r *http.Request) {
 	case mcpPath + "/", metadataPath + mcpPath + "/":
 		http.Redirect(w, r, strings.TrimSuffix(r.URL.Path, "/"), http.StatusTemporaryRedirect)
 	default:
-		if h.page == nil || !h.page.serve(w, r) {
+		if (h.slack == nil || !h.slack.serve(w, r)) && (h.page == nil || !h.page.serve(w, r)) {
 			plain(w, http.StatusNotFound, "Not Found")
 		}
 	}
