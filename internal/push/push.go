@@ -54,6 +54,8 @@ const (
 	afterRejectionSeconds = 600
 	failuresBeforeGivenUp = 3
 	slowDownBy            = 5
+	// A provider that keeps time in whole seconds may end a request this much early.
+	wholeSecond = 1
 )
 
 // The characters every provider accepts in a binding message (Auth0 is the strictest).
@@ -320,8 +322,8 @@ func (p *Approvals) follow(r request) {
 	}
 }
 
-// poll asks for the answer until there is one, or the time for it is over, or the change is
-// decided some other way.
+// poll asks for the answer until there is one, or the time for it is over. Once the change is
+// decided some other way it asks only until it knows whether the answer was already no.
 func (p *Approvals) poll(r request) error {
 	changeID := r.shown.ChangeID
 	interval, failures := r.started.Interval, 0
@@ -331,10 +333,16 @@ func (p *Approvals) poll(r request) error {
 		if err != nil {
 			return err
 		}
-		if pending == nil || pending.UsedAt != nil || pending.TokenHash != nil {
-			return nil // decided some other way
+		if pending == nil || domain.WasRejected(pending.Outcome) {
+			return nil
 		}
+		// Whoever completed the approval elsewhere does not outvote a no given here before
+		// this server came to ask for it.
+		decided := pending.UsedAt != nil || pending.TokenHash != nil
 		if p.Clock() >= r.deadline {
+			if decided {
+				return nil
+			}
 			return p.audit(r.operator, changeID, "push-expired", "not answered in time")
 		}
 		answer, err := p.Client.Poll(r.started.RequestID)
@@ -347,17 +355,22 @@ func (p *Approvals) poll(r request) error {
 			return p.audit(r.operator, changeID, "push-failed", "given up: "+err.Error())
 		}
 		failures = 0
+		// The provider's time to answer began no earlier than this server's, so a no that is
+		// back before it can have ended is the operator's own. After that, some providers say
+		// the same for a request that nobody answered.
+		if answer.Status == ciba.Rejected && p.Clock() < r.deadline-wholeSecond {
+			return p.reject(r)
+		}
+		if decided && answer.Status != ciba.SlowDown {
+			return nil
+		}
 		switch answer.Status {
 		case ciba.SlowDown:
 			interval += slowDownBy
 		case ciba.Expired:
 			return p.audit(r.operator, changeID, "push-expired", "not answered in time")
 		case ciba.Rejected:
-			// Some servers say the same for an ignored request as it runs out.
-			if p.Clock() >= r.deadline-interval {
-				return p.audit(r.operator, changeID, "push-expired", "not answered")
-			}
-			return p.reject(r)
+			return p.audit(r.operator, changeID, "push-expired", "not answered")
 		case ciba.Approved:
 			return p.approve(r, answer.IDToken)
 		}
@@ -398,8 +411,15 @@ func (p *Approvals) reject(r request) error {
 		_, err = p.State.RecordOutcome(changeID, domain.KeptRefusal(domain.Rejected))
 		failed = errors.Join(failed, err)
 	}
+	what := "rejected on their device"
+	switch {
+	case err != nil && !claimed:
+		what += ", but the change could not be closed"
+	case !claimed:
+		what += " after the change was committed or closed"
+	}
 	return errors.Join(failed, p.audit(r.operator, changeID, "refused",
-		fmt.Sprintf("rejected on their device; no pushes for '%s' for %d minutes", domain.Visible(requester),
+		fmt.Sprintf("%s; no pushes for '%s' for %d minutes", what, domain.Visible(requester),
 			afterRejectionSeconds/60)))
 }
 

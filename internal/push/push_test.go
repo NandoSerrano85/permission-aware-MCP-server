@@ -186,6 +186,7 @@ type provider struct {
 	before  func(poll int)
 	polls   int
 	empty   func() [][]any // what it answers when it has nothing left
+	starts  func()         // while it takes a push on
 }
 
 func said(status int, body string) []any { return []any{float64(status), body} }
@@ -225,6 +226,9 @@ func (p *provider) RoundTrip(r *http.Request) (*http.Response, error) {
 	next := p.answers[0]
 	p.answers = p.answers[1:]
 	p.mu.Unlock()
+	if p.starts != nil && !form.Has("auth_req_id") {
+		p.starts()
+	}
 	if before != nil && form.Has("auth_req_id") {
 		before(poll)
 	}
@@ -370,8 +374,29 @@ func (w *world) audit(outcome string) []string {
 	return found
 }
 
+// Where this server does something else on purpose. In asksOnceMore the change was decided
+// elsewhere, and its last push is asked for one more answer: with none there, all the rest
+// is as recorded. What a no does there, TestANoIsTakenAfterTheChangeWasDecidedElsewhere
+// holds. TestANoCountsUntilTheTimeToAnswerIsOver holds what is done in place of lateNo.
+var asksOnceMore = []string{
+	"decided elsewhere before the next poll",
+	"high risk: the second has approved elsewhere",
+	"used up before the first poll",
+}
+
+const lateNo = "a rejection as it runs out is not one"
+
 func TestAPushIsSentFollowedAndRecordedAsThePythonServerDoes(t *testing.T) {
+	differ := 0
 	for _, c := range vectors().Cases {
+		if c.Name == lateNo {
+			differ++
+			continue
+		}
+		oneMore := slices.Contains(asksOnceMore, c.Name)
+		if oneMore {
+			differ++
+		}
 		t.Run(c.Name, func(t *testing.T) {
 			w := newWorld(t, c.Scopes, c.Details)
 			w.seed(c.Seed)
@@ -381,6 +406,11 @@ func TestAPushIsSentFollowedAndRecordedAsThePythonServerDoes(t *testing.T) {
 					w.side.answers = append(w.side.answers, code("authorization_pending"))
 				}
 				w.side.answers = append(w.side.answers, step.Answers...)
+				polls := step.Polls
+				if oneMore && i == len(c.Steps)-1 {
+					w.side.answers = append(w.side.answers, code("authorization_pending"))
+					polls++
+				}
 				if step.Do == "send" {
 					if step.At != nil {
 						w.now = *step.At
@@ -398,10 +428,10 @@ func TestAPushIsSentFollowedAndRecordedAsThePythonServerDoes(t *testing.T) {
 						}
 					}
 					w.followNext()
-					if w.side.polls != step.Polls {
-						t.Errorf("step %d polled %d times, want %d", i, w.side.polls, step.Polls)
+					if w.side.polls != polls {
+						t.Errorf("step %d polled %d times, want %d", i, w.side.polls, polls)
 					}
-					for _, sent := range w.side.sent {
+					for _, sent := range w.side.sent[:min(step.Polls, len(w.side.sent))] {
 						same(t, "polled with", []any{sent}, step.Sent)
 					}
 					same(t, "waited", w.waited, step.Waited)
@@ -439,6 +469,9 @@ func TestAPushIsSentFollowedAndRecordedAsThePythonServerDoes(t *testing.T) {
 				t.Errorf("%d operators are left marked as asked", len(w.asked))
 			}
 		})
+	}
+	if differ != len(asksOnceMore)+1 {
+		t.Errorf("%d recorded cases differ, want %d: a name is not one of a case", differ, len(asksOnceMore)+1)
 	}
 }
 
@@ -670,6 +703,199 @@ func TestARejectionDoesNotSpeakForACommitUnderWay(t *testing.T) {
 	}
 	if _, held, _ := w.state.HeldUntil("push:alice"); !held {
 		t.Error("the rejection does not pause pushes")
+	}
+}
+
+// Who completes an approval elsewhere does not outvote a no already given on a device: the
+// device is asked once more before its push is let go.
+func TestANoIsTakenAfterTheChangeWasDecidedElsewhere(t *testing.T) {
+	const pending, no = "authorization_pending", "access_denied"
+	unwell, written := said(503, ""), domain.KeptResult(domain.Object{{Key: "written", Value: true}})
+	for _, c := range []struct {
+		name             string
+		commit           bool // it was committed as well, before the device is asked
+		answers          [][]any
+		waited           []float64
+		rejected, paused bool
+		failed           int
+	}{
+		{"a no", false, [][]any{code(no)}, []float64{5, 5}, true, true, 0},
+		{"a no, too late to stop the commit", true, [][]any{code(no)}, []float64{5, 5}, false, true, 0},
+		{"no answer yet", false, [][]any{code(pending)}, []float64{5, 5}, false, false, 0},
+		{"a yes", false, [][]any{approvedBy("carol")}, []float64{5, 5}, false, false, 0},
+		{"a yes that proves nothing", false, [][]any{approvedBy("dana")}, []float64{5, 5}, false, false, 0},
+		{"it ran out", false, [][]any{code("expired_token")}, []float64{5, 5}, false, false, 0},
+		{"a fault, then a no", false, [][]any{unwell, code(no)}, []float64{5, 5, 5}, true, true, 0},
+		{"asked too soon, then a no", false, [][]any{code("slow_down"), code(no)}, []float64{5, 5, 10}, true, true, 0},
+		{"nothing but faults", false, [][]any{unwell, unwell, unwell}, []float64{5, 5, 5, 5}, false, false, 1},
+		{"a refusal", false, [][]any{code("invalid_grant")}, []float64{5, 5}, false, false, 1},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			w := newWorld(t, "carol", false)
+			p := w.proposed("chg_1", "alice")
+			w.side.answers = append([][]any{begun("req-1", ""), code(pending)}, c.answers...)
+			if w.Send(p) != 1 {
+				t.Fatal("not sent")
+			}
+			hash := domain.HashToken("the page's token", p.Fingerprint)
+			w.side.before = func(poll int) {
+				if poll != 0 {
+					return
+				}
+				must(w.state.Approve("chg_1", p.Fingerprint, hash, w.now+300, "dana"))
+				if c.commit {
+					must(w.state.MarkUsed("chg_1", w.now))
+					must(w.state.RecordOutcome("chg_1", written))
+				}
+			}
+			w.followNext()
+			after := w.pending("chg_1")
+			if domain.WasRejected(after.Outcome) != c.rejected || (after.UsedAt != nil) != (c.rejected || c.commit) {
+				t.Errorf("rejected %v, closed %v", domain.WasRejected(after.Outcome), after.UsedAt != nil)
+			}
+			if c.commit && *after.Outcome != written {
+				t.Errorf("the commit's outcome is now %q", *after.Outcome)
+			}
+			_, held, _ := w.state.HeldUntil("push:alice")
+			if held != c.paused || (len(w.audit("refused")) == 1) != c.paused {
+				t.Errorf("paused %v, audited %q", held, w.audit("refused"))
+			}
+			if late := strings.Contains(strings.Join(w.audit("refused"), ""), "device after the change was committed or closed;"); late != c.commit {
+				t.Errorf("audited %q", w.audit("refused"))
+			}
+			if len(w.audit("push-failed")) != c.failed || len(w.audit("push-expired")) != 0 {
+				t.Errorf("audited %q and %q", w.audit("push-failed"), w.audit("push-expired"))
+			}
+			if *after.TokenHash != hash || *after.ApprovedBy != "dana" || len(must(w.state.Approvals("chg_1"))) != 0 {
+				t.Error("the approval given elsewhere is not as it was")
+			}
+			same(t, "waited", w.waited, c.waited)
+			if len(w.side.answers) != 0 || len(w.asked) != 0 {
+				t.Errorf("%d answers left, %d operators marked", len(w.side.answers), len(w.asked))
+			}
+		})
+	}
+}
+
+// Nothing is left to learn from a device once another operator's no has closed the change,
+// or once the time to answer is over: what comes then may be about a request nobody answered.
+func TestADeviceIsNotAskedAgainForNothing(t *testing.T) {
+	for name, happens := range map[string]func(w *world, p domain.PendingChange){
+		"another operator rejected it": func(w *world, _ domain.PendingChange) {
+			must(w.state.MarkUsed("chg_1", w.now))
+			must(w.state.RecordOutcome("chg_1", domain.KeptRefusal(domain.Rejected)))
+		},
+		"approved elsewhere, and the time is over": func(w *world, p domain.PendingChange) {
+			must(w.state.Approve("chg_1", p.Fingerprint, "hash", w.now+300, "dana"))
+			w.now += 290
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			w := newWorld(t, "carol", false)
+			p := w.proposed("chg_1", "alice")
+			w.side.answers = [][]any{begun("req-1", ""), code("authorization_pending")}
+			if w.Send(p) != 1 {
+				t.Fatal("not sent")
+			}
+			w.side.before = func(int) { happens(w, p) }
+			w.followNext()
+			if entries := must(w.state.AuditEntries("")); w.side.polls != 1 || len(entries) != 1 || len(w.asked) != 0 {
+				t.Errorf("%d polls, %d audit entries", w.side.polls, len(entries))
+			}
+		})
+	}
+}
+
+// The provider's time to answer begins when it receives the request, so no earlier than this
+// server's, or up to a second earlier if it counts in whole seconds. An access_denied that is
+// back before that can have ended is therefore the operator's own; after it, some providers
+// say the same of a request that nobody answered.
+func TestANoCountsUntilTheTimeToAnswerIsOver(t *testing.T) {
+	for _, c := range []struct {
+		name     string
+		interval string
+		first    int     // polls that find no answer
+		takes    float64 // seconds the last answer takes to come
+		decided  bool    // elsewhere, before the last poll
+		rejected bool
+	}{
+		{"at the last poll", "5", 58, 0, false, true},
+		{"at the last poll, back just in time", "5", 58, 3.9, false, true},
+		{"at the last poll, back in the last second", "5", 58, 4, false, false},
+		{"at the last poll, back too late", "5", 58, 9, false, false},
+		{"at the last poll, after it was decided", "5", 58, 3.9, true, true},
+		{"back too late, after it was decided", "5", 58, 4, true, false},
+		{"with an interval of half the time", "150", 0, 0, false, true},
+		{"with an interval of most of it", "298", 0, 0, false, true},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			w := newWorld(t, "carol", false)
+			p := w.proposed("chg_1", "alice")
+			w.side.answers = [][]any{said(200, `{"auth_req_id":"r","expires_in":300,"interval":`+c.interval+`}`)}
+			for range c.first {
+				w.side.answers = append(w.side.answers, code("authorization_pending"))
+			}
+			w.side.answers = append(w.side.answers, code("access_denied"))
+			if w.Send(p) != 1 {
+				t.Fatal("not sent")
+			}
+			w.side.before = func(poll int) {
+				if poll == c.first-1 && c.decided {
+					must(w.state.Approve("chg_1", p.Fingerprint, "hash", w.now+300, "dana"))
+				}
+				if poll == c.first {
+					w.now += c.takes
+				}
+			}
+			w.followNext()
+			after := w.pending("chg_1")
+			if domain.WasRejected(after.Outcome) != c.rejected || (after.UsedAt != nil) != c.rejected {
+				t.Errorf("rejected %v, closed %v", domain.WasRejected(after.Outcome), after.UsedAt != nil)
+			}
+			_, held, _ := w.state.HeldUntil("push:alice")
+			if held != c.rejected || (len(w.audit("refused")) == 1) != c.rejected ||
+				(len(w.audit("push-expired")) == 1) != (!c.rejected && !c.decided) {
+				t.Errorf("paused %v, refused %q, expired %q", held, w.audit("refused"), w.audit("push-expired"))
+			}
+			if w.side.polls != c.first+1 || len(w.asked) != 0 {
+				t.Errorf("%d polls, %d operators marked", w.side.polls, len(w.asked))
+			}
+		})
+	}
+}
+
+// This server's time runs from before it asks: were it to run from the answer, a provider's
+// request would end first, and its access_denied for one nobody answered would count.
+func TestTheTimeToAnswerRunsFromBeforeTheProviderIsAsked(t *testing.T) {
+	w := newWorld(t, "carol", false)
+	p := w.proposed("chg_1", "alice")
+	w.side.answers = [][]any{said(200, `{"auth_req_id":"r","expires_in":300,"interval":146}`),
+		code("authorization_pending"), code("access_denied")}
+	w.side.starts = func() { w.now += 8 }
+	if w.Send(p) != 1 {
+		t.Fatal("not sent")
+	}
+	w.followNext() // 8 and twice 146 seconds: 300 since it was asked, 292 since it answered
+	if after := w.pending("chg_1"); after.UsedAt != nil || w.side.polls != 1 || len(w.audit("push-expired")) != 1 {
+		t.Errorf("closed %v, %d polls, %q", after.UsedAt != nil, w.side.polls, w.audit("push-expired"))
+	}
+}
+
+// If the store will not close the change, an approval given elsewhere still stands. The audit
+// log then does not say that the no took effect.
+func TestARejectionThatCouldNotCloseTheChangeSaysSo(t *testing.T) {
+	w := newWorld(t, "carol", false)
+	p := w.proposed("chg_1", "alice")
+	w.side.answers = [][]any{begun("req-1", ""), code("access_denied")}
+	if w.Send(p) != 1 {
+		t.Fatal("not sent")
+	}
+	must(w.state.Approve("chg_1", p.Fingerprint, "hash", w.now+300, "dana"))
+	w.State = &broken{StateStore: w.state, used: errStore}
+	w.followNext()
+	if said := w.audit("refused"); w.pending("chg_1").UsedAt != nil || len(said) != 1 ||
+		!strings.Contains(said[0], "rejected on their device, but the change could not be closed; no pushes for 'alice'") {
+		t.Errorf("audited %q", said)
 	}
 }
 

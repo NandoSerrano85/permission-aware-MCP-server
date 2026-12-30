@@ -50,6 +50,7 @@ class IdentityProvider:
         self.lock = threading.Lock()
         self.pushed: list[dict[str, Any]] = []  # the requests taken, without credentials
         self.polls = 0
+        self.interval = 1  # seconds between polls
         self.says: dict[str, Any] = {}  # by subject: what they answered, once they have
         self.refuse: tuple[int, dict[str, Any]] | None = None
         self.discovery: dict[str, Any] = {}  # what the document says instead
@@ -114,7 +115,7 @@ class IdentityProvider:
             return 200, {
                 "auth_req_id": f"req-{len(self.pushed)}",
                 "expires_in": 300,
-                "interval": 1,
+                "interval": self.interval,
             }
         assert path == "/token", path
         assert form["grant_type"] == "urn:openid:params:grant-type:ciba"
@@ -240,8 +241,10 @@ Pair = list[Served]
 def serve(tmp_path: Path) -> Iterator[Callable[..., Pair]]:
     running: Pair = []
 
-    def start(*, dana: bool = False, **more: str) -> Pair:
-        made = [Served(language, tmp_path / language, more, dana) for language in ("go", "python")]
+    def start(
+        *, dana: bool = False, languages: tuple[str, ...] = ("go", "python"), **more: str
+    ) -> Pair:
+        made = [Served(language, tmp_path / language, more, dana) for language in languages]
         running.extend(made)
         return made
 
@@ -349,6 +352,37 @@ def test_a_rejection_closes_the_change_and_pauses_pushes(serve: Callable[..., Pa
         return [key, round(until - used), server.stored(changes[id(server)])["outcome"]]
 
     assert alike(pair, kept)[:2] == ["push:alice", 600]
+
+
+def test_on_go_a_no_is_not_lost_when_someone_else_approves_first(
+    serve: Callable[..., Pair],
+) -> None:
+    """The README lists this among what differs, so there is no Python server here."""
+    [server] = serve(languages=("go",))
+    provider = server.provider
+    provider.interval = 4
+    change = server.preview(MOVE)["change_id"]
+    server.wait(lambda: provider.polls == 1)
+    # Before the next poll carol says no and frank, who has not heard, approves on the page.
+    provider.say(CAROL, "access_denied")
+    fingerprint = server.page(change)["body"]["fingerprint"]
+    done = server.page(change, method="POST", body=json.dumps({"fingerprint": fingerprint}))
+    assert provider.polls == 1, "too slow to test this"
+    assert server.page(change)["body"]["status"] == "approved"
+    server.wait_logged("refused")
+    assert provider.polls == 2
+    assert server.page(change)["body"]["status"] == "rejected"
+    said = server.commit(change, approval_token=done["body"]["token"])
+    assert "an operator rejected this change on their device" in said
+    assert "push_sent" not in server.preview(MOVE)  # paused
+    assert [row[3] for row in server.remote.rows()] == [
+        "previewed",
+        "push-sent",
+        "approved",
+        "refused",
+        "refused",
+        "previewed",
+    ]
 
 
 @pytest.mark.parametrize(
