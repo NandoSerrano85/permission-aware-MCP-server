@@ -91,8 +91,15 @@ may_add_work_notes = false
 may_set_states = []
 `
 
-// said runs the server and returns what it said when it would not start.
+// slackRefusal is what the server says when it will not start, with no provider to ask.
 func slackRefusal(t *testing.T, scopes string, arguments []string, settings map[string]string) string {
+	t.Helper()
+	return startRefusal(t, scopes, arguments, settings, nil)
+}
+
+// startRefusal runs a server that will not start, and returns what it said. provider is
+// the identity provider that push approvals ask; nil for one that is not to be asked.
+func startRefusal(t *testing.T, scopes string, arguments []string, settings map[string]string, provider http.RoundTripper) string {
 	t.Helper()
 	folder := t.TempDir()
 	path := filepath.Join(folder, "scopes.toml")
@@ -108,7 +115,10 @@ func slackRefusal(t *testing.T, scopes string, arguments []string, settings map[
 		env[name] = value
 	}
 	app, said := trackerApp(env)
-	app.Transport, app.SlackTransport = never{t}, never{t}
+	app.Transport, app.SlackTransport, app.PushTransport = never{t}, never{t}, provider
+	if provider == nil {
+		app.PushTransport = never{t}
+	}
 	if code := app.Run(arguments); code != exitError {
 		t.Fatalf("exit %d: %s", code, said)
 	}
@@ -116,12 +126,12 @@ func slackRefusal(t *testing.T, scopes string, arguments []string, settings map[
 	if !strings.HasPrefix(text, "error: ") || strings.Count(text, "\n") != 1 {
 		t.Fatalf("said %q", text)
 	}
-	for _, hidden := range []string{slackBotValue, slackSigningValue} {
+	for _, hidden := range []string{slackBotValue, slackSigningValue, pushSecretValue} {
 		if strings.Contains(text, hidden) {
 			t.Fatalf("a credential is shown: %s", text)
 		}
 	}
-	if _, err := os.Stat(env["TICKET_MCP_STATE"]); err == nil {
+	if _, err := os.Stat(env["TICKET_MCP_STATE"]); err == nil && provider == nil {
 		t.Error("the state was opened by a server that did not start")
 	}
 	return strings.TrimSuffix(strings.TrimPrefix(text, "error: "), "\n")

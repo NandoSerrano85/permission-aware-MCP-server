@@ -10,6 +10,8 @@ import (
 	"time"
 
 	"github.com/go-jose/go-jose/v4"
+
+	"github.com/NandoSerrano85/permission-aware-MCP-server/internal/adapters/httpcall"
 )
 
 const (
@@ -107,7 +109,7 @@ func (k *Keys) Find(kid string) (Key, error) {
 func fetchKeys(url string) (map[string]Key, error) {
 	response, err := client.Get(url)
 	if err != nil {
-		return nil, fmt.Errorf("cannot fetch the issuer's keys: %w", err)
+		return nil, fmt.Errorf("cannot fetch the issuer's keys: %s", httpcall.Kind(err)) // its text holds the address
 	}
 	defer func() { _ = response.Body.Close() }()
 	if response.StatusCode != http.StatusOK {
@@ -115,7 +117,7 @@ func fetchKeys(url string) (map[string]Key, error) {
 	}
 	body, err := io.ReadAll(io.LimitReader(response.Body, longestKeys+1))
 	if err != nil {
-		return nil, fmt.Errorf("cannot fetch the issuer's keys: %w", err)
+		return nil, fmt.Errorf("cannot fetch the issuer's keys: %s", httpcall.Kind(err)) // its text holds the address
 	}
 	if len(body) > longestKeys {
 		return nil, errors.New("the issuer's keys are too long")

@@ -782,11 +782,11 @@ It has the four tools over stdio and in remote mode (`serve --http`), SQLite and
 PostgreSQL state, the sample tickets, ServiceNow (with one shared account, or as each
 person with `SERVICENOW_AUTH=per-user`), Jira Service Management and Zendesk, the
 approval page and the operators' console (`TICKET_MCP_APPROVAL_CLIENT_ID`), approving in
-Slack (the four `SLACK_` and `TICKET_MCP_SLACK_` settings), and the commands `approve`,
-`mode`, `state migrate`, `tools`, `audit show` and `audit verify`.
+Slack (the four `SLACK_` and `TICKET_MCP_SLACK_` settings), approving by push (the three
+`TICKET_MCP_CIBA_` settings), and the commands `approve`, `mode`, `state migrate`,
+`tools`, `audit show` and `audit verify`.
 
-It does not have these yet: approval by push (CIBA), tenants, Cedar, tracing and signed
-checkpoints.
+It does not have these yet: tenants, Cedar, tracing and signed checkpoints.
 This is on purpose, one part at a time. A setting for a part it lacks stops it at startup
 with an error that names the setting. It never starts and ignores one, because that would
 leave off a protection its operator asked for. A test checks every setting the Python
@@ -842,8 +842,26 @@ are not read, the access log keeps 200 characters of the path and no header, and
 is written to the audit log. The page's API sends no `Access-Control` header and sets no
 cookie, so a page on another site cannot call it with an operator's sign-in.
 
-A change approved on a person's own device (CIBA) is not yet a thing the Go server does,
-so the page never reports one.
+Approving by push works as [above](#approving-by-push), with the same three settings, the
+same words on the phone and the same answers to the agent: `evals/vectors.json` holds 177
+cases of what the Python server asked an identity provider, how long it waited between
+questions, what it made of the answers and what it wrote to the audit log. The Go tests
+replay them, and `tests/test_go_push.py` runs both servers side by side, each with a
+stand-in identity provider on the same machine. **No test asks a real identity provider,
+and neither server has been used with one**: `docs/PUSH_SANDBOX_CHECKLIST.md` is the list
+to run with a test provider first. What differs in the Go server:
+
+- Asking the identity provider one thing may take 10 seconds in all, and an answer may be
+  1 MiB long and hold 10,000 values. An answer past either is refused like any other bad
+  answer.
+- An interval between questions longer than 300 seconds is waited for only that long,
+  which is as long as any push lasts.
+- `true` in place of a number of seconds is not a number, and the usual one is used.
+- A rejection is carried out as far as it can be. If the state store fails at one step,
+  such as the pause in pushes, the others, such as closing the change, still happen.
+- The log says why an ID token was refused. It never holds the token.
+- Push approvals with `TICKET_MCP_BACKEND=tracker` stop the server at startup: a tracker's
+  proposals are decided in its own inbox.
 
 Approving in Slack works as [above](#approving-in-slack), with the same four settings, the
 same message and the same answers: `evals/vectors.json` holds 211 requests to the Python

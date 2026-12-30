@@ -12,8 +12,10 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/NandoSerrano85/permission-aware-MCP-server/internal/adapters/ciba"
 	"github.com/NandoSerrano85/permission-aware-MCP-server/internal/adapters/slack"
 	"github.com/NandoSerrano85/permission-aware-MCP-server/internal/domain"
+	"github.com/NandoSerrano85/permission-aware-MCP-server/internal/push"
 	"github.com/NandoSerrano85/permission-aware-MCP-server/internal/remote"
 )
 
@@ -74,7 +76,7 @@ func address(options map[string]string) (string, error) {
 }
 
 // NotYet names the parts of the Python server that this one does not have yet.
-var NotYet = []string{"approval by push (CIBA)", "tenants", "Cedar policies", "tracing", "signed audit checkpoints"}
+var NotYet = []string{"tenants", "Cedar policies", "tracing", "signed audit checkpoints"}
 
 // serveHTTP serves every user whose requests carry an access token, until it is told to stop.
 func (a *App) serveHTTP(options map[string]string) error {
@@ -123,6 +125,26 @@ func (a *App) serveHTTP(options map[string]string) error {
 				"and may_approve, so no press could be accepted")
 		}
 	}
+	onDevices, err := a.pushSettings()
+	if err != nil {
+		return err
+	}
+	if onDevices != nil {
+		if a.backendKind() == trackerKind {
+			return problem("push approvals are not for TICKET_MCP_BACKEND=tracker, whose proposals a person decides " +
+				"in the tracker's own inbox")
+		}
+		operators := false
+		for _, scope := range policy.Users {
+			operators = operators || scope.PushApprovals
+		}
+		if !operators {
+			return problem("push approvals are set up but no user in the scope file has push_approvals")
+		}
+		if onDevices.ClientID == config.ApprovalClientID {
+			return problem("push approvals need a client of their own, not the approval page's")
+		}
+	}
 	var users []string // the ones a token can be for
 	for name, scope := range policy.Users {
 		if scope.Subject != "" {
@@ -146,6 +168,19 @@ func (a *App) serveHTTP(options map[string]string) error {
 		notifier := slack.NewNotifier(client, inSlack.Channel, log)
 		base.Notifier, finish = notifier, notifier.Wait
 		config.Slack = &remote.Slack{Settings: *inSlack, Answers: client}
+	}
+	unfollow := func() {}
+	if onDevices != nil {
+		client, err := ciba.NewClient(*onDevices, config.Issuer, config.Resource(), a.PushTransport)
+		if err != nil {
+			return problem("push approvals: %v", err)
+		}
+		defer client.Close()
+		approvals := push.New(push.Config{
+			Settings: *onDevices, Client: client, Policy: policy, State: base.State, Issuer: config.Issuer,
+			Verify: config.IDTokens(onDevices.ClientID, base.Clock), Clock: base.Clock, Log: log,
+		})
+		base.Push, unfollow = approvals, approvals.Close
 	}
 	handler, err := remote.New(config, base, log, longest)
 	if err != nil {
@@ -174,6 +209,8 @@ func (a *App) serveHTTP(options map[string]string) error {
 	// ends within its own time limit.
 	handler.Finish()
 	finish()
+	// A push that nobody has answered by now approves nothing.
+	unfollow()
 	return err
 }
 

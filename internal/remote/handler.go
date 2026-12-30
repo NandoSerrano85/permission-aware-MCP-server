@@ -12,8 +12,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/go-jose/go-jose/v4"
-
 	"github.com/NandoSerrano85/permission-aware-MCP-server/internal/domain"
 	"github.com/NandoSerrano85/permission-aware-MCP-server/internal/mcpserver"
 	"github.com/NandoSerrano85/permission-aware-MCP-server/internal/service"
@@ -53,13 +51,13 @@ func New(config Config, base service.Config, log *slog.Logger, maxMessage int) (
 		Servers  []string `json:"authorization_servers"`
 		Scopes   []string `json:"scopes_supported"`
 		Methods  []string `json:"bearer_methods_supported"`
-	}{config.resource(), []string{issuer}, []string{ReadScope, WriteScope}, []string{"header"}})
+	}{config.Resource(), []string{issuer}, []string{ReadScope, WriteScope}, []string{"header"}})
 	if err != nil {
 		return nil, err
 	}
 	h := &Handler{
-		verifier: verifier{issuer: config.Issuer, audience: config.resource(), clock: base.Clock,
-			find: NewKeys(config.JWKSURL, time.Now).Find},
+		verifier: verifier{issuer: config.Issuer, audience: config.Resource(), clock: base.Clock,
+			algorithms: config.signatures(), find: NewKeys(config.JWKSURL, time.Now).Find},
 		users: &directory{base: base, backendFor: config.BackendFor, sessions: map[string]string{}},
 		log:   log, maxMessage: maxMessage, metadata: metadata, posts: mcpserver.NewPosts(),
 		challenge: fmt.Sprintf(`resource_metadata="%s", scope="%s %s"`, config.metadataURL(), ReadScope, WriteScope),
@@ -76,9 +74,6 @@ func New(config Config, base service.Config, log *slog.Logger, maxMessage int) (
 		if h.slack, err = newSlackActions(*config.Slack, base, log); err != nil {
 			return nil, err
 		}
-	}
-	for _, algorithm := range config.algorithms() {
-		h.verifier.algorithms = append(h.verifier.algorithms, jose.SignatureAlgorithm(algorithm))
 	}
 	return h, nil
 }

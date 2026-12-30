@@ -145,6 +145,7 @@ over an API with different ways to get them wrong. Both use one integration acco
 | T | Someone who can write the state store alters a change a push released | The stored token is derived from the client secret, which is not stored; a changed change no longer matches it (C31) |
 | E | A change released by push is committed without the person wanting it yet | Accepted: the operator approved that exact change, and only the requester's session can commit it, once, before it expires. The agent can do so as soon as it is approved |
 | I | The auth request id or ID token leaks | Both stay in memory and are never logged or audited (C31) |
+| D | An identity provider that is slow, or answers without end, holds up previews | In the Go server one call takes 10 seconds at most, and 1 MiB of an answer is read; operators are asked in turn, and the limit of three a minute for one requester bounds how many. A provider in trouble is asked once for a preview, not once for each operator (C31) |
 
 **6. Server ↔ shared PostgreSQL state (`TICKET_MCP_STATE_URL`).** Every replica, and the operator's `approve`.
 

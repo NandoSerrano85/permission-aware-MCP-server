@@ -8,6 +8,7 @@
 package service
 
 import (
+	"cmp"
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
@@ -73,6 +74,8 @@ type Config struct {
 	TokenCheck func(tool string) string
 	// Notifier tells operators that a change awaits them (Slack); nil to leave it to the user.
 	Notifier ports.ApprovalNotifier
+	// Push asks operators on their own devices; nil where push approvals are not set up.
+	Push ports.PushApprover
 }
 
 // Service is scoped reads and approved writes for one user in one server session.
@@ -639,12 +642,41 @@ func (s *Service) PreviewChange(number string, workNote, state *string) (domain.
 	if risk == domain.High {
 		who = fmt.Sprintf("%d different human operators, other than %s, must each approve", needed, s.User)
 	}
-	s.tellOperators(pending)
-	return append(result, domain.Field{Key: "next_step", Value: fmt.Sprintf(
+	nextStep := fmt.Sprintf(
 		"Nothing has been written. %s this change: in a terminal with ticket-mcp "+
 			"approve %s, on the approval page, or in Slack where it is set "+
 			"up. The approval token is shown to the operator only. Ask the user for it; do "+
-			"not guess it.", who, pending.ChangeID)}), nil
+			"not guess it.", who, pending.ChangeID)
+	sent := s.sendPush(pending)
+	if sent > 0 {
+		nextStep += fmt.Sprintf(" %d operator(s) were also asked on their own device. If their approval "+
+			"there completes it, no token is issued: commit with the change_id alone "+
+			"once the user says it is approved.", sent)
+	}
+	result = append(result, domain.Field{Key: "next_step", Value: nextStep})
+	if sent > 0 {
+		result = append(result, domain.Field{Key: "push_sent", Value: sent})
+	}
+	s.tellOperators(pending)
+	return result, nil
+}
+
+// ReleasesByPush reports whether a commit may come without a token, for a change approved
+// by push.
+func (s *Service) ReleasesByPush() bool { return s.Push != nil }
+
+// sendPush asks operators on their own devices, where that is set up, and returns how many.
+// Like a notifier, a push must never cost the preview.
+func (s *Service) sendPush(pending domain.PendingChange) (sent int) {
+	if s.Push == nil {
+		return 0
+	}
+	defer func() {
+		if recover() != nil { // whatever it was is not written down: it may hold the note
+			slog.Error("could not push a change to operators", "change", pending.ChangeID)
+		}
+	}()
+	return s.Push.Send(pending)
 }
 
 // tellOperators says that a change awaits approval, where there is somewhere to say it. A
@@ -662,12 +694,19 @@ func (s *Service) tellOperators(pending domain.PendingChange) {
 }
 
 // CommitChange applies a previewed change, if an operator approved exactly that change.
+//
+// An empty token is accepted only where push approvals are set up, and matches only a
+// change whose approval a push completed.
 func (s *Service) CommitChange(changeID, approvalToken string) (domain.Object, error) {
 	const tool = domain.WriteTool
 	// The token is deliberately left out of the audited arguments.
 	arguments := domain.Object{{Key: "mode", Value: "commit"}, {Key: "change_id", Value: changeID}}
 	if err := s.enter(tool, arguments); err != nil {
 		return nil, err
+	}
+	byPush := approvalToken == "" && s.Push != nil
+	if byPush {
+		approvalToken = s.Push.ReleaseToken(changeID)
 	}
 	now := s.Clock()
 	pending, err := s.State.Pending(changeID)
@@ -689,7 +728,11 @@ func (s *Service) CommitChange(changeID, approvalToken string) (domain.Object, e
 		return s.repeat(arguments, *pending)
 	}
 	if refusal := domain.CommitRefusal(pending, s.User, approvalToken, now); refusal != nil {
-		return nil, s.deny(tool, arguments, "refused: "+refusal.Message, refusal.Detail, "refused")
+		message := refusal.Message
+		if byPush {
+			message = cmp.Or(s.whyNotReleased(pending, now), message)
+		}
+		return nil, s.deny(tool, arguments, "refused: "+message, refusal.Detail, "refused")
 	}
 	ticket, err := s.scopedTicket(tool, arguments, pending.TicketNumber)
 	if err != nil {
@@ -715,6 +758,20 @@ func (s *Service) CommitChange(changeID, approvalToken string) (domain.Object, e
 			"change was already claimed by another commit (lost a race)", "refused")
 	}
 	return s.write(arguments, *pending, ticket)
+}
+
+// whyNotReleased is what to tell a commit without a token about the user's own open change,
+// or "" where there is nothing more to say.
+func (s *Service) whyNotReleased(pending *domain.PendingChange, now float64) string {
+	switch {
+	case pending == nil, pending.User != s.User, pending.UsedAt != nil, now >= pending.ExpiresAt:
+		return ""
+	case pending.TokenHash == nil:
+		return "no operator has approved this change yet; commit again once one has"
+	case pending.TokenExpiresAt != nil && now >= *pending.TokenExpiresAt && s.Push.Released(*pending):
+		return "the approval has expired; request a new preview"
+	}
+	return "this change was not released by push; commit with the operator's token"
 }
 
 // write writes a claimed change and confirms it by reading the ticket again.

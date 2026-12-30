@@ -6,6 +6,7 @@ import (
 	"math"
 	"slices"
 	"strconv"
+	"time"
 
 	"github.com/go-jose/go-jose/v4"
 
@@ -33,6 +34,18 @@ type verifier struct {
 	algorithms       []jose.SignatureAlgorithm
 	find             func(kid string) (Key, error)
 	clock            service.Clock
+}
+
+// IDTokens returns what checks the ID tokens issued to one client of the authorization
+// server, and says who each is about. An ID token is for the client that asked for it, and
+// not for this server's API.
+func (c Config) IDTokens(clientID string, clock service.Clock) func(text string) (subject string, err error) {
+	v := verifier{issuer: c.Issuer, audience: clientID, clock: clock, find: NewKeys(c.JWKSURL, time.Now).Find,
+		algorithms: c.signatures()}
+	return func(text string) (string, error) {
+		made, err := v.verify(text)
+		return made.subject, err
+	}
 }
 
 // verify checks a token's signature first, and only then reads what it claims.

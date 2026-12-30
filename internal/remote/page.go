@@ -78,13 +78,14 @@ type page struct {
 	scopes   *domain.ScopePolicy
 	state    ports.StateStore
 	clock    service.Clock
+	push     ports.PushApprover // nil where push approvals are not set up
 	log      *slog.Logger
 }
 
 func newPage(config Config, base service.Config, verify func(string) (token, error), log *slog.Logger) (*page, error) {
 	p := &page{
-		clientID: config.ApprovalClientID, resource: config.resource(), verify: verify,
-		scopes: base.Policy, state: base.State, clock: base.Clock, log: log,
+		clientID: config.ApprovalClientID, resource: config.Resource(), verify: verify,
+		scopes: base.Policy, state: base.State, clock: base.Clock, push: base.Push, log: log,
 		policy: "default-src 'none'; script-src 'self'; style-src 'self'; connect-src " + config.connectSources() +
 			"; img-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
 		files: map[string]asset{},
@@ -105,7 +106,7 @@ func newPage(config Config, base service.Config, verify func(string) (token, err
 	p.files[pagePath+"/config.json"] = asset{"application/json", []byte(domain.Result.Encode(domain.Object{
 		{Key: "issuer", Value: config.Issuer},
 		{Key: "client_id", Value: config.ApprovalClientID},
-		{Key: "resource", Value: config.resource()},
+		{Key: "resource", Value: config.Resource()},
 		{Key: "scope", Value: ApproveScope},
 	}))}
 	return p, nil
@@ -333,8 +334,8 @@ func (p *page) show(_ http.ResponseWriter, _ *http.Request, operator, changeID s
 		{Key: "approvals_needed", Value: pending.ApprovalsNeeded},
 		{Key: "approved_by", Value: visibleAll(approvers)},
 		{Key: "status", Value: status},
-		// Whether an approval on the operator's own device completed it. None can yet.
-		{Key: "by_push", Value: false},
+		// Whether an approval on an operator's own device completed it: it has no token then.
+		{Key: "by_push", Value: p.push != nil && p.push.Released(*pending)},
 		{Key: "expires_in_seconds", Value: max(0, int(pending.ExpiresAt-now))},
 		// The same screen the terminal shows, escaped the same way.
 		{Key: "screen", Value: service.Describe(*pending, approvers)},

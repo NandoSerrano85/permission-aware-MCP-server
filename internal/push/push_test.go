@@ -1,0 +1,864 @@
+package push
+
+// Approval by push, as tests/test_push_approvals.py tests the Python server's. What the
+// Python server pushes, how long it waits and what it records is replayed from
+// evals/vectors.json; what a replay cannot show has tests of its own below.
+
+import (
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"io"
+	"log/slog"
+	"net"
+	"net/http"
+	"net/url"
+	"os"
+	"path/filepath"
+	"reflect"
+	"slices"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/NandoSerrano85/permission-aware-MCP-server/internal/adapters/ciba"
+	"github.com/NandoSerrano85/permission-aware-MCP-server/internal/adapters/sqlite"
+	"github.com/NandoSerrano85/permission-aware-MCP-server/internal/domain"
+	"github.com/NandoSerrano85/permission-aware-MCP-server/internal/ports"
+)
+
+type recordedChange struct {
+	ChangeID        string  `json:"change_id"`
+	User            string  `json:"user"`
+	TicketNumber    string  `json:"ticket_number"`
+	TicketSysID     string  `json:"ticket_sys_id"`
+	TicketVersion   string  `json:"ticket_version"`
+	WorkNote        *string `json:"work_note"`
+	State           *string `json:"state"`
+	Fingerprint     string  `json:"fingerprint"`
+	CreatedAt       float64 `json:"created_at"`
+	ExpiresAt       float64 `json:"expires_at"`
+	Risk            string  `json:"risk"`
+	ApprovalsNeeded int     `json:"approvals_needed"`
+}
+
+func (c recordedChange) pending() domain.PendingChange {
+	return domain.PendingChange{
+		ChangeID: c.ChangeID, User: c.User, TicketNumber: c.TicketNumber, TicketSysID: c.TicketSysID,
+		TicketVersion: c.TicketVersion, Change: domain.Change{WorkNote: c.WorkNote, State: c.State},
+		Fingerprint: c.Fingerprint, CreatedAt: c.CreatedAt, ExpiresAt: c.ExpiresAt, Risk: c.Risk,
+		ApprovalsNeeded: c.ApprovalsNeeded,
+	}
+}
+
+type recordedStep struct {
+	Do           string
+	Change       string
+	At           *float64
+	Answers      [][]any
+	PendingFirst int `json:"pending_first"`
+	Meanwhile    [][]json.RawMessage
+	Asked        int
+	Polls        int
+	Sent         [][]any
+	Waited       []float64
+	Ended        float64
+}
+
+type recordedLeft struct {
+	Approvals      []string `json:"approvals"`
+	ApprovedBy     *string  `json:"approved_by"`
+	TokenHash      *string  `json:"token_hash"`
+	TokenExpiresAt *float64 `json:"token_expires_at"`
+	Released       bool     `json:"released"`
+	UsedAt         *float64 `json:"used_at"`
+	Outcome        *string  `json:"outcome"`
+}
+
+type recorded struct {
+	Issuer, Resource, Client string
+	ClientKey                string `json:"client_key"`
+	Document                 string
+	Scopes, People           map[string]string
+	Messages                 []struct {
+		Name        string
+		Change      recordedChange
+		Binding     *string
+		WithDetails []any `json:"with_details"`
+	}
+	Releases []struct{ Secret, Change, Token string }
+	Cases    []struct {
+		Name, Scopes string
+		Details      bool
+		Seed         [][]json.RawMessage
+		Steps        []recordedStep
+		Audit        [][]any
+		Changes      map[string]recordedLeft
+		Held         *float64
+		Reviews      [][]any
+	}
+}
+
+func must[T any](value T, err error) T {
+	if err != nil {
+		panic(err)
+	}
+	return value
+}
+
+var vectors = sync.OnceValue(func() recorded {
+	var all struct {
+		Push recorded `json:"push"`
+	}
+	if err := json.Unmarshal(must(os.ReadFile("../../evals/vectors.json")), &all); err != nil {
+		panic(err)
+	}
+	if len(all.Push.Cases) < 35 || len(all.Push.Messages) < 20 || len(all.Push.Releases) < 6 {
+		panic("the push vectors are missing")
+	}
+	return all.Push
+})
+
+// plain is a value as JSON holds it.
+func plain(value any) any {
+	var read any
+	if err := json.Unmarshal(must(json.Marshal(value)), &read); err != nil {
+		panic(err)
+	}
+	return read
+}
+
+func same(t *testing.T, what string, got, want any) {
+	t.Helper()
+	if g, w := string(must(json.Marshal(plain(got)))), string(must(json.Marshal(plain(want)))); g != w && (g != "null" || w != "[]") {
+		t.Errorf("%s:\n%s\nwant\n%s", what, g, w)
+	}
+}
+
+func TestAChangeIsPushedWholeOrNotAtAll(t *testing.T) {
+	for _, c := range vectors().Messages {
+		t.Run(c.Name, func(t *testing.T) {
+			binding, details, shown := message(c.Change.pending(), false)
+			if shown != (c.Binding != nil) || details != nil || (shown && binding != *c.Binding) {
+				t.Errorf("without details: %q, %v; want %v", binding, shown, c.Binding)
+			}
+			binding, details, shown = message(c.Change.pending(), true)
+			if shown != (c.WithDetails != nil) {
+				t.Fatalf("with details: %v, want %v", shown, !shown)
+			}
+			if !shown {
+				return
+			}
+			sent := must(domain.Decode([]byte(domain.Result.Encode(details))))
+			var got any
+			if err := json.Unmarshal([]byte(domain.Canonical.Encode(sent)), &got); err != nil {
+				t.Fatal(err)
+			}
+			same(t, "with details", []any{binding, got}, c.WithDetails)
+		})
+	}
+}
+
+func TestAReleaseTokenIsTheOneThePythonServerMakes(t *testing.T) {
+	seen := map[string]bool{}
+	for _, c := range vectors().Releases {
+		p := New(Config{Settings: ciba.Settings{ClientSecret: c.Secret}})
+		got := p.ReleaseToken(c.Change)
+		if got != c.Token {
+			t.Errorf("%s: %s, want %s", c.Change, got, c.Token)
+		}
+		seen[got] = true
+	}
+	if len(seen) != len(vectors().Releases) {
+		t.Error("two changes, or two secrets, share a token")
+	}
+}
+
+// --- a stand-in provider -------------------------------------------------------------------
+
+// provider answers with what it is given, and keeps what it was sent.
+type provider struct {
+	mu      sync.Mutex
+	answers [][]any
+	sent    [][]any
+	before  func(poll int)
+	polls   int
+	empty   func() [][]any // what it answers when it has nothing left
+}
+
+func said(status int, body string) []any { return []any{float64(status), body} }
+
+func begun(id string, more string) []any {
+	return said(200, `{"auth_req_id":"`+id+`","expires_in":300,"interval":5`+more+`}`)
+}
+
+func code(name string) []any { return said(400, `{"error":"`+name+`"}`) }
+
+func approvedBy(name string) []any { return said(200, `{"id_token":"id-token-`+name+`"}`) }
+
+func (p *provider) RoundTrip(r *http.Request) (*http.Response, error) {
+	if r.Method == http.MethodGet {
+		return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(vectors().Document))}, nil
+	}
+	form := must(url.ParseQuery(string(must(io.ReadAll(r.Body)))))
+	form.Del("client_id")
+	form.Del("client_secret")
+	fields := map[string]any{}
+	for name := range form {
+		fields[name] = form.Get(name)
+	}
+	p.mu.Lock()
+	p.sent = append(p.sent, []any{r.Method, r.URL.String(), fields})
+	poll, before := p.polls, p.before
+	if form.Has("auth_req_id") {
+		p.polls++
+	}
+	if len(p.answers) == 0 && p.empty != nil {
+		p.answers = p.empty()
+	}
+	if len(p.answers) == 0 {
+		p.mu.Unlock()
+		return nil, errors.New("asked more often than expected")
+	}
+	next := p.answers[0]
+	p.answers = p.answers[1:]
+	p.mu.Unlock()
+	if before != nil && form.Has("auth_req_id") {
+		before(poll)
+	}
+	if next[0] == "fail" {
+		failure, known := map[string]error{
+			"ConnectError": &net.OpError{Op: "dial", Err: errors.New("refused")},
+			"ReadTimeout":  os.ErrDeadlineExceeded,
+		}[next[1].(string)]
+		if !known {
+			panic(next[1])
+		}
+		return nil, failure
+	}
+	return &http.Response{StatusCode: int(next[0].(float64)), Body: io.NopCloser(strings.NewReader(next[1].(string)))}, nil
+}
+
+// decoded is a request with the fields that hold JSON as the provider reads them.
+func decoded(sent [][]any) []any {
+	out := []any{}
+	for _, request := range sent {
+		fields := map[string]any{}
+		for name, value := range request[2].(map[string]any) {
+			var read any
+			if text := value.(string); (name == "login_hint" || name == "authorization_details") &&
+				strings.ContainsAny(text[:1], "{[") {
+				if err := json.Unmarshal([]byte(text), &read); err != nil {
+					panic(err)
+				}
+				value = read
+			}
+			fields[name] = value
+		}
+		out = append(out, []any{request[0], request[1], fields})
+	}
+	return out
+}
+
+// world is push approvals on a clock that moves only by its waits, with the pushes that
+// wait to be followed.
+type world struct {
+	*Approvals
+	t      *testing.T
+	state  *sqlite.State
+	side   *provider
+	now    float64
+	waited []float64
+	jobs   []func()
+	log    *strings.Builder
+	path   string
+}
+
+func newWorld(t *testing.T, scopes string, details bool) *world {
+	t.Helper()
+	all := vectors()
+	path := filepath.Join(t.TempDir(), "state.sqlite")
+	w := &world{t: t, side: &provider{}, now: 1_766_300_000, log: &strings.Builder{}, path: path,
+		state: must(sqlite.Open(path))}
+	t.Cleanup(func() { _ = w.state.Close() })
+	settings := ciba.Settings{ClientID: all.Client, ClientSecret: all.ClientKey, ShowsDetails: details}
+	w.Approvals = New(Config{
+		Settings: settings, Client: must(ciba.NewClient(settings, all.Issuer, all.Resource, w.side)),
+		Policy: must(domain.ParsePolicy([]byte(all.Scopes[scopes]))), State: w.state, Issuer: all.Issuer,
+		Verify: func(text string) (string, error) {
+			if subject, known := all.People[text]; known {
+				return subject, nil
+			}
+			return "", errors.New("its signature is wrong")
+		},
+		Clock: func() float64 { return w.now }, Log: slog.New(slog.NewTextHandler(w.log, nil)),
+	})
+	w.spawn = func(follow func()) { w.jobs = append(w.jobs, follow) }
+	w.shuffle = slices.Sort[[]string]
+	w.wait = func(seconds float64) bool {
+		w.waited = append(w.waited, seconds)
+		w.now += seconds
+		return false
+	}
+	return w
+}
+
+// follow follows the oldest push to its end.
+func (w *world) followNext() {
+	w.t.Helper()
+	if len(w.jobs) == 0 {
+		w.t.Fatal("there is no push to follow")
+	}
+	job := w.jobs[0]
+	w.jobs = w.jobs[1:]
+	job()
+}
+
+func text(raw json.RawMessage) string { return read[string](raw) }
+
+func read[T any](raw json.RawMessage) T {
+	var value T
+	if err := json.Unmarshal(raw, &value); err != nil {
+		panic(err)
+	}
+	return value
+}
+
+func (w *world) seed(steps [][]json.RawMessage) {
+	w.t.Helper()
+	for _, step := range steps {
+		var err error
+		stored := func() string { return must(w.state.Pending(text(step[1]))).Fingerprint }
+		switch name := text(step[0]); name {
+		case "pending":
+			err = w.state.AddPending(read[recordedChange](step[1]).pending())
+		case "approval":
+			_, _, err = w.state.AddApproval(text(step[1]), stored(), text(step[2]), read[float64](step[3]))
+		case "approve":
+			_, err = w.state.Approve(text(step[1]), stored(), text(step[2]), read[float64](step[3]), text(step[4]))
+		case "used":
+			_, err = w.state.MarkUsed(text(step[1]), read[float64](step[2]))
+		case "shown":
+			err = w.state.NoteShown(text(step[1]), text(step[2]), text(step[3]), text(step[4]), read[int](step[5]), read[float64](step[6]))
+		default:
+			w.t.Fatalf("the seed has a step this test does not know: %s", name)
+		}
+		if err != nil {
+			w.t.Fatal(err)
+		}
+	}
+}
+
+func (w *world) pending(changeID string) domain.PendingChange {
+	w.t.Helper()
+	pending := must(w.state.Pending(changeID))
+	if pending == nil {
+		w.t.Fatal("no change " + changeID)
+	}
+	return *pending
+}
+
+func (w *world) audit(outcome string) []string {
+	var found []string
+	for _, e := range must(w.state.AuditEntries("")) {
+		if e.Outcome == outcome {
+			found = append(found, e.Detail)
+		}
+	}
+	return found
+}
+
+func TestAPushIsSentFollowedAndRecordedAsThePythonServerDoes(t *testing.T) {
+	for _, c := range vectors().Cases {
+		t.Run(c.Name, func(t *testing.T) {
+			w := newWorld(t, c.Scopes, c.Details)
+			w.seed(c.Seed)
+			for i, step := range c.Steps {
+				w.side.answers, w.side.sent, w.side.polls, w.side.before, w.waited = nil, nil, 0, nil, nil
+				for range step.PendingFirst {
+					w.side.answers = append(w.side.answers, code("authorization_pending"))
+				}
+				w.side.answers = append(w.side.answers, step.Answers...)
+				if step.Do == "send" {
+					if step.At != nil {
+						w.now = *step.At
+					}
+					if asked := w.Send(w.pending(step.Change)); asked != step.Asked {
+						t.Errorf("step %d asked %d, want %d", i, asked, step.Asked)
+					}
+					same(t, "sent", decoded(w.side.sent), decoded(step.Sent))
+				} else {
+					w.side.before = func(poll int) {
+						for _, happens := range step.Meanwhile {
+							if read[int](happens[0]) == poll {
+								w.seed(read[[][]json.RawMessage](happens[1]))
+							}
+						}
+					}
+					w.followNext()
+					if w.side.polls != step.Polls {
+						t.Errorf("step %d polled %d times, want %d", i, w.side.polls, step.Polls)
+					}
+					for _, sent := range w.side.sent {
+						same(t, "polled with", []any{sent}, step.Sent)
+					}
+					same(t, "waited", w.waited, step.Waited)
+				}
+				if len(w.side.answers) != 0 {
+					t.Errorf("step %d left %d answers nobody asked for", i, len(w.side.answers))
+				}
+				if w.now != step.Ended {
+					t.Errorf("step %d ended at %v, want %v", i, w.now, step.Ended)
+				}
+			}
+			var audit [][]any
+			for _, e := range must(w.state.AuditEntries("")) {
+				audit = append(audit, []any{e.At, e.Session, e.User, e.Tool, e.ArgsHash, e.Outcome, e.Detail})
+			}
+			same(t, "the audit log", audit, c.Audit)
+			left := map[string]recordedLeft{}
+			for id := range c.Changes {
+				p := w.pending(id)
+				left[id] = recordedLeft{Approvals: append([]string{}, must(w.state.Approvals(id))...),
+					ApprovedBy: p.ApprovedBy, TokenHash: p.TokenHash, TokenExpiresAt: p.TokenExpiresAt,
+					Released: w.Released(p), UsedAt: p.UsedAt, Outcome: p.Outcome}
+			}
+			same(t, "the changes", left, c.Changes)
+			until, held, err := w.state.HeldUntil("push:alice")
+			if err != nil || held != (c.Held != nil) || (held && until != *c.Held) {
+				t.Errorf("held until %v (%v), want %v", until, held, c.Held)
+			}
+			var reviews [][]any
+			for _, r := range must(w.state.Reviews(0, "")) {
+				reviews = append(reviews, []any{r.ChangeID, r.Operator, r.Channel, r.Risk, r.Words, r.ShownAt, r.DecidedAt})
+			}
+			same(t, "the reviews", reviews, c.Reviews)
+			if len(w.asked) != len(w.jobs) {
+				t.Errorf("%d operators are left marked as asked", len(w.asked))
+			}
+		})
+	}
+}
+
+// --- what the vectors cannot hold ----------------------------------------------------------
+
+// proposed puts a state change into the store, with the fingerprint it would have.
+func (w *world) proposed(changeID, user string) domain.PendingChange {
+	w.t.Helper()
+	state := "In Progress"
+	p := domain.PendingChange{ChangeID: changeID, User: user, TicketNumber: "INC0010001", TicketSysID: "sys-1",
+		TicketVersion: "v1", Change: domain.Change{State: &state}, CreatedAt: w.now, ExpiresAt: w.now + 600,
+		Risk: domain.Normal, ApprovalsNeeded: 1}
+	p.Fingerprint = domain.Fingerprint(p.User, p.TicketNumber, p.TicketVersion, p.Change, p.ApprovalsNeeded)
+	if err := w.state.AddPending(p); err != nil {
+		w.t.Fatal(err)
+	}
+	return p
+}
+
+func TestAnyOperatorMayBeDrawnAndTheOneWaitingComesFirst(t *testing.T) {
+	w := newWorld(t, "alice herself, and two more", false)
+	w.shuffle = New(Config{}).shuffle
+	others := map[string]int{}
+	for range 200 {
+		for _, c := range []struct {
+			user, risk string
+			want       int
+		}{{"alice", domain.Normal, 3}, {"alice", domain.High, 2}, {"bob", domain.Normal, 3}} {
+			got := w.candidates(domain.PendingChange{User: c.user, Risk: c.risk})
+			sorted := slices.Sorted(slices.Values(got))
+			if len(got) != c.want || len(slices.Compact(sorted)) != c.want {
+				t.Fatalf("for %s: %q", c.user, got)
+			}
+			if c.user == "alice" && (got[0] == "alice") != (c.risk != domain.High) {
+				t.Fatalf("%s risk: %q", c.risk, got)
+			}
+			if c.user == "bob" {
+				others[got[0]]++
+			}
+		}
+	}
+	if len(others) != 3 {
+		t.Errorf("the first to be asked was always among %v", others)
+	}
+}
+
+// broken is a store in which one operation fails.
+type broken struct {
+	ports.StateStore
+	pending, held, count, audit, hold, shown, used, outcome error
+	auditAfter                                              int // the audit entries that still work
+}
+
+func (b *broken) Pending(id string) (*domain.PendingChange, error) {
+	if b.pending != nil {
+		return nil, b.pending
+	}
+	return b.StateStore.Pending(id)
+}
+
+func (b *broken) HeldUntil(key string) (float64, bool, error) {
+	if b.held != nil {
+		return 0, false, b.held
+	}
+	return b.StateStore.HeldUntil(key)
+}
+
+func (b *broken) CountCalls(keys []ports.RateKey, start, forget float64) ([]int, error) {
+	if b.count != nil {
+		return nil, b.count
+	}
+	return b.StateStore.CountCalls(keys, start, forget)
+}
+
+func (b *broken) AppendAudit(at float64, session, user, tool, hash, outcome, detail string) (domain.AuditEntry, error) {
+	if b.audit != nil {
+		if b.auditAfter--; b.auditAfter < 0 {
+			return domain.AuditEntry{}, b.audit
+		}
+	}
+	return b.StateStore.AppendAudit(at, session, user, tool, hash, outcome, detail)
+}
+
+func (b *broken) Hold(key string, until float64) error {
+	if b.hold != nil {
+		return b.hold
+	}
+	return b.StateStore.Hold(key, until)
+}
+
+func (b *broken) NoteShown(id, operator, channel, risk string, words int, at float64) error {
+	if b.shown != nil {
+		return b.shown
+	}
+	return b.StateStore.NoteShown(id, operator, channel, risk, words, at)
+}
+
+func (b *broken) MarkUsed(id string, at float64) (bool, error) {
+	if b.used != nil {
+		return false, b.used
+	}
+	return b.StateStore.MarkUsed(id, at)
+}
+
+func (b *broken) RecordOutcome(id, outcome string) (bool, error) {
+	if b.outcome != nil {
+		return false, b.outcome
+	}
+	return b.StateStore.RecordOutcome(id, outcome)
+}
+
+var errStore = errors.New("the store is unwell")
+
+func TestAPushIsNotSentWhenTheStoreCannotSayItMayBe(t *testing.T) {
+	for name, fault := range map[string]*broken{
+		"whether pushes are paused": {held: errStore}, "how many were sent": {count: errStore},
+	} {
+		w := newWorld(t, "carol and dana", false)
+		p := w.proposed("chg_1", "alice")
+		fault.StateStore = w.state
+		w.State = fault
+		if got := w.Send(p); got != 0 || len(w.side.sent) != 0 || len(w.asked) != 0 {
+			t.Errorf("%s: asked %d, sent %d, %d marked", name, got, len(w.side.sent), len(w.asked))
+		}
+		if !strings.Contains(w.log.String(), "push not sent") {
+			t.Errorf("%s: nothing was logged", name)
+		}
+	}
+}
+
+// A push with no line in the audit log is not followed, so nothing can come of it.
+func TestAPushThatCannotBeWrittenDownIsNotFollowed(t *testing.T) {
+	w := newWorld(t, "carol and dana", false)
+	p := w.proposed("chg_1", "alice")
+	w.State = &broken{StateStore: w.state, audit: errStore}
+	w.side.answers = [][]any{begun("req-1", ""), begun("req-2", "")}
+	if got := w.Send(p); got != 0 || len(w.jobs) != 0 || len(w.asked) != 0 {
+		t.Errorf("asked %d, following %d, %d marked", got, len(w.jobs), len(w.asked))
+	}
+	if len(w.side.sent) != 1 {
+		t.Errorf("%d operators were asked with a store that is unwell", len(w.side.sent))
+	}
+	w.Close() // which would wait for ever for one left counted
+}
+
+// A rejection is recorded as far as it can be: one step that fails stops none of the rest.
+func TestARejectionIsNotLostToAFaultInOneOfItsSteps(t *testing.T) {
+	for name, fault := range map[string]*broken{
+		"the review": {shown: errStore}, "the pause": {hold: errStore}, "the claim": {used: errStore},
+		"the reason": {outcome: errStore}, "the log": {audit: errStore, auditAfter: 1},
+	} {
+		t.Run(name, func(t *testing.T) {
+			w := newWorld(t, "carol", false)
+			p := w.proposed("chg_1", "alice")
+			fault.StateStore = w.state
+			w.State = fault
+			w.side.answers = [][]any{begun("req-1", ""), code("access_denied")}
+			if w.Send(p) != 1 {
+				t.Fatal("not sent")
+			}
+			w.followNext()
+			after := w.pending("chg_1")
+			if (after.UsedAt != nil) != (fault.used == nil) {
+				t.Errorf("closed: %v", after.UsedAt != nil)
+			}
+			if domain.WasRejected(after.Outcome) != (fault.used == nil && fault.outcome == nil) {
+				t.Errorf("rejected: %v", after.Outcome)
+			}
+			if _, held, _ := w.state.HeldUntil("push:alice"); held != (fault.hold == nil) {
+				t.Errorf("paused: %v", held)
+			}
+			if logged := len(w.audit("refused")) == 1; logged != (fault.audit == nil) {
+				t.Errorf("audited: %v", logged)
+			}
+			if !strings.Contains(w.log.String(), "following a push failed") {
+				t.Error("the fault was not logged")
+			}
+			if len(w.asked) != 0 {
+				t.Error("the operator is left marked as asked")
+			}
+		})
+	}
+}
+
+// The operator's yes is to what their phone showed. Whoever can write the store can give a
+// change another state and the fingerprint that fits it, while the phone is asking.
+func TestAChangeAlteredWhileThePhoneAsksIsNotApproved(t *testing.T) {
+	w := newWorld(t, "carol", false)
+	p := w.proposed("chg_1", "alice")
+	w.side.answers = [][]any{begun("req-1", ""), approvedBy("carol")}
+	if w.Send(p) != 1 {
+		t.Fatal("not sent")
+	}
+	closed := "Closed"
+	altered := domain.Fingerprint(p.User, p.TicketNumber, p.TicketVersion, domain.Change{State: &closed}, 1)
+	db := must(sql.Open("sqlite", w.path))
+	defer func() { _ = db.Close() }()
+	must(db.Exec("UPDATE pending SET state = ?, fingerprint = ? WHERE change_id = 'chg_1'", closed, altered))
+	w.followNext()
+	after := w.pending("chg_1")
+	if *after.Change.State != closed || after.Fingerprint != altered {
+		t.Fatal("the change was not altered")
+	}
+	if after.TokenHash != nil || len(must(w.state.Approvals("chg_1"))) != 0 || w.Released(after) {
+		t.Error("a change nobody was shown is approved")
+	}
+	if len(w.audit("refused")) != 1 || !strings.Contains(w.log.String(), "push approval not recorded") {
+		t.Errorf("audited %q, logged %s", w.audit("refused"), w.log)
+	}
+}
+
+// A commit that has begun when the no arrives keeps its own outcome, which it has yet to
+// write: the ticket may have been changed by it.
+func TestARejectionDoesNotSpeakForACommitUnderWay(t *testing.T) {
+	w := newWorld(t, "carol", false)
+	p := w.proposed("chg_1", "alice")
+	w.side.answers = [][]any{begun("req-1", ""), code("access_denied")}
+	if w.Send(p) != 1 {
+		t.Fatal("not sent")
+	}
+	w.side.before = func(int) {
+		if !must(w.state.MarkUsed("chg_1", w.now)) {
+			t.Error("not claimed")
+		}
+	}
+	w.followNext()
+	if after := w.pending("chg_1"); after.Outcome != nil {
+		t.Errorf("its outcome is %q", *after.Outcome)
+	}
+	if _, held, _ := w.state.HeldUntil("push:alice"); !held {
+		t.Error("the rejection does not pause pushes")
+	}
+}
+
+func TestFollowingStopsWhenTheStoreCannotBeRead(t *testing.T) {
+	w := newWorld(t, "carol", false)
+	p := w.proposed("chg_1", "alice")
+	w.side.answers = [][]any{begun("req-1", "")}
+	if w.Send(p) != 1 {
+		t.Fatal("not sent")
+	}
+	w.State = &broken{StateStore: w.state, pending: errStore}
+	w.followNext()
+	if w.side.polls != 0 || len(w.asked) != 0 || !strings.Contains(w.log.String(), "following a push failed") {
+		t.Errorf("%d polls, %d marked: %s", w.side.polls, len(w.asked), w.log)
+	}
+}
+
+func TestAPanicWhileFollowingIsLoggedWithoutWhatItSaid(t *testing.T) {
+	w := newWorld(t, "carol", false)
+	p := w.proposed("chg_1", "alice")
+	w.side.answers = [][]any{begun("req-1", ""), approvedBy("carol")}
+	w.Verify = func(string) (string, error) { panic("holding a secret note") }
+	if w.Send(p) != 1 {
+		t.Fatal("not sent")
+	}
+	w.followNext()
+	if said := w.log.String(); !strings.Contains(said, "following a push failed") || strings.Contains(said, "note") {
+		t.Errorf("logged %s", said)
+	}
+	if len(w.asked) != 0 || w.pending("chg_1").TokenHash != nil {
+		t.Error("the operator is left marked, or the change approved")
+	}
+	w.Close()
+}
+
+// The Python server would wait for as long as it is told to. No poll could come in time,
+// and the operator could be asked nothing else until then.
+func TestAnIntervalLongerThanAnyPushEndsWithThePush(t *testing.T) {
+	for _, interval := range []string{"301", "86400", "1" + strings.Repeat("0", 400)} {
+		w := newWorld(t, "carol", false)
+		p := w.proposed("chg_1", "alice")
+		w.side.answers = [][]any{said(200, `{"auth_req_id":"r","expires_in":9999,"interval":`+interval+`}`)}
+		if w.Send(p) != 1 {
+			t.Fatal("not sent")
+		}
+		w.followNext()
+		if !reflect.DeepEqual(w.waited, []float64{300}) || w.side.polls != 0 || len(w.audit("push-expired")) != 1 {
+			t.Errorf("an interval of %.8s: waited %v, %d polls, %q", interval, w.waited, w.side.polls, w.audit("push-expired"))
+		}
+	}
+}
+
+func TestNothingLoggedHoldsTheSecretOrATokenOrTheNote(t *testing.T) {
+	w := newWorld(t, "carol", true)
+	w.side.empty = func() [][]any { return [][]any{approvedBy("nobody")} }
+	note := "a note of confidence"
+	p := w.proposed("chg_1", "alice")
+	p.Change.WorkNote = &note
+	w.side.answers = [][]any{begun("req-hidden", "")}
+	if w.Send(p) != 1 {
+		t.Fatal("not sent")
+	}
+	w.followNext()
+	w.side.answers = [][]any{code("invalid_request")}
+	w.Send(p)
+	said := w.log.String()
+	if strings.Count(said, "\n") != 2 {
+		t.Errorf("logged %s", said)
+	}
+	for _, hidden := range []string{vectors().ClientKey, "id-token", "req-hidden", note, "example.test"} {
+		if strings.Contains(said, hidden) {
+			t.Errorf("the log holds %q", hidden)
+		}
+	}
+}
+
+// --- in its own goroutines -----------------------------------------------------------------
+
+// running is a world that follows in the background, waiting a moment for each interval.
+func running(t *testing.T) *world {
+	w := newWorld(t, "carol and dana", false)
+	fresh := New(w.Config)
+	fresh.wait = func(float64) bool { return fresh.waitFor(0.001) }
+	fresh.Clock = func() float64 { return 1_766_300_000 }
+	w.Approvals = fresh
+	return w
+}
+
+func TestStoppingTheServerStopsFollowing(t *testing.T) {
+	w := running(t)
+	w.wait = w.waitFor // five seconds, which nobody waits for
+	p := w.proposed("chg_1", "alice")
+	w.side.answers = [][]any{begun("req-1", "")}
+	if w.Send(p) != 1 {
+		t.Fatal("not sent")
+	}
+	started := time.Now()
+	w.Close()
+	w.Close() // twice is no different
+	if waited := time.Since(started); waited > 3*time.Second {
+		t.Errorf("stopping took %v", waited)
+	}
+	if w.side.polls != 0 || w.pending("chg_1").TokenHash != nil {
+		t.Error("something came of a push nobody answered")
+	}
+	if w.Send(w.proposed("chg_2", "alice")) != 0 || len(w.side.sent) != 1 {
+		t.Error("a server that has stopped still pushes")
+	}
+}
+
+// The state is closed after this, so nothing may be using it by then.
+func TestStoppingWaitsForThePollUnderWay(t *testing.T) {
+	w := running(t)
+	p := w.proposed("chg_1", "alice")
+	polling, let := make(chan struct{}), make(chan struct{})
+	w.side.answers = [][]any{begun("req-1", ""), approvedBy("carol")}
+	w.side.before = func(int) {
+		close(polling)
+		<-let
+	}
+	w.shuffle = slices.Sort[[]string]
+	if w.Send(p) != 1 {
+		t.Fatal("not sent")
+	}
+	<-polling
+	stopped := make(chan struct{})
+	go func() {
+		w.Close()
+		close(stopped)
+	}()
+	select {
+	case <-stopped:
+		t.Error("stopped with a poll under way")
+	case <-time.After(100 * time.Millisecond):
+	}
+	close(let)
+	<-stopped
+	if !w.Released(w.pending("chg_1")) { // answered before the end, so written down by the end
+		t.Error("the answer that came is lost")
+	}
+}
+
+// Many previews at once: no operator has two pushes, and the limits hold.
+func TestPreviewsAtTheSameMomentAskEachOperatorOnce(t *testing.T) {
+	w := running(t)
+	defer w.Close()
+	w.side.empty = func() [][]any { return [][]any{begun("req", "")} } // an answer to a poll is nonsense
+	w.wait = w.waitFor
+	var changes []domain.PendingChange
+	for i := range 20 {
+		changes = append(changes, w.proposed("chg_"+strings.Repeat("x", i+1), "alice"))
+	}
+	var group sync.WaitGroup
+	asked := make([]int, len(changes))
+	for i, p := range changes {
+		group.Go(func() { asked[i] = w.Send(p) })
+	}
+	group.Wait()
+	total := 0
+	for _, n := range asked {
+		total += n
+	}
+	if total != 2 || len(w.side.sent) != 2 {
+		t.Errorf("%d pushes counted and %d sent, for two operators", total, len(w.side.sent))
+	}
+}
+
+func TestTheWholeWayInTheBackground(t *testing.T) {
+	w := running(t)
+	p := w.proposed("chg_1", "alice")
+	w.shuffle = slices.Sort[[]string]
+	w.side.answers = [][]any{begun("req-1", ""), code("authorization_pending"), approvedBy("carol")}
+	if w.Send(p) != 1 {
+		t.Fatal("not sent")
+	}
+	for deadline := time.Now().Add(10 * time.Second); w.pending("chg_1").TokenHash == nil; {
+		if time.Now().After(deadline) {
+			t.Fatal("the approval was not recorded")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	w.Close()
+	if !w.Released(w.pending("chg_1")) {
+		t.Error("approved, and not released")
+	}
+	// Another secret's server did not release it, and one altered since is not released.
+	other := New(Config{Settings: ciba.Settings{ClientSecret: "another"}})
+	altered := w.pending("chg_1")
+	altered.Fingerprint = strings.Repeat("0", 64)
+	if other.Released(w.pending("chg_1")) || w.Released(altered) {
+		t.Error("taken for a change this server released")
+	}
+}

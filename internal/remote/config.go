@@ -14,6 +14,8 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/go-jose/go-jose/v4"
+
 	"github.com/NandoSerrano85/permission-aware-MCP-server/internal/domain"
 	"github.com/NandoSerrano85/permission-aware-MCP-server/internal/ports"
 )
@@ -162,7 +164,17 @@ func (c Config) connectSources() string {
 	return strings.Join(append([]string{"'self'"}, slices.Compact(origins)...), " ")
 }
 
-func (c Config) resource() string { return strings.TrimRight(c.PublicURL, "/") }
+// Resource is this server as a token names it: its public URL, with no slash after it.
+func (c Config) Resource() string { return strings.TrimRight(c.PublicURL, "/") }
+
+// signatures are the algorithms a token may be signed with.
+func (c Config) signatures() []jose.SignatureAlgorithm {
+	var allowed []jose.SignatureAlgorithm
+	for _, algorithm := range c.algorithms() {
+		allowed = append(allowed, jose.SignatureAlgorithm(algorithm))
+	}
+	return allowed
+}
 
 func (c Config) algorithms() []string {
 	if len(c.Algorithms) == 0 {
