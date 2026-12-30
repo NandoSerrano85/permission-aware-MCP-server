@@ -234,6 +234,9 @@ def test_requests_that_are_not_slacks_are_refused_alike(pair: list[Served]) -> N
     assert both(pair, real, stamp=str(now - 600))["status"] == 401
     assert both(pair, real, stamp=str(now + 600))["status"] == 401
     assert both(pair, real, stamp="soon")["status"] == 401
+    # A timestamp is digits and nothing else, as Slack writes one.
+    for stamp in (f"+{now}", f"{now:_}", f"0{now}".zfill(19)):
+        assert both(pair, real, stamp=stamp)["status"] == 401, stamp
     # Too long is refused by its length, signed or not.
     assert both(pair, lambda _: b"payload=" + b"x" * 70_000)["status"] == 413
     assert both(pair, lambda _: b"payload=" + b"x" * 70_000, signed="")["status"] == 413
@@ -242,6 +245,23 @@ def test_requests_that_are_not_slacks_are_refused_alike(pair: list[Served]) -> N
     assert both(pair, lambda _: b"payload=not-json")["status"] == 400
     seen = both(pair, lambda s: press(M_CAROL, "x", type="view_submission"))
     assert seen == {"status": 200, "body": "", "allow": [""]}
+    seen = both(pair, lambda s: press(M_CAROL, "x", actions=[{"action_id": "another"}]))
+    assert seen == {"status": 200, "body": "", "allow": [""]}
+    # Signed by Slack, and not what Slack sends: refused, and said in the log.
+    deep = urlencode({"payload": '{"type": "shortcut", "in": ' + "[" * 201 + "]" * 201 + "}"})
+    for odd in (
+        lambda _: b"payload=%5B%5D",
+        lambda _: b"payload=%7B%7D",
+        lambda _: deep.encode(),
+        lambda _: b"payload=" + b"%5B" * 20_000,
+        lambda s: press(M_CAROL, "x", type=None),
+        lambda s: press(M_CAROL, "x", actions="ticketmcp_approve"),
+        lambda s: press(M_CAROL, "x", actions=[7]),
+        lambda s: press(M_CAROL, "x", response_url=None),
+        lambda s: press(M_CAROL, "x", team=TEAM),
+        lambda s: press(M_CAROL, "x", user=[M_CAROL]),
+    ):
+        assert both(pair, odd) == {"status": 400, "body": "", "allow": [""]}
     # Only a POST, and only there.
     for method in ("GET", "PUT", "DELETE"):
         assert both(pair, lambda _: b"", method=method) == {
@@ -261,7 +281,9 @@ def test_requests_that_are_not_slacks_are_refused_alike(pair: list[Served]) -> N
     assert [row[3] for row in go.remote.rows()] == ["previewed"]
     for server in pair:
         said = server.remote.log.read_text(encoding="utf-8")
-        assert said.count("Slack action refused: bad or") == 7, said  # one of them wraps its lines
+        assert said.count("Slack action refused: bad or") == 10, said  # one wraps its lines
+        assert said.count("Slack action refused: longer") == 2, said  # one wraps its lines
+        assert said.count("Slack action refused:") == 10 + 2 + 2 + 10, said
         assert BOT not in said
         assert SIGNING not in said
         assert set(server.proxy.asked) == {"slack.com:443"}, server.proxy.asked
@@ -305,15 +327,22 @@ def test_a_press_is_decided_alike_and_calls_go_only_to_slack(pair: list[Served])
     for server in pair:
         assert approvers(server.remote, changes[id(server)]) == ["carol"]
         assert stored(server, changes[id(server)])[1] is False
-    # A press that says to answer somewhere that is not Slack's still counts, and is
-    # answered nowhere.
-    assert both(pair, by(M_DANA, response_url="https://hooks.slack.com.evil.example.test/x")) == ok
+    # A press that says to answer somewhere that is not Slack's is refused before it
+    # approves: the token it would have made could have been sent nowhere.
+    elsewhere = by(M_DANA, response_url="https://hooks.slack.com.evil.example.test/x")
+    assert both(pair, elsewhere) == {"status": 400, "body": "", "allow": [""]}
+    for server in pair:
+        assert approvers(server.remote, changes[id(server)]) == ["carol"]
+        assert stored(server, changes[id(server)])[1] is False
+    # The same operator's press, to be answered at Slack's own address, is the last needed.
+    assert both(pair, by(M_DANA)) == ok
+    answered(5 + 2 + 1 + 1 + 2)
     for server in pair:
         assert approvers(server.remote, changes[id(server)]) == ["carol", "dana"]
         assert stored(server, changes[id(server)])[1] is True
-    # A press of a change that is already approved, answered at Slack's own address.
+    # A press of a change that is already approved.
     assert both(pair, by(M_DANA)) == ok
-    answered(5 + 2 + 1 + 1 + 1)
+    answered(5 + 2 + 1 + 1 + 2 + 1)
 
     go, python = pair
     # A press that named a change is logged with a hash that holds its id, which is random.
@@ -326,8 +355,19 @@ def test_a_press_is_decided_alike_and_calls_go_only_to_slack(pair: list[Served])
         ("carol", "refused"),
         ("alice", "refused"),
         ("carol", "approval-recorded"),
+        ("carol", "refused"),  # the copy of that press
+        ("carol", "refused"),  # and the press after it
         ("dana", "approved"),
-    ]  # an operator who presses again is told so, and their approval is logged once
+        ("dana", "refused"),  # of a change that is approved already
+    ]
+    again = [
+        row
+        for row in go.remote.rows()
+        if row[4].endswith("pressed again; nothing more was approved")
+    ]
+    assert [row[0] for row in again] == ["carol", "carol", "dana"]
+    for server in pair:
+        assert approvers(server.remote, changes[id(server)]) == ["carol", "dana"]
     for server in pair:
         # Nowhere but Slack's two hosts, and nothing that was not to be encrypted.
         assert set(server.proxy.asked) == SLACKS, server.proxy.asked
@@ -341,27 +381,70 @@ def test_a_press_is_decided_alike_and_calls_go_only_to_slack(pair: list[Served])
     assert go.remote.stop() == 0
 
 
-def test_what_the_go_server_takes_more_strictly(pair: list[Served]) -> None:
-    """Where the two differ, the Go server is the one that refuses. Each is written down in
-    the port's plan."""
-    go, python = pair
+def test_an_answer_is_sent_to_slacks_own_address_or_not_at_all(pair: list[Served]) -> None:
     changes = {id(server): preview(server.remote) for server in pair}
-
-    def real(server: Served) -> bytes:
-        change = changes[id(server)]
-        return press(M_ERIN, f"{change}:{stored(server, change)[0]}")
-
-    # A timestamp is digits. The Python server reads one as it reads any whole number.
-    now = int(time.time())
-    for stamp in (f"+{now}", f"{now:_}", f"0{now}".zfill(19)):
-        assert send(go, real(go), stamp=stamp)["status"] == 401, stamp
-        assert send(python, real(python), stamp=stamp)["status"] == 200, stamp
+    for server in pair:
+        server.proxy.wait_for("slack.com:443")
+    elsewhere = [
+        "https://hooks.slack.com:8443/x",
+        "https://hooks.slack.com:443/x",
+        "https://hooks.slack.com:/x",
+        "https://operator@hooks.slack.com/x",
+        "https://hooks.slack.com@evil.example.test/x",
+        "https://hooks.slack.com.evil.example.test/x",
+        "https://hooks.slack.com./x",
+        "https://hooks.slac\u212a.com/x",
+        "https://hooks.slack.com/a b",
+        " https://hooks.slack.com/x",
+        "http://hooks.slack.com/x",
+        "https://hooks.slack.com/x%zz",
+        "https://hooks.slack.com/x?a=%2",
+    ]
+    ok = {"status": 200, "body": "", "allow": [""]}
+    # A press to be answered anywhere else is refused before anyone looks at who pressed:
+    # an operator's approves nothing, and nobody is told anything anywhere.
+    for address in elsewhere:
+        for who, value in ((M_ERIN, "x"), (M_CAROL, None)):
+            sent = both(
+                pair,
+                lambda s, at=address, who=who, value=value: press(
+                    who,
+                    value or f"{changes[id(s)]}:{stored(s, changes[id(s)])[0]}",
+                    response_url=at,
+                ),
+            )
+            assert sent == {"status": 400, "body": "", "allow": [""]}, address
+    go, python = pair
+    for server in pair:
+        assert server.proxy.asked == ["slack.com:443"], server.proxy.asked
+        assert approvers(server.remote, changes[id(server)]) == []
+        assert stored(server, changes[id(server)])[1] is False
+    assert go.remote.rows() == python.remote.rows()
     assert [row[3] for row in go.remote.rows()] == ["previewed"]
-    assert [row[3] for row in python.remote.rows()] == ["previewed"] + [
-        "refused"
-    ] * 3  # erin is no operator
+    # At Slack's own address, however it is spelled, someone who is no operator is told so.
+    assert both(pair, lambda s: press(M_ERIN, "x", response_url="HTTPS://HOOKS.SLACK.COM/x")) == ok
+    for server in pair:
+        server.proxy.wait_for("hooks.slack.com:443")
+        assert server.proxy.asked == ["slack.com:443", "hooks.slack.com:443"], server.proxy.asked
+    assert go.remote.rows() == python.remote.rows()
+    assert [row[3] for row in go.remote.rows()] == ["previewed", "refused"]
+    assert go.remote.stop() == 0
+    for server in pair:
+        said = server.remote.log.read_text(encoding="utf-8")
+        # One of them wraps its lines. No other refusal here starts this way.
+        assert said.count("Slack action refused: a press") == 2 * len(elsewhere), said
+        assert said.count("Slack action refused:") == 2 * len(elsewhere), said
+        assert said.count("Slack answer not") == 1, said
+        assert "evil.example" not in said
+        assert "operator@" not in said
+
+
+def test_where_the_two_servers_still_differ(pair: list[Served]) -> None:
+    """What can be seen from outside of the differences that are left. The rest are in how
+    each calls Slack, which no test here reaches: the port's plan lists them."""
     # Sent on from the address with a slash to the one without: the Python server names
     # the whole address, and the Go server its path.
+    go, python = pair
     for server, location in ((go, ACTIONS), (python, f"http://127.0.0.1:8000{ACTIONS}")):
         with contextlib.closing(server.remote.connect()) as connection:
             connection.request("POST", ACTIONS + "/", headers={"Host": "127.0.0.1:8000"})

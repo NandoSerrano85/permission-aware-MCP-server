@@ -124,12 +124,15 @@ over an API with different ways to get them wrong. Both use one integration acco
 
 | | Threat | Answer |
 |---|---|---|
-| S | A forged or replayed button press | Slack's HMAC signature over the timestamp and body is checked, and the timestamp must be within five minutes; the workspace must be the configured one (C23) |
+| S | A forged button press | Slack's HMAC signature over the timestamp and body is checked, and the timestamp must be within five minutes; the workspace must be the configured one (C23) |
+| S | A copy of a real press, sent again | The signature holds nothing that is used up, so a copy passes it for five minutes. It is the same operator approving the same change: nothing more is approved, no second token is made, and each copy is written to the audit log as refused, "pressed again" (C23) |
+| T | A signed request shaped as Slack shapes none | Answered `400` and logged as a warning, so a change in what Slack sends is seen; nothing is read from the store for it (C23) |
 | S | A workspace member who is not an operator presses Approve | The member id must be a scope-file user's `slack_user` with `may_approve`; the refusal is logged (C23) |
 | T | The change is altered after it was posted | The button carries its fingerprint; a different stored change is refused and logged (C23, C04) |
 | T | A note mentions `@channel` or disguises a link | Agent-written text is sent only as `plain_text` with emoji off; the fallback text is escaped (C23) |
 | I | The approval token is seen by the channel | It is sent as an ephemeral message to the operator who completed the approval; the channel's copy never holds it. It does pass through Slack's servers (C23) |
-| I | A press makes the server call an address of the attacker's choosing | Answers go only to `https://hooks.slack.com` response URLs (C23) |
+| I | A press makes the server call an address of the attacker's choosing | Answers go only to an `https` address on `hooks.slack.com`, the host Slack gives response URLs on, with no port or user name; a press that names any other is refused before it approves (C23). The path is not checked: see the sandbox checklist |
+| D | A request to `/slack/actions` far longer than a press, or one that never ends | No more than 64 KiB is read, and a body must arrive within a minute, before the signature is checked (C23) |
 
 **5c. Server → identity provider → operator's phone (CIBA, remote mode).** The agent decides what is proposed, and so what a phone is asked.
 

@@ -90,7 +90,7 @@ func (h *Handler) Close() { h.posts.Close() }
 // could not be. Each answer ends within the Slack client's time limit.
 func (h *Handler) Finish() {
 	if h.slack != nil {
-		h.slack.sending.Wait()
+		h.slack.finish()
 	}
 }
 

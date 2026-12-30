@@ -314,6 +314,20 @@ def _signatures() -> list[dict[str, Any]]:
         ("cut short", SIGNING, stamp, body, good[:-1], 1_000_000.0),
         ("one character more", SIGNING, stamp, body, good + "0", 1_000_000.0),
         ("a space after it", SIGNING, stamp, body, good + " ", 1_000_000.0),
+        ("a letter of another script in it", SIGNING, stamp, body, good[:-1] + "\u00e9", 1e6),
+        *[
+            (name, SIGNING, odd, body, _sign(body.encode(), odd), 1_000_000.0)
+            for name, odd in (
+                ("a timestamp with a plus sign", "+1000000"),
+                ("a timestamp with a minus sign", "-1000000"),
+                ("a timestamp with underscores", "1_000_000"),
+                ("a timestamp after a space", " 1000000"),
+                ("a timestamp before a line break", "1000000\n"),
+                ("a timestamp in digits of another script", "\uff11000000"),
+                ("a timestamp of eighteen digits", "0" * 11 + "1000000"),
+                ("a timestamp of nineteen digits", "0" * 12 + "1000000"),
+            )
+        ],
     ]
     return [
         {
@@ -454,7 +468,8 @@ def case(name: str, seed: list[list[Any]], steps: list[dict[str, Any]]) -> dict[
         message = json.loads(request.content)
         if isinstance(message.get("text"), str):
             message["text"] = _TOKEN.sub("`<token>`", message["text"])
-        sent.append([str(request.url), message])
+        # What follows a "#" is not sent to Slack, so it is not part of what was called.
+        sent.append([str(request.url.copy_with(fragment=None)), message])
         return httpx.Response(says[0], text="ok")
 
     policy = parse_policy(tomllib.loads(SCOPES))
@@ -525,6 +540,14 @@ def _payload(payload: Any) -> str:
     return "payload=" + quote(json.dumps(payload), safe="")
 
 
+def _nested(levels: int) -> Any:
+    """A number inside this many lists."""
+    value: Any = 1
+    for _ in range(levels):
+        value = [value]
+    return value
+
+
 def _not_slacks() -> tuple[list[list[Any]], list[dict[str, Any]]]:
     """Requests that Slack did not sign, or signed too long ago: nothing is read of them."""
     change = pending("chg_a1")
@@ -575,7 +598,8 @@ def _not_a_press() -> tuple[list[list[Any]], list[dict[str, Any]]]:
         press(NOW, form="payload=%7B%7D+trailing"),
         press(NOW, raw=b"payload=\xff\xfe"),
         press(NOW, raw=b"\xc3payload=%7B%7D"),
-        press(NOW, raw=b"other=\xff&payload=%7B%7D"),  # one byte that is not UTF-8, anywhere
+        # One byte that is not UTF-8, anywhere: nothing of the body is read.
+        press(NOW, raw=b"other=\xff&" + _payload({"type": "view_submission"}).encode()),
         # A payload that is not an object, or not this kind.
         press(NOW, form="payload=%7B%7D"),
         press(NOW, form="payload=%5B%5D"),
@@ -588,6 +612,17 @@ def _not_a_press() -> tuple[list[list[Any]], list[dict[str, Any]]]:
         press(NOW, payload={**good, "type": "BLOCK_ACTIONS"}),
         press(NOW, payload={**good, "type": None}),
         press(NOW, payload={k: v for k, v in good.items() if k != "type"}),
+        # Nested as deep as is read, one level deeper, and far deeper.
+        press(NOW, form="payload=" + quote("[" * 201 + "]" * 201)),
+        press(NOW, form="payload=" + quote("[" * 200 + "1" + "]" * 200)),
+        press(NOW, form="payload=" + quote("[" * 201 + "1" + "]" * 201)),
+        press(NOW, payload={**good, "type": "view_submission", "in": _nested(199)}),
+        press(NOW, payload={**good, "type": "view_submission", "in": _nested(200)}),
+        press(NOW, payload={**good, "in": _nested(200)}),
+        press(NOW, form="payload=", pad=["%5B", 20_000]),
+        press(NOW, payload={**good, "type": 7}),
+        press(NOW, payload={**good, "type": ["block_actions"]}),
+        press(NOW, payload={**good, "type": ""}),
         # Of a payload named twice the first counts: this one is not a press.
         press(NOW, form=_payload({**good, "type": "shortcut"}) + "&" + _payload(good)),
         # No address to answer at: nothing is done, not even for a real press.
@@ -606,6 +641,20 @@ def _not_a_press() -> tuple[list[list[Any]], list[dict[str, Any]]]:
         press(NOW, change=change, actions=[{"action_id": "TICKETMCP_APPROVE", "value": value}]),
         press(NOW, change=change, actions=[{"action_id": None, "value": value}]),
         press(NOW, change=change, actions=[{"value": value}]),
+        press(NOW, change=change, actions=[{"action_id": "another"}, 7]),
+        press(NOW, change=change, actions=0),
+        # A press of this button whose workspace or presser is not an object.
+        press(NOW, change=change, team=TEAM),
+        press(NOW, change=change, team=7),
+        press(NOW, change=change, team=[{"id": TEAM}]),
+        press(NOW, change=change, team=""),
+        press(NOW, change=change, team=False),
+        press(NOW, change=change, user=CAROL),
+        press(NOW, change=change, user=7),
+        press(NOW, change=change, user=[{"id": CAROL}]),
+        press(NOW, change=change, user=0),
+        # Of another button, the rest is not looked at.
+        press(NOW, change=change, actions=[{"action_id": "another"}], response_url=7, team=7),
         # Other ways to ask.
         press(NOW, change=change, method="GET"),
         press(NOW, change=change, method="HEAD"),
@@ -751,6 +800,8 @@ def _approving() -> tuple[list[list[Any]], list[dict[str, Any]]]:
                 {"action_id": APPROVE_ACTION, "value": f"chg_d9:{quiet['fingerprint']}"},
             ],
         ),
+        # Of an approved change, and not the change that was shown: logged as that alone.
+        press(NOW + 30, DANA, value=f"chg_d5:{'0' * 64}"),
         # A change too long to show in Slack can still be approved by one who holds its button.
         press(NOW + 28, change=long),
         # Slack cannot be answered: the approval stands, and both answers were tried.
@@ -783,7 +834,7 @@ def _several() -> tuple[list[list[Any]], list[dict[str, Any]]]:
 
 def _answered_where() -> tuple[list[list[Any]], list[dict[str, Any]]]:
     """Answers go to Slack's response URLs and nowhere else, whatever the request named."""
-    changes = [pending(f"chg_f{i}") for i in range(1, 12)]
+    changes = [pending(f"chg_f{i}") for i in range(1, 46)]
     urls = [
         "http://hooks.slack.com/actions/x",
         "https://hooks.slack.com.evil.example/x",
@@ -796,6 +847,42 @@ def _answered_where() -> tuple[list[list[Any]], list[dict[str, Any]]]:
         "hooks.slack.com/x",
         "",
         "https://hooks.slack.com/services/T0/B0/x?a=1",
+        "https://hooks.slack.com:/x",
+        "https://user@hooks.slack.com/x",
+        "https://user" + ":word" + "@hooks.slack.com/x",
+        "https://hooks.slack.com@evil.example/x",
+        "https://evil.example?@hooks.slack.com/x",
+        "https://hooks.slack.com\\@evil.example/x",
+        "https://hooks.slack.com%2f@evil.example/x",
+        "https://hooks.slack.com./x",
+        "https://hooks\u3002slack\u3002com/x",
+        "https://hooks.slac\u212a.com/x",
+        "https://hooks.slack.com\x00.evil.example/x",
+        "https://hooks.slack.com\n/x",
+        " https://hooks.slack.com/x",
+        "https://hooks.slack.com/x ",
+        "https://hooks.slack.com/a b",
+        "https://hooks.slack.com/caf\u00e9",
+        "https:hooks.slack.com/x",
+        "https:///hooks.slack.com/x",
+        "ftp://hooks.slack.com/x",
+        "https://[::1]/x",
+        "https://[hooks.slack.com/x",
+        "https://127.0.0.1/x",
+        "HTTPS://HOOKS.SLACK.COM/actions/x",
+        "https://hooks.slack.com/actions/x#@evil.example",
+        "https://hooks.slack.com",
+        "https://hooks.slack.com/services/T0/B0/x?a=1&b=%2F",
+        # A "%" that starts no escape, anywhere in it.
+        "https://hooks.slack.com/x%zz",
+        "https://hooks.slack.com/x%2",
+        "https://hooks.slack.com/x?a=%zz",
+        "https://hooks.slack.com/x#%",
+        "https://hooks.slack.com?a=1",
+        # A host with another character where one of its dots belongs.
+        "https://hooksxslack.com/x",
+        "https://hooks.slackxcom/x",
+        "https://HOOKS.slack.com/actions/x%2Fy?z=%7e#part",
     ]
     steps = [
         press(NOW + i, change=change, response_url=url)

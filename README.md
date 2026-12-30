@@ -363,6 +363,19 @@ may_approve = true
   configured workspace, by a member mapped to a user with `may_approve`. The button
   carries the change's fingerprint; if the change has changed since, nothing is approved.
   Refusals are logged.
+- Slack's signature has nothing in it that is used up, so a copy of a real press passes
+  it for those five minutes. It approves nothing more and makes no second token, and it
+  is written to the audit log as `refused`, "pressed again", under the operator's name.
+  So is any press of a change's button once that operator, or the change, is approved.
+- A signed request that is not what Slack sends for an interaction is answered `400` and
+  logged as a warning: a payload that is not an object with a `type`, a press whose
+  `actions` are not a list of objects, or a press of the Approve button with a `team` or
+  `user` of another kind, or to be answered anywhere but at an `https` address on
+  `hooks.slack.com`. That last is checked before anything is approved, so that no
+  approval is spent on a token that could be sent nowhere. Another kind of interaction,
+  or a press of another button, is answered `200` and noted in the log.
+- A request longer than 64 KiB is answered `413` and logged, and no more of it is read
+  than that, signed or not.
 - High-risk changes still need their different operators; the channel message shows who
   has approved so far.
 - The token is sent to the operator whose press completes the approval, in a message
@@ -833,36 +846,35 @@ A change approved on a person's own device (CIBA) is not yet a thing the Go serv
 so the page never reports one.
 
 Approving in Slack works as [above](#approving-in-slack), with the same four settings, the
-same message and the same answers: `evals/vectors.json` holds 154 requests to the Python
-server's `/slack/actions` with what it answered and what it then sent to Slack, which a Go
-test replays, and `tests/test_go_slack.py` runs both servers side by side. No test reaches
-Slack: in the tests a stand-in takes its place, and the two servers run behind a proxy that
-lets nothing out. So nothing here shows that Slack accepts the message or delivers the
-token; try it in a test workspace before relying on it. The Go server is stricter than the
-Python server in these ways, none of which a request from Slack runs into:
+same message and the same answers: `evals/vectors.json` holds 211 requests to the Python
+server's `/slack/actions` with what it answered, what it then sent to Slack and what it
+wrote to the audit log, which a Go test replays, and `tests/test_go_slack.py` runs both
+servers side by side. No test reaches Slack: in the tests a stand-in takes its place, and
+the two servers run behind a proxy that lets nothing out. So nothing here shows that Slack
+accepts the message or delivers the token. `docs/SLACK_SANDBOX_CHECKLIST.md` is how to
+find out, in a test workspace: **it has not been run.**
 
-- The timestamp of a press must be 1 to 18 digits, 0 to 9. A sign, a space or an
-  underscore in it is answered `401`.
-- A press must be UTF-8 JSON nested no deeper than 200 levels, or it is answered `400`.
-  One whose team, user or actions are of another kind than Slack sends is refused, or
-  ignored, and never fails the request.
-- An answer goes to `https://hooks.slack.com` and to nothing else: a response URL with a
-  user name, any port, or a host that only reads like Slack's is refused, and the host
-  that is called is the server's own constant, not the one the press named.
+The two servers decide a request the same way: what counts as a timestamp and a
+signature, which payloads are refused with `400`, what is written to the audit log, and
+which response URLs are answered. What is left that differs is in how the Go server calls
+out and starts, and none of it changes what a press does:
+
+- Sent on from `/slack/actions/` to the address without the slash, it names the path
+  where the Python server names the whole address. A test shows both.
+- A call to Slack takes at most 10 seconds in all, where the Python server allows 10
+  seconds for each step of a call. At most 1 MiB of Slack's answer is read, and at most
+  64 characters of the reason Slack gives are logged. The host that is called for an
+  answer is the server's own constant, not the text the press named. Go tests with a
+  stand-in for Slack show these; no test can show them on both servers, since no test
+  reaches Slack.
 - A change id in a press that is not shaped like one is answered as unknown, without a
-  look in the store.
-- A call to Slack takes at most 10 seconds in all and follows no redirect. At most 1 MiB
-  of Slack's answer is read, and at most 64 characters of the reason Slack gives are
-  logged.
+  look in the store. The answer is the Python server's.
 - It does not start with Slack's settings and `TICKET_MCP_BACKEND=tracker`, whose
-  proposals are decided in the tracker.
+  proposals are decided in the tracker. The Python server has no such backend.
 - Told to stop, it first finishes telling Slack what it has already decided.
 
-A press that Slack signed is good for five minutes and Slack's signature has nothing in it
-that is used up, on either server. Sent a second time it is the same operator approving
-the same change: it counts once, no second token is made, and the copy is told that the
-change was already approved. Until a request's signature has been checked the server reads
-at most 64 KiB of it and two of its headers, and nothing from the store.
+Until a request's signature has been checked the server reads at most 64 KiB of it and two
+of its headers, and nothing from the store.
 
 Its ServiceNow backend sends the same requests as the Python server's: a test replays the
 Python server's requests and answers, written down in `evals/vectors.json`, against it.

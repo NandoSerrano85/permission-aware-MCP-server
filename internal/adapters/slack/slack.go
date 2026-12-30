@@ -18,7 +18,7 @@ import (
 	"log/slog"
 	"math"
 	"net/http"
-	"net/url"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -276,32 +276,31 @@ func valueOf(fields domain.Object, name string) any {
 	return value
 }
 
-// slacksOwn is the address to answer a press at, if it is one of Slack's response URLs:
-// https, Slack's host for them, and no port, user name or password. The host that is
-// called is the one written here, whatever way the request spelled it.
-func slacksOwn(responseURL string) (string, bool) {
-	parsed, err := url.Parse(responseURL)
-	if err != nil || parsed.Scheme != "https" || parsed.User != nil || parsed.Opaque != "" ||
-		len(parsed.Host) != len(responseHost) || !asciiEqualFold(parsed.Host, responseHost) {
-		return "", false
-	}
-	parsed.Host, parsed.Fragment, parsed.RawFragment = responseHost, "", ""
-	return parsed.String(), true
+// responseURL is Slack's host for response URLs over https, then nothing, or a path, query
+// or fragment in which a "%" starts an escape. No user name, no port, and no other host.
+// It is matched against visible ASCII only, where letters fold as A to Z and no further.
+var responseURL = regexp.MustCompile(`^(?i:https://hooks\.slack\.com)(?:[/?#](?:[!-$&-~]|%[0-9A-Fa-f]{2})*)?$`)
+
+// IsResponseURL reports whether this is an address on Slack's host for response URLs,
+// over https, with no port, user name or password, and nothing in it but visible ASCII.
+func IsResponseURL(address string) bool {
+	_, isSlacks := slacksOwn(address)
+	return isSlacks
 }
 
-// asciiEqualFold compares two texts of one length, taking A to Z for a to z and no other
-// letter for another.
-func asciiEqualFold(text, lower string) bool {
-	for i := 0; i < len(text); i++ {
-		b := text[i]
-		if b >= 'A' && b <= 'Z' {
-			b += 'a' - 'A'
-		}
-		if b != lower[i] {
-			return false
+// slacksOwn is the address to answer a press at, if it is one IsResponseURL describes. The
+// host that is called is the one written here, whatever way the request spelled it.
+func slacksOwn(address string) (string, bool) {
+	for i := 0; i < len(address); i++ {
+		if address[i] < '!' || address[i] > '~' {
+			return "", false
 		}
 	}
-	return true
+	if !responseURL.MatchString(address) {
+		return "", false
+	}
+	rest, _, _ := strings.Cut(address[len("https://")+len(responseHost):], "#")
+	return "https://" + responseHost + rest, true
 }
 
 // Respond answers a button press through the URL Slack gave with it. Only a Slack response

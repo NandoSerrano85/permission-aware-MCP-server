@@ -11,11 +11,12 @@ change what tools return.
   (`SLACK_BOT_TOKEN`, `SLACK_SIGNING_SECRET`, `TICKET_MCP_SLACK_CHANNEL`,
   `TICKET_MCP_SLACK_TEAM_ID`) and the same refusals when they cannot work. It posts the
   same message and answers `/slack/actions` the same way: `evals/vectors.json` now holds
-  154 recorded requests with the Python server's answers and what it sent to Slack, which
-  the Go tests replay, and `tests/test_go_slack.py` runs both servers side by side behind
-  a proxy that lets nothing reach Slack. It is stricter about a press's timestamp and
-  shape and about where an answer may be sent; the README lists each difference. It has
-  not been used against Slack itself.
+  211 recorded requests with the Python server's answers, what it sent to Slack and what
+  it wrote to the audit log, which the Go tests replay, and `tests/test_go_slack.py` runs
+  both servers side by side behind a proxy that lets nothing reach Slack. The README
+  lists what is left that differs, none of which changes what a press does. It has not
+  been used against Slack itself: `docs/SLACK_SANDBOX_CHECKLIST.md` is the list to run in
+  a test workspace first.
 
 - Go server: `TICKET_MCP_BACKEND=tracker` fronts the Zentik issue tracker. Ten tools:
   reads, five routine writes to the issue an agent holds (the automatic tier), and
@@ -66,6 +67,35 @@ change what tools return.
   site before using either backend on one that matters.
 
 ### Changed
+
+- Slack approvals, both servers: a press of a change's button that can approve nothing
+  more is now written to the audit log, as `refused` with "pressed again", under the
+  operator's name. That covers a copy of a real press sent again inside the five minutes
+  its signature is good for, an operator pressing twice, and a press of a change that is
+  already approved. Before, such a press was answered and left no audit line.
+- Slack approvals, both servers: a signed request that is not what Slack sends for an
+  interaction is answered `400` and logged as a warning, where it was answered `200` and
+  left no trace: a payload that is not an object with a text `type`, a press whose
+  `actions` are not a list of objects, and a press of the Approve button with no response
+  URL. Another kind of interaction, or a press of another button, is still answered `200`,
+  and is now noted in the log.
+- Slack approvals, both servers: a press to be answered anywhere but at an `https`
+  address on `hooks.slack.com` is refused with `400` before anything is approved. Such a
+  press used to be counted, and its token then could be sent nowhere. What counts as such
+  an address is now one rule in both servers: no user name, no port, visible ASCII only,
+  and a `%` only where it starts an escape.
+- Slack approvals, both servers: a request too long to be a press is logged when it is
+  refused with `413`.
+- Slack approvals, Python server: no more of a request is read than a press may be long,
+  where the whole of it was read before its length was checked, and a request whose body
+  does not arrive within a minute is answered `408`.
+- Go server: waiting, on stopping, for Slack to be told of the last presses is safe
+  while a press is still arriving.
+- Slack approvals, Python server, to match the Go server: a press's timestamp must be 1
+  to 18 digits; a payload nested deeper than 200 levels is refused; a `team` or `user`
+  that is not an object is refused with `400` instead of failing the request; and a
+  response URL with a user name, an empty port, or anything but visible ASCII in it is
+  not answered.
 
 - Tracker tools: the descriptions of `claim_issue`, `submit_for_review` and `ask_person`,
   and the server's instructions, now say what the tracker does from its phase 3 on: an

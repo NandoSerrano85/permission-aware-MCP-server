@@ -409,6 +409,17 @@ func (r *slackRig) told() []string {
 	return texts
 }
 
+// pressedAgain is who the audit log says pressed a change's button to no effect, in order.
+func (r *slackRig) pressedAgain(change string) (who []string) {
+	for _, e := range r.audit() {
+		if e.Session == "slack" && e.Tool == "approve" && e.Outcome == "refused" &&
+			strings.HasPrefix(e.Detail, "slack: "+change) && strings.HasSuffix(e.Detail, " pressed again; nothing more was approved") {
+			who = append(who, e.User)
+		}
+	}
+	return who
+}
+
 func (r *slackRig) outcomes(change string) (out []string) {
 	for _, e := range r.audit() {
 		if strings.Contains(e.Detail, change) && e.Tool == "approve" {
@@ -535,11 +546,13 @@ func TestAnOperatorsPressSendsTheTokenToThemAloneAndUpdatesTheChannel(t *testing
 }
 
 // A press that Slack signed stays good for five minutes, and Slack's signature has nothing
-// in it that is used up. Sent again, it is the same operator approving the same change.
-func TestACopyOfARealPressApprovesNothingMore(t *testing.T) {
+// in it that is used up. Sent again, it is the same operator approving the same change:
+// nothing more is approved, no second token is made, and each copy is in the audit log.
+func TestACopyOfARealPressApprovesNothingMoreAndIsLogged(t *testing.T) {
 	r := newSlackRig(t, "")
 	change := r.proposed(aNote)
-	body, sentAt := formOf(pressOf(memberCarol, r.button())), time.Now()
+	value := r.button()
+	body, sentAt := formOf(pressOf(memberCarol, value)), time.Now()
 	equal(t, r.signedAt(body, slackSigning, sentAt).status, 200)
 	equal(t, len(r.told()), 2)
 	r.side.forget()
@@ -551,7 +564,18 @@ func TestACopyOfARealPressApprovesNothingMore(t *testing.T) {
 		"Not approved: this change was already approved or committed.",
 		"Not approved: this change was already approved or committed."}))
 	equal(t, fmt.Sprint(must(r.state.Approvals(change))), "[carol]")
-	equal(t, fmt.Sprint(r.outcomes(change)), "[carol approved]")
+	equal(t, fmt.Sprint(r.outcomes(change)), "[carol approved carol refused carol refused carol refused]")
+	equal(t, fmt.Sprint(r.pressedAgain(change)), "[carol carol carol]")
+	// By another operator it is a press of a change that is approved already.
+	r.side.forget()
+	equal(t, r.press(memberDana, value).status, 200)
+	equal(t, fmt.Sprint(r.told()), "[Not approved: this change was already approved or committed.]")
+	equal(t, fmt.Sprint(r.pressedAgain(change)), "[carol carol carol dana]")
+	equal(t, fmt.Sprint(must(r.state.Approvals(change))), "[carol]")
+	// A press of a change that was never one, or of another than was shown, is not this.
+	r.press(memberDana, "chg_gone:"+strings.Repeat("a", 64))
+	r.press(memberDana, change+":"+strings.Repeat("a", 64))
+	equal(t, len(r.pressedAgain("chg_")), 4)
 
 	// And many copies of one press at once, of a change nobody has approved yet.
 	for round := range 5 {
@@ -581,7 +605,10 @@ func TestACopyOfARealPressApprovesNothingMore(t *testing.T) {
 		}
 		equal(t, tokens, 1)
 		equal(t, fmt.Sprint(must(r.state.Approvals(change))), "[carol]")
-		equal(t, fmt.Sprint(r.outcomes(change)), "[carol approved]")
+		outcomes := r.outcomes(change)
+		slices.Sort(outcomes)
+		equal(t, fmt.Sprint(outcomes), "[carol approved"+strings.Repeat(" carol refused", 7)+"]")
+		equal(t, len(r.pressedAgain(change)), 7)
 	}
 }
 
@@ -605,6 +632,7 @@ func TestAHighRiskChangeTakesTwoOperatorsInSlack(t *testing.T) {
 	r.side.forget()
 	r.press(memberCarol, value)
 	contains(t, last(), "already approved this change")
+	equal(t, fmt.Sprint(r.pressedAgain(change)), "[carol]")
 	r.side.forget()
 	r.press(memberDana, value)
 	answers = r.side.answers()
@@ -659,10 +687,14 @@ func TestTwoOperatorsPressingAtTheSameMomentAreBothRecorded(t *testing.T) {
 		equal(t, recordedOnly, 1)
 		outcomes := r.outcomes(change)
 		slices.Sort(outcomes)
-		if got := fmt.Sprint(outcomes); got != "[carol approval-recorded dana approved]" &&
-			got != "[carol approved dana approval-recorded]" {
+		// Each pressed twice: the second press of each approved nothing, and is logged too.
+		if got := fmt.Sprint(outcomes); got != "[carol approval-recorded carol refused dana approved dana refused]" &&
+			got != "[carol approved carol refused dana approval-recorded dana refused]" {
 			t.Errorf("logged %s", got)
 		}
+		again := r.pressedAgain(change)
+		slices.Sort(again)
+		equal(t, fmt.Sprint(again), "[carol dana]")
 		isError, result := r.call(token(alice, readWrite), "update_ticket",
 			map[string]any{"number": "INC0010001", "mode": "commit", "change_id": change, "approval_token": approval})
 		if isError || !strings.Contains(result, `"written":true`) {
@@ -724,7 +756,7 @@ func TestOtherKindsOfInteractionAreIgnored(t *testing.T) {
 	equal(t, len(r.audit()), before)
 }
 
-func TestAnswersGoOnlyToSlacksResponseURLsWhateverThePressNames(t *testing.T) {
+func TestAPressToBeAnsweredAnywhereButSlackIsRefusedBeforeItApproves(t *testing.T) {
 	for _, address := range []string{
 		"http://hooks.slack.com/actions/x",
 		"https://hooks.slack.com.evil.example/x",
@@ -733,21 +765,61 @@ func TestAnswersGoOnlyToSlacksResponseURLsWhateverThePressNames(t *testing.T) {
 		"https://user" + ":word" + "@hooks.slack.com/x", // a user name and what goes with one
 		"https://hooks.slack.com:/x",
 		"https://hooks.slack.com@evil.example/x",
+		"https://hooks.slack.com./x",
+		"https://hooksxslack.com/x",
+		"https://hooks.slack.com/x%zz",
+		"https://hooks.slack.com/x?a=%2",
+		"https://hooks.slac\u212a.com/x", // a letter that folds to a k, and is none
+		"https://hooks.slack.com/a b",
+		"",
 	} {
 		r := newSlackRig(t, "")
 		change := r.proposed(aNote)
+		before := len(r.audit())
 		payload := pressOf(memberCarol, r.button())
 		payload["response_url"] = address
-		equal(t, r.signedAt(formOf(payload), slackSigning, time.Now()).status, 200)
+		equal(t, r.signedAt(formOf(payload), slackSigning, time.Now()).status, 400)
+		r.handler.Finish()
+		// Nothing is approved for a press whose token could be sent nowhere, and nothing is sent.
 		equal(t, len(r.side.answers()), 0)
-		// The press was Slack's and the operator's: it counts, and the page shows the token's holder.
-		equal(t, fmt.Sprint(must(r.state.Approvals(change))), "[carol]")
+		equal(t, len(must(r.state.Approvals(change))), 0)
+		equal(t, must(r.state.Pending(change)).TokenHash == nil, true)
+		equal(t, len(r.audit()), before)
 		logs := r.logs.String()
-		contains(t, logs, "Slack answer not sent", "the response URL is not Slack's")
+		equal(t, strings.Count(logs, `level=WARN msg="Slack action refused: a press to be answered somewhere that is not Slack's"`), 1)
 		if strings.Contains(logs, "evil.example") || strings.Contains(logs, "word@") {
 			t.Errorf("%s: the address is in the log", address)
 		}
+		// The same operator's press, with Slack's own address, still approves.
+		payload["response_url"] = answerAt
+		equal(t, r.signedAt(formOf(payload), slackSigning, time.Now()).status, 200)
+		r.handler.Finish()
+		equal(t, fmt.Sprint(must(r.state.Approvals(change))), "[carol]")
 	}
+}
+
+// Finish may be called while presses are still arriving: neither waits on the other for
+// long, and every answer that was started is sent.
+func TestWaitingForAnswersWhilePressesArrive(t *testing.T) {
+	r := newSlackRig(t, "")
+	r.proposed(aNote)
+	body := formOf(pressOf(memberCarol, r.button()))
+	var pressing sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		pressing.Add(2)
+		go func() {
+			defer pressing.Done()
+			equal(t, r.signedAt(body, slackSigning, time.Now()).status, 200)
+		}()
+		go func() {
+			defer pressing.Done()
+			r.handler.Finish()
+		}()
+	}
+	pressing.Wait()
+	r.handler.Finish()
+	// One press approved and was answered twice; each of the others was told so once.
+	equal(t, len(r.side.answers()), 9)
 }
 
 // --- requests that are not Slack's -----------------------------------------------------------
@@ -800,10 +872,12 @@ func TestNothingIsReadOfARequestThatIsNotSlacks(t *testing.T) {
 	// As long as a request may be, and no longer.
 	equal(t, r.send("POST", slackActions, strings.Repeat("x", 64<<10), nil).status, 401)
 	equal(t, r.send("POST", slackActions, strings.Repeat("x", 64<<10+1), nil).status, 413)
+	equal(t, strings.Count(r.logs.String(), `level=WARN msg="Slack action refused: longer than a press is read"`), 4)
 	// What is Slack's, and is no press, does not look into the store either.
 	equal(t, r.signedAt("no-payload-here", slackSigning, time.Now()).status, 400)
 	equal(t, r.signedAt("payload=not-json", slackSigning, time.Now()).status, 400)
-	equal(t, r.signedAt("payload=%7B%7D", slackSigning, time.Now()).status, 200)
+	equal(t, r.signedAt("payload=%7B%7D", slackSigning, time.Now()).status, 400)
+	equal(t, r.signedAt(formOf(map[string]any{"type": "view_submission"}), slackSigning, time.Now()).status, 200)
 	// Nor does an operator's press of what cannot be a change's id: not its shape, or longer than one.
 	for _, id := range []string{"not-a-change", "chg_" + strings.Repeat("x", 61), "CHG_1", ""} {
 		r.side.forget()
@@ -844,10 +918,10 @@ func TestAPressThatIsTooSlowToArriveApprovesNothing(t *testing.T) {
 	equal(t, fmt.Sprint(must(r.state.Approvals(change))), "[carol]")
 }
 
-// A payload whose parts are of another kind than Slack sends is answered like anything
-// else that is Slack's and is no press, or refused and logged where it names who pressed.
-// It never fails the request. The recorded answers hold none of these.
-func TestAPayloadOfAnotherShapeIsAnsweredAndApprovesNothing(t *testing.T) {
+// What Slack signed and does not send is refused and said in the log, so that a change in
+// what Slack sends, or a fault in what sends it, is seen. Nothing is approved or stored,
+// and no line of the log holds what the request said.
+func TestASignedRequestOfAnotherShapeIsRefusedAndLogged(t *testing.T) {
 	r := newSlackRig(t, "")
 	change := r.proposed(aNote)
 	value := r.button()
@@ -858,34 +932,78 @@ func TestAPayloadOfAnotherShapeIsAnsweredAndApprovesNothing(t *testing.T) {
 	}
 	before := len(r.audit())
 	for _, c := range []struct {
-		body    string
-		status  int
-		refused bool // and so logged
+		body string
+		why  string
 	}{
-		{shaped("actions", 7), 200, false},
-		{shaped("actions", true), 200, false},
-		{shaped("team", slackTeam), 200, true},
-		{shaped("team", 7), 200, true},
-		{shaped("team", []any{slackTeam}), 200, true},
-		{shaped("user", memberCarol), 200, true},
-		{shaped("user", 7), 200, true},
-		{shaped("user", []any{map[string]any{"id": memberCarol}}), 200, true},
-		{"payload=" + url.QueryEscape(strings.Repeat("[", 5000)+strings.Repeat("]", 5000)), 400, false},
-		{"payload=" + url.QueryEscape(`{"type": "block_actions", "n": 1`+strings.Repeat("0", 5000)+`}`), 400, false},
+		{"payload=%5B%5D", "not an interaction"},
+		{"payload=7", "not an interaction"},
+		{"payload=%7B%7D", "not an interaction"},
+		{shaped("type", nil), "not an interaction"},
+		{shaped("type", 7), "not an interaction"},
+		{shaped("actions", 7), "a press of another shape"},
+		{shaped("actions", true), "a press of another shape"},
+		{shaped("actions", nil), "a press of another shape"},
+		{shaped("actions", map[string]any{"action_id": "ticketmcp_approve", "value": value}), "a press of another shape"},
+		{shaped("actions", []any{"ticketmcp_approve"}), "a press of another shape"},
+		{shaped("actions", []any{map[string]any{"action_id": "ticketmcp_approve", "value": value}, 7}), "a press of another shape"},
+		{shaped("response_url", nil), "a press of another shape"},
+		{shaped("response_url", 7), "a press of another shape"},
+		{shaped("response_url", []any{answerAt}), "a press of another shape"},
+		{shaped("team", slackTeam), "a press of another shape"},
+		{shaped("team", 7), "a press of another shape"},
+		{shaped("team", []any{slackTeam}), "a press of another shape"},
+		{shaped("team", false), "a press of another shape"},
+		{shaped("user", memberCarol), "a press of another shape"},
+		{shaped("user", 7), "a press of another shape"},
+		{shaped("user", []any{map[string]any{"id": memberCarol}}), "a press of another shape"},
+		{"no-payload-here", "no payload that can be read"},
+		{"payload=not-json", "no payload that can be read"},
+		{"payload=" + url.QueryEscape(strings.Repeat("[", 5000)+strings.Repeat("]", 5000)), "no payload that can be read"},
+		{"payload=" + url.QueryEscape(`{"type": "block_actions", "n": 1`+strings.Repeat("0", 5000)+`}`), "no payload that can be read"},
 	} {
-		logged := len(r.audit())
+		mark := len(r.logs.String())
 		got := r.signedAt(c.body, slackSigning, time.Now())
-		if got.status != c.status || got.body != "" {
-			t.Errorf("%s: answered %d %q, want %d", domain.Truncate(must(url.QueryUnescape(c.body)), 120), got.status, got.body, c.status)
+		said := domain.Truncate(must(url.QueryUnescape(c.body)), 120)
+		if got.status != 400 || got.body != "" {
+			t.Errorf("%s: answered %d %q", said, got.status, got.body)
 		}
-		if refused := len(r.audit()) == logged+1; refused != c.refused {
-			t.Errorf("%s: refused and logged is %v, want %v", domain.Truncate(must(url.QueryUnescape(c.body)), 120), refused, c.refused)
+		logs := r.logs.String()[mark:]
+		if strings.Count(logs, `level=WARN msg="Slack action refused: `+c.why+`"`) != 1 {
+			t.Errorf("%s: logged %s", said, logs)
+		}
+		if strings.Contains(logs, value) || strings.Contains(logs, memberCarol) || strings.Contains(logs, "hooks.slack.com") {
+			t.Errorf("%s: the log holds what the request said: %s", said, logs)
 		}
 	}
+	r.handler.Finish()
 	equal(t, len(must(r.state.Approvals(change))), 0)
+	equal(t, len(r.audit()), before)
+	equal(t, len(r.side.answers()), 0)
+
+	// What Slack does send, and is no press of this button, is answered and noted.
+	for body, note := range map[string]string{
+		shaped("type", "view_submission"): "Slack interaction ignored: not a press of a button",
+		shaped("type", "shortcut"):        "Slack interaction ignored: not a press of a button",
+		shaped("actions", []any{}):        "Slack interaction ignored: a press of another button",
+		shaped("actions", []any{map[string]any{"action_id": "another", "value": value}}): "Slack interaction ignored: a press of another button",
+	} {
+		mark := len(r.logs.String())
+		equal(t, r.signedAt(body, slackSigning, time.Now()).status, 200)
+		contains(t, r.logs.String()[mark:], `level=INFO msg="`+note+`"`)
+	}
+	equal(t, len(r.audit()), before)
+	// A press whose workspace or presser has no id that is text is refused as one from
+	// elsewhere, in private and in the audit log.
+	for _, body := range []string{shaped("team", nil), shaped("team", map[string]any{"id": 7}),
+		shaped("user", nil), shaped("user", map[string]any{"id": 7})} {
+		equal(t, r.signedAt(body, slackSigning, time.Now()).status, 200)
+	}
+	r.handler.Finish()
+	equal(t, len(r.audit()), before+4)
 	for _, e := range r.audit()[before:] {
 		equal(t, e.Outcome+" "+e.Detail, "refused slack: a press from another Slack workspace")
 	}
+	equal(t, len(must(r.state.Approvals(change))), 0)
 	// A timestamp or a signature written as Slack writes neither is not Slack's.
 	body := shaped("type", "block_actions")
 	stamp := " " + fmt.Sprint(time.Now().Unix())
