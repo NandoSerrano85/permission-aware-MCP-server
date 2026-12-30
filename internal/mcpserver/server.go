@@ -142,11 +142,15 @@ func (s *Server) update(got values) (domain.Object, error) {
 		}
 		return s.Service.PreviewChange(*number, got.texts["work_note"], got.texts["state"])
 	}
-	if changeID == nil || token == nil {
+	if changeID == nil || (token == nil && !s.Service.ReleasesByPush()) {
 		return nil, refuse(domain.Object{{Key: "mode", Value: "commit"}, {Key: "change_id", Value: changeID}},
 			"a commit needs change_id and approval_token")
 	}
-	return s.Service.CommitChange(*changeID, *token)
+	given := "" // none, which commits a change that a push released and no other
+	if token != nil {
+		given = *token
+	}
+	return s.Service.CommitChange(*changeID, given)
 }
 
 // visible is the tools the user may call, in the order they are published. Hiding a tool

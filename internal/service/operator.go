@@ -198,6 +198,12 @@ func noteDecision(state ports.StateStore, p domain.PendingChange, approver, chan
 // change differs from it, or no longer matches its own fingerprint, nothing is approved.
 func RecordApproval(state ports.StateStore, changeID, approver string, limits domain.Limits,
 	clock Clock, shown *domain.PendingChange, channel string) (Progress, error) {
+	return recordApproval(state, changeID, approver, limits, clock, shown, channel, domain.Random(18))
+}
+
+// recordApproval is RecordApproval, with the token the change gets if this completes it.
+func recordApproval(state ports.StateStore, changeID, approver string, limits domain.Limits,
+	clock Clock, shown *domain.PendingChange, channel, token string) (Progress, error) {
 	var none Progress
 	pending, err := state.Pending(changeID)
 	if err != nil {
@@ -261,7 +267,6 @@ func RecordApproval(state ports.StateStore, changeID, approver string, limits do
 			fmt.Sprintf("%s: approval %d of %d", where, len(approvers), pending.ApprovalsNeeded))
 		return progress, err
 	}
-	token := domain.Random(18)
 	approved, err := state.Approve(changeID, pending.Fingerprint, domain.HashToken(token, pending.Fingerprint),
 		now+float64(limits.ApprovalTokenMinutes*60), strings.Join(approvers, " and "))
 	if err != nil {
@@ -297,6 +302,21 @@ var ErrUnknownChange = errors.New("no pending change with this id")
 // and the refusal is logged under session, with channel naming where it came from.
 func ApproveAsShown(state ports.StateStore, changeID, approver, fingerprint string, limits domain.Limits,
 	clock Clock, channel, session string) (Progress, error) {
+	return approveAsShown(state, changeID, approver, fingerprint, limits, clock, channel, session, domain.Random(18))
+}
+
+// ReleaseAsShown is ApproveAsShown for an approval with no screen to show a token on: on
+// the operator's own device. If it completes the approval, the change is stored with
+// release, which its server alone can compute and which is passed on to nobody. channel is
+// also the session a refusal is logged under.
+func ReleaseAsShown(state ports.StateStore, changeID, approver, fingerprint string, limits domain.Limits,
+	clock Clock, channel, release string) error {
+	_, err := approveAsShown(state, changeID, approver, fingerprint, limits, clock, channel, channel, release)
+	return err
+}
+
+func approveAsShown(state ports.StateStore, changeID, approver, fingerprint string, limits domain.Limits,
+	clock Clock, channel, session, token string) (Progress, error) {
 	pending, err := state.Pending(changeID)
 	if err != nil {
 		return Progress{}, err
@@ -312,7 +332,7 @@ func ApproveAsShown(state ports.StateStore, changeID, approver, fingerprint stri
 		}
 		return Progress{}, ApprovalError("this change differs from the one you were shown; nothing was approved")
 	}
-	return RecordApproval(state, changeID, approver, limits, clock, pending, channel)
+	return recordApproval(state, changeID, approver, limits, clock, pending, channel, token)
 }
 
 // Approve approves a change one operator is enough for, and returns its one-time token.

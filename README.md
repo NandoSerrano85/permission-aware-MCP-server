@@ -388,8 +388,9 @@ may_approve = true
 
 In remote mode the server can have your identity provider ask an operator on their own
 phone, using OpenID Connect CIBA (poll mode). **It is tested against a stand-in
-provider only, not Auth0, Okta, Keycloak or any other.** Register a second client at the
-issuer, confidential, with the CIBA grant and nothing else, then set:
+provider only, not Auth0, Okta, Keycloak or any other. Leave it off in production until
+`docs/PUSH_SANDBOX_CHECKLIST.md` has been run with a test tenant of yours.** Register a
+second client at the issuer, confidential, with the CIBA grant and nothing else, then set:
 
 ```bash
 export TICKET_MCP_CIBA_CLIENT_ID=...
@@ -412,6 +413,10 @@ token, so none is issued when a push completes the approval. The person the chan
 proposed for tells their agent to commit it, and the agent does so with the `change_id`
 alone. The preview says when a push was sent. Every other check at commit is unchanged:
 only that person, once, before it expires, with the ticket and the change as previewed.
+It is the person who is checked, not the session: any agent signed in as them may commit
+it. With no token to hold back, an approval given on a phone cannot be taken back one
+change at a time. Until it is committed or expires (`approval_token_minutes`),
+`ticket-mcp mode read-only` stops every commit at once.
 
 **Only what the phone can show is pushed.** The binding message holds 64 characters, so
 by default a push goes out only for a state change with no work note that is not high
@@ -420,13 +425,19 @@ operators' authentication app displays `authorization_details`, set
 `TICKET_MCP_CIBA_SHOWS_DETAILS=1` and register the type `ticket_change` for this server's
 API; every change is then pushed with its ticket, state, whole note, requester and risk.
 Check on a real phone that the app shows all of it before you set this. The setting is
-your word for it: the server cannot tell.
+your word for it: the server cannot tell. The longest note, 2,000 characters, makes a
+request of up to about 25 KB. If your provider refuses one for its length, the audit log
+has `push-failed`, nothing shorter is sent, and the change waits for another way of
+approving.
 
-**A push cannot easily be used to wear an operator down.** One unanswered push per
-operator in each server process, and across all of them at most two a minute to an
-operator and three a minute for one requester. With several replicas, an operator can
-therefore have more than one waiting. A rejection closes the change, and no push goes out
-for that requester for ten minutes. An ignored push changes nothing: the change still waits for the page, the terminal or Slack.
+**A push cannot easily be used to wear an operator down.** At most two a minute go to an
+operator and three a minute out for one requester. A rejection closes the change, and no
+push goes out for that requester for ten minutes. These limits are kept in the state
+store, so they outlive a restart and hold for every server process that uses the same
+store: across machines, that means PostgreSQL. One limit is each process's own: an
+operator has one unanswered push at a time from it, so with several replicas, or after a
+restart, they can have more than one waiting. An ignored push changes nothing: the change
+still waits for the page, the terminal or Slack.
 
 An approval counts only with an ID token, signed by the issuer for the push client,
 naming the operator who was asked. Like Slack's, push approvals count in the
@@ -782,11 +793,11 @@ It has the four tools over stdio and in remote mode (`serve --http`), SQLite and
 PostgreSQL state, the sample tickets, ServiceNow (with one shared account, or as each
 person with `SERVICENOW_AUTH=per-user`), Jira Service Management and Zendesk, the
 approval page and the operators' console (`TICKET_MCP_APPROVAL_CLIENT_ID`), approving in
-Slack (the four `SLACK_` and `TICKET_MCP_SLACK_` settings), and the commands `approve`,
-`mode`, `state migrate`, `tools`, `audit show` and `audit verify`.
+Slack (the four `SLACK_` and `TICKET_MCP_SLACK_` settings), approving by push (the three
+`TICKET_MCP_CIBA_` settings), and the commands `approve`, `mode`, `state migrate`,
+`tools`, `audit show` and `audit verify`.
 
-It does not have these yet: approval by push (CIBA), tenants, Cedar, tracing and signed
-checkpoints.
+It does not have these yet: tenants, Cedar, tracing and signed checkpoints.
 This is on purpose, one part at a time. A setting for a part it lacks stops it at startup
 with an error that names the setting. It never starts and ignores one, because that would
 leave off a protection its operator asked for. A test checks every setting the Python
@@ -842,8 +853,32 @@ are not read, the access log keeps 200 characters of the path and no header, and
 is written to the audit log. The page's API sends no `Access-Control` header and sets no
 cookie, so a page on another site cannot call it with an operator's sign-in.
 
-A change approved on a person's own device (CIBA) is not yet a thing the Go server does,
-so the page never reports one.
+Approving by push works as [above](#approving-by-push), with the same three settings, the
+same words on the phone and the same answers to the agent: `evals/vectors.json` holds 177
+cases of what the Python server asked an identity provider, how long it waited between
+questions, what it made of the answers and what it wrote to the audit log. The Go tests
+replay them, and `tests/test_go_push.py` runs both servers side by side, each with a
+stand-in identity provider on the same machine. **No test asks a real identity provider,
+and neither server has been used with one**: `docs/PUSH_SANDBOX_CHECKLIST.md` is the list
+to run with a test provider first. What differs in the Go server:
+
+- Asking the identity provider one thing may take 10 seconds in all, and an answer may be
+  1 MiB long and hold 10,000 values. An answer past either is refused like any other bad
+  answer.
+- An interval between questions longer than 300 seconds is waited for only that long,
+  which is as long as any push lasts.
+- `true` in place of a number of seconds is not a number, and the usual one is used.
+- A rejection is carried out as far as it can be. If the state store fails at one step,
+  such as the pause in pushes, the others, such as closing the change, still happen.
+- An ID token made more than 30 seconds before the operator was asked is refused, and so is
+  one whose `azp` names another client.
+- What goes to `localhost` goes to a loopback address or is not sent, and never through a
+  proxy named in the environment.
+- The log says why an ID token was refused. It never holds the token.
+- `login_hint` and `authorization_details` hold the same JSON, written without spaces.
+- If the state store fails after one of two pushes was sent, the preview says that one was.
+- Push approvals with `TICKET_MCP_BACKEND=tracker` stop the server at startup: a tracker's
+  proposals are decided in its own inbox.
 
 Approving in Slack works as [above](#approving-in-slack), with the same four settings, the
 same message and the same answers: `evals/vectors.json` holds 211 requests to the Python

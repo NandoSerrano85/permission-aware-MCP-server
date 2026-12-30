@@ -27,6 +27,7 @@ from evals import (
     fit_vectors,
     jira_vectors,
     page_vectors,
+    push_vectors,
     servicenow_vectors,
     slack_vectors,
     zendesk_vectors,
@@ -449,6 +450,7 @@ def build() -> dict[str, Any]:
         "site_base": _site_bases(),
         "approval_page": page_vectors.build(),
         "slack": slack_vectors.build(),
+        "push": push_vectors.build(),
         "unicode": _unicode(),
     }
 

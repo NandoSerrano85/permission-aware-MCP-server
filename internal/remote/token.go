@@ -6,6 +6,7 @@ import (
 	"math"
 	"slices"
 	"strconv"
+	"time"
 
 	"github.com/go-jose/go-jose/v4"
 
@@ -23,6 +24,8 @@ type token struct {
 	scopes  []string
 	machine bool   // issued to a program for itself, with no person
 	client  string // the client it was issued to, or "unknown"
+	issued  float64
+	party   any // its azp as it is, or nil
 }
 
 func (t token) has(scope string) bool { return slices.Contains(t.scopes, scope) }
@@ -33,6 +36,27 @@ type verifier struct {
 	algorithms       []jose.SignatureAlgorithm
 	find             func(kid string) (Key, error)
 	clock            service.Clock
+}
+
+// IDTokens returns what checks the ID tokens issued to one client of the authorization
+// server, and says who each is about. An ID token is for the client that asked for it, and
+// not for this server's API. One made before asked, when the person was asked, is an answer
+// to something else.
+func (c Config) IDTokens(clientID string, clock service.Clock) func(text string, asked float64) (subject string, err error) {
+	v := verifier{issuer: c.Issuer, audience: clientID, clock: clock, find: NewKeys(c.JWKSURL, time.Now).Find,
+		algorithms: c.signatures()}
+	return func(text string, asked float64) (string, error) {
+		made, err := v.verify(text)
+		switch {
+		case err != nil:
+			return "", err
+		case made.issued < math.Floor(asked)-leeway: // it is in whole seconds
+			return "", errors.New("it was issued before the person was asked")
+		case made.party != nil && made.party != clientID: // OpenID Connect Core, section 3.1.3.7
+			return "", errors.New("it was issued to another client")
+		}
+		return made.subject, nil
+	}
 }
 
 // verify checks a token's signature first, and only then reads what it claims.
@@ -106,7 +130,9 @@ func (v verifier) check(claims domain.Object) (token, error) {
 		return refuse("it has no subject")
 	}
 	client := issuedTo(claims)
-	made := token{subject: subject, scopes: scopes(claims), machine: isMachine(claims, subject, client), client: client}
+	party, _ := claims.Get("azp")
+	made := token{subject: subject, scopes: scopes(claims), machine: isMachine(claims, subject, client), client: client,
+		issued: issued, party: party}
 	if client == "" {
 		made.client = "unknown"
 	}

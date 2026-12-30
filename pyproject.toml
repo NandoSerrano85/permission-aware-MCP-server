@@ -104,6 +104,8 @@ ignore = ["S101"]
 "tests/*" = ["S105", "S106", "S108", "S603", "S607", "S608"]
 # Seeded generators make the benchmark data repeatable; nothing here is a secret.
 "evals/*" = ["S311"]
+# "token_endpoint" and the like name fields of an identity provider's made-up answers.
+"evals/push_vectors.py" = ["S106"]
 
 [tool.mypy]
 strict = true

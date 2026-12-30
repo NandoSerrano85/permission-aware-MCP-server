@@ -73,6 +73,18 @@ type ApprovalNotifier interface {
 	AwaitingApproval(pending domain.PendingChange)
 }
 
+// PushApprover asks operators on their own devices, through the identity provider. A change
+// that a push approved is released: it is committed by its id, with no token to pass on.
+type PushApprover interface {
+	// Send asks as many operators as the change needs, as far as limits allow, and returns
+	// how many were asked. It fails quietly: a preview never fails by it.
+	Send(pending domain.PendingChange) int
+	// ReleaseToken is the token a released change is stored with. It is sent to nobody.
+	ReleaseToken(changeID string) string
+	// Released reports whether a push completed this change's approval.
+	Released(pending domain.PendingChange) bool
+}
+
 // StateStore holds pending changes and the audit log, shared by the server and the
 // operator's commands.
 type StateStore interface {

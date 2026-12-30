@@ -23,6 +23,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/NandoSerrano85/permission-aware-MCP-server/internal/adapters/ciba"
 	"github.com/NandoSerrano85/permission-aware-MCP-server/internal/adapters/fake"
 	"github.com/NandoSerrano85/permission-aware-MCP-server/internal/adapters/httpcall"
 	"github.com/NandoSerrano85/permission-aware-MCP-server/internal/adapters/jira"
@@ -66,6 +67,8 @@ type App struct {
 	// SlackTransport is for tests alone: it stands in for the network between the server
 	// and Slack. Nil is the real one.
 	SlackTransport http.RoundTripper
+	// PushTransport is the same for the identity provider that push approvals ask.
+	PushTransport http.RoundTripper
 
 	// Wait is for tests alone: it stands in for the pause before a ticketing system in
 	// passing trouble is asked again at startup, and may answer that it is not to be asked
@@ -471,13 +474,32 @@ func (a *App) slackSettings() (*slack.Settings, error) {
 	}, nil
 }
 
+// pushSettings is how operators are asked on their own devices, from the environment; nil
+// when none of it is set.
+func (a *App) pushSettings() (*ciba.Settings, error) {
+	const id, secret, shows = "TICKET_MCP_CIBA_CLIENT_ID", "TICKET_MCP_CIBA_CLIENT_SECRET", "TICKET_MCP_CIBA_SHOWS_DETAILS"
+	made := ciba.Settings{ClientID: domain.Strip(a.Getenv(id)), ClientSecret: domain.Strip(a.Getenv(secret))}
+	said := domain.Lower(domain.Strip(a.Getenv(shows)))
+	if made.ClientID == "" && made.ClientSecret == "" && said == "" {
+		return nil, nil
+	}
+	if made.ClientID == "" || made.ClientSecret == "" {
+		return nil, problem("push approvals need %s and %s", id, secret)
+	}
+	switch said {
+	case "", "0", "false", "no":
+	case "1", "true", "yes":
+		made.ShowsDetails = true
+	default:
+		return nil, problem("%s must be 1 or 0", shows)
+	}
+	return &made, nil
+}
+
 // unportedServer refuses the server's settings for parts that are not ported yet.
 func (a *App) unportedServer() error {
-	for _, name := range []string{"TICKET_MCP_CIBA_CLIENT_ID", "TICKET_MCP_CIBA_CLIENT_SECRET",
-		"TICKET_MCP_CIBA_SHOWS_DETAILS", "TICKET_MCP_CEDAR_POLICIES"} {
-		if domain.Strip(a.Getenv(name)) != "" {
-			return problem("%s is set, and the Go server does not have it yet: use the Python server", name)
-		}
+	if domain.Strip(a.Getenv("TICKET_MCP_CEDAR_POLICIES")) != "" {
+		return problem("TICKET_MCP_CEDAR_POLICIES is set, and the Go server does not have it yet: use the Python server")
 	}
 	if engine := a.Getenv("TICKET_MCP_POLICY_ENGINE"); engine != "" && engine != "scopes" {
 		return problem("the Go server has only the scopes policy engine yet: use the Python server for " +
@@ -751,6 +773,11 @@ func (a *App) serve() error {
 		return err
 	} else if settings != nil {
 		return problem("Slack approvals need remote mode (serve --http), where Slack can reach the server")
+	}
+	if settings, err := a.pushSettings(); err != nil {
+		return err
+	} else if settings != nil {
+		return problem("push approvals need remote mode (serve --http), with its identity provider")
 	}
 	if err := a.unportedServer(); err != nil {
 		return err
