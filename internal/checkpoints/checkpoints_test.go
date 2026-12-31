@@ -2,12 +2,17 @@ package checkpoints
 
 import (
 	"crypto/ed25519"
+	"crypto/x509/pkix"
+	"encoding/asn1"
 	"encoding/base64"
 	"encoding/json"
+	"encoding/pem"
 	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 
 	"github.com/NandoSerrano85/permission-aware-MCP-server/internal/domain"
@@ -67,7 +72,13 @@ func TestAnyChangeToACheckpointIsCaught(t *testing.T) {
 		"log": func(c *Checkpoint) { c.Log = "test" }, "seq": func(c *Checkpoint) { c.Seq-- },
 		"head": func(c *Checkpoint) { c.Head = domain.Genesis }, "time": func(c *Checkpoint) { c.MadeAt = "2020-01-01T00:00:00Z" },
 		"key": func(c *Checkpoint) { c.Key = strings.Repeat("0", 16) }, "signature": func(c *Checkpoint) { c.Signature = "AAAA" },
-		"no signature":    func(c *Checkpoint) { c.Signature = "" },
+		"no signature": func(c *Checkpoint) { c.Signature = "" },
+		"signature respelt": func(c *Checkpoint) {
+			// Its last character has four bits that no byte takes: this one differs in them alone.
+			at := len(c.Signature) - 3
+			const digits = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+			c.Signature = c.Signature[:at] + string(digits[strings.IndexByte(digits, c.Signature[at])^1]) + "=="
+		},
 		"signature split": func(c *Checkpoint) { c.Signature = c.Signature[:8] + "\r\n" + c.Signature[8:] },
 	} {
 		changed := whole
@@ -104,6 +115,155 @@ func TestANewFileIsNeverWrittenOverAnother(t *testing.T) {
 	if text, err := os.ReadFile(file); err != nil || string(text) != "first" {
 		t.Errorf("%s %v", text, err)
 	}
+}
+
+func TestAFileThatCannotBeWrittenWholeIsNotLeftBehind(t *testing.T) {
+	file := filepath.Join(t.TempDir(), "f")
+	full := errors.New("no space left")
+	err := writeNew(file, 0o600, func(to io.Writer) error {
+		_, _ = to.Write([]byte("hal"))
+		return full
+	})
+	if !errors.Is(err, full) {
+		t.Error(err)
+	}
+	if _, err := os.Lstat(file); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("half a file is there: %v", err)
+	}
+}
+
+func TestAPathIsNamedByItsLastPart(t *testing.T) {
+	for path, want := range map[string]string{"a/b.json": "b.json", "b.json": "b.json", "d/.": "d", "d/": "d", "d//./": "d", "/": "",
+		".": "", "": "", "./": "", "..": "..", "d/..": "..", "/d": "d"} {
+		if got := FileName(path); got != want {
+			t.Errorf("%q: %q, not %q", path, got, want)
+		}
+	}
+}
+
+func block(kind string, der []byte) string {
+	return string(pem.EncodeToMemory(&pem.Block{Type: kind, Bytes: der}))
+}
+
+func TestAKeyFileIsReadForWhatItHolds(t *testing.T) {
+	folder := t.TempDir()
+	at := func(name string) string { return filepath.Join(folder, name) }
+	if _, err := WriteKeyPair(at("a.pem"), at("a.pub")); err != nil {
+		t.Fatal(err)
+	}
+	text := func(name string) string {
+		data, err := os.ReadFile(at(name))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(data)
+	}
+	private, public := text("a.pem"), text("a.pub")
+	inside, _ := pem.Decode([]byte(private))
+	marshal := func(value any) []byte {
+		der, err := asn1.Marshal(value)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return der
+	}
+	// Kinds that Go's library does not read: a secp256k1 key and an Ed448 one.
+	curve := pkix.AlgorithmIdentifier{Algorithm: asn1.ObjectIdentifier{1, 2, 840, 10045, 2, 1},
+		Parameters: asn1.RawValue{FullBytes: marshal(asn1.ObjectIdentifier{1, 3, 132, 0, 10})}}
+	ed448 := pkix.AlgorithmIdentifier{Algorithm: asn1.ObjectIdentifier{1, 3, 101, 113}}
+	secret := func(a pkix.AlgorithmIdentifier) string {
+		return block("PRIVATE KEY", marshal(struct {
+			Version   int
+			Algorithm pkix.AlgorithmIdentifier
+			Key       []byte
+		}{0, a, []byte("x")}))
+	}
+	open := func(a pkix.AlgorithmIdentifier) string {
+		return block("PUBLIC KEY", marshal(struct {
+			Algorithm pkix.AlgorithmIdentifier
+			Key       asn1.BitString
+		}{a, asn1.BitString{Bytes: []byte("x"), BitLength: 8}}))
+	}
+	const notPEM, other, notPublic, otherPublic = "is not an unencrypted PEM private key", "must be an Ed25519 key",
+		"k is not a PEM public key", "k is not an Ed25519 public key"
+	for name, c := range map[string]struct{ text, private, public string }{
+		"private":              {private, "", notPublic},
+		"public":               {public, notPEM, ""},
+		"both":                 {private + public, "", ""},
+		"the other way round":  {public + private, "", ""},
+		"with words before":    {"For the hourly job.\n" + private, "", notPublic},
+		"a byte order mark":    {"\ufeff" + public, notPEM, ""},
+		"bytes after the key":  {block("PRIVATE KEY", append(inside.Bytes, 0)), notPEM, notPublic},
+		"secp256k1":            {secret(curve), other, notPublic},
+		"Ed448":                {secret(ed448), other, notPublic},
+		"secp256k1, public":    {open(curve), notPEM, otherPublic},
+		"Ed448, public":        {open(ed448), notPEM, otherPublic},
+		"a curve's own form":   {block("EC PRIVATE KEY", marshal([]int{1})), other, notPublic},
+		"locked":               {block("ENCRYPTED PRIVATE KEY", marshal([]int{1})), notPEM, notPublic},
+		"a locked one first":   {block("ENCRYPTED PRIVATE KEY", marshal([]int{1})) + private, notPEM, notPublic},
+		"a certificate":        {block("CERTIFICATE", marshal([]int{1})), notPEM, notPublic},
+		"not ASN.1":            {block("PRIVATE KEY", []byte("x")) + block("PUBLIC KEY", []byte("x")), notPEM, notPublic},
+		"nothing":              {"", notPEM, notPublic},
+		"an Ed25519 key, half": {block("PUBLIC KEY", marshal([]any{pkix.AlgorithmIdentifier{Algorithm: ed25519ID}})), notPEM, notPublic},
+	} {
+		if err := os.WriteFile(at("k"), []byte(c.text), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		_, err := PrivateKey(at("k"))
+		if c.private == "" && err != nil || c.private != "" && (err == nil || !strings.Contains(err.Error(), c.private)) {
+			t.Errorf("%s: as a private key: %v", name, err)
+		}
+		_, err = PublicKey(at("k"))
+		if c.public == "" && err != nil || c.public != "" && (err == nil || err.Error() != c.public) {
+			t.Errorf("%s: as a public key: %v", name, err)
+		}
+	}
+}
+
+func TestAPublicKeyMayComeThroughAPipe(t *testing.T) {
+	folder := t.TempDir()
+	private, public, pipe := filepath.Join(folder, "a.pem"), filepath.Join(folder, "a.pub"), filepath.Join(folder, "pipe")
+	id, err := WriteKeyPair(private, public)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := syscall.Mkfifo(pipe, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	send := func(name string) {
+		data, _ := os.ReadFile(name)
+		_ = os.WriteFile(pipe, data, 0o600)
+	}
+	go send(public)
+	if key, err := PublicKey(pipe); err != nil || KeyID(key) != id {
+		t.Error(err)
+	}
+	go send(private) // whose permissions a pipe does not have
+	if _, err := PrivateKey(pipe); err == nil || !strings.Contains(err.Error(), "cannot be read") {
+		t.Error(err)
+	}
+}
+
+func FuzzACheckpointIsReadAsItIsWritten(f *testing.F) {
+	made, err := Sign(testKey(), "prod", domain.AuditHead{Seq: 7, EntryHash: strings.Repeat("ab", 32)}, 1_000)
+	if err != nil {
+		f.Fatal(err)
+	}
+	f.Add(made.JSON())
+	f.Add(strings.Replace(made.JSON(), "prod", `\u00e9\ud83d\ude00`, 1))
+	f.Add("[]")
+	f.Fuzz(func(t *testing.T, text string) {
+		read, err := Parse([]byte(text))
+		if err != nil {
+			return
+		}
+		if again, err := Parse([]byte(read.JSON())); err != nil || again != read {
+			t.Fatalf("%q is read as %+v and then as %+v, %v", text, read, again, err)
+		}
+		if read != made && read.SignedBy(public(testKey())) {
+			t.Fatalf("%q verifies", text)
+		}
+	})
 }
 
 func TestACheckpointIsHeldAgainstTheLog(t *testing.T) {
@@ -155,6 +315,7 @@ func TestTextThatIsNoCheckpointIsRefused(t *testing.T) {
 }
 
 func TestAKeyPairIsWrittenOnceAndForItsOwner(t *testing.T) {
+	defer syscall.Umask(syscall.Umask(0o022))
 	folder := t.TempDir()
 	at := func(name string) string { return filepath.Join(folder, name) }
 	id, err := WriteKeyPair(at("a.pem"), at("a.pub"))
@@ -170,6 +331,9 @@ func TestAKeyPairIsWrittenOnceAndForItsOwner(t *testing.T) {
 		t.Fatal(err, "or they are not a pair")
 	}
 	if info, err := os.Stat(at("a.pem")); err != nil || info.Mode().Perm() != 0o600 {
+		t.Errorf("%v %v", info.Mode(), err)
+	}
+	if info, err := os.Stat(at("a.pub")); err != nil || info.Mode().Perm() != 0o644 { // which others are to read
 		t.Errorf("%v %v", info.Mode(), err)
 	}
 	if err := os.Symlink(at("nowhere"), at("link")); err != nil {

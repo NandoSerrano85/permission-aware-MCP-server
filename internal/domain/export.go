@@ -7,9 +7,12 @@ package domain
 // already hashes.
 
 import (
+	"bufio"
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"math"
 	"slices"
 	"strconv"
@@ -20,6 +23,8 @@ import (
 const (
 	ocsfVersion = "1.10.0"
 	apiActivity = 6003
+	// No server writes an entry of more than a few thousand characters.
+	longestLine = 16 << 20
 )
 
 // The fields of an entry that are text, in the order entryText returns them.
@@ -38,26 +43,51 @@ func ExportLine(e AuditEntry) string {
 	return Format{SortKeys: true}.Encode(line)
 }
 
-// ReadExport is the entries back from a file of ExportLine's. Blank lines are skipped. An
-// error names the line. Whether the entries are the ones that were logged is for
-// FirstBrokenLink to say, so nothing is read here as other than what is written: text that
-// Go would quietly repair is refused.
-func ReadExport(data []byte) ([]AuditEntry, error) {
+// LineError is a line of an export that is not an entry, and says which and why.
+type LineError string
+
+func (e LineError) Error() string { return string(e) }
+
+// ReadExport is the entries back from a file of ExportLine's, read a line at a time. Blank
+// lines are skipped. A line that is not an entry is a LineError; any other error is the
+// file's. Whether the entries are the ones that were logged is for FirstBrokenLink to say, so
+// nothing is read here as other than what is written: text that Go would quietly repair is
+// refused.
+func ReadExport(file io.Reader) ([]AuditEntry, error) {
 	var entries []AuditEntry
-	text := strings.NewReplacer("\r\n", "\n", "\r", "\n").Replace(string(data))
-	number := 0
-	for line := range strings.SplitSeq(text, "\n") {
-		number++
+	lines := bufio.NewScanner(file)
+	lines.Buffer(nil, longestLine)
+	lines.Split(anyLineEnd)
+	number := 1
+	for ; lines.Scan(); number++ {
+		line := lines.Text()
 		if Strip(line) == "" {
 			continue
 		}
 		entry, err := readLine(line)
 		if err != nil {
-			return nil, fmt.Errorf("line %d %w", number, err)
+			return nil, LineError(fmt.Sprintf("line %d %v", number, err))
 		}
 		entries = append(entries, entry)
 	}
-	return entries, nil
+	if errors.Is(lines.Err(), bufio.ErrTooLong) {
+		return nil, LineError(fmt.Sprintf("line %d is longer than an entry", number))
+	}
+	return entries, lines.Err()
+}
+
+// anyLineEnd splits after "\n", "\r\n" and "\r", as Python does.
+func anyLineEnd(data []byte, atEnd bool) (advance int, line []byte, err error) {
+	at := bytes.IndexAny(data, "\r\n")
+	switch {
+	case at < 0 && atEnd && len(data) > 0:
+		return len(data), data, nil
+	case at < 0, data[at] == '\r' && at+1 == len(data) && !atEnd: // a "\n" may follow
+		return 0, nil, nil
+	case data[at] == '\r' && at+1 < len(data) && data[at+1] == '\n':
+		return at + 2, data[:at], nil
+	}
+	return at + 1, data[:at], nil
 }
 
 func readLine(line string) (entry AuditEntry, err error) {
@@ -126,6 +156,17 @@ var (
 		"search_knowledge": {5, "List"},
 		"get_ticket":       {2, "Read"},
 		WriteTool:          {3, "Update"},
+		// Those of a server for the issue tracker.
+		"search_issues":     {5, "List"},
+		"find_ready_issues": {5, "List"},
+		"get_issue":         {2, "Read"},
+		"check_change":      {2, "Read"},
+		"claim_issue":       {3, "Update"},
+		"release_issue":     {3, "Update"},
+		"add_comment":       {3, "Update"},
+		"submit_for_review": {3, "Update"},
+		"ask_person":        {3, "Update"},
+		"propose_change":    {3, "Update"},
 	}
 	// "committing", a write that starts, and "alert" are neither.
 	succeeded = []string{"allowed", "previewed", "committed", "repeated", "approved", "approval-recorded", "changed", "push-sent"}

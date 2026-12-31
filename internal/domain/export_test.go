@@ -2,10 +2,13 @@ package domain
 
 import (
 	"encoding/json"
+	"errors"
+	"io"
 	"os"
 	"slices"
 	"strings"
 	"testing"
+	"testing/iotest"
 )
 
 type exported struct {
@@ -34,7 +37,7 @@ func TestExportsAreThePythonServers(t *testing.T) {
 	for _, e := range v.Entries {
 		lines = append(lines, e.Line)
 	}
-	entries, err := ReadExport([]byte(strings.Join(lines, "\n") + "\n"))
+	entries, err := ReadExport(strings.NewReader(strings.Join(lines, "\n") + "\n"))
 	if err != nil || len(entries) != len(lines) {
 		t.Fatal(len(entries), err)
 	}
@@ -45,7 +48,14 @@ func TestExportsAreThePythonServers(t *testing.T) {
 		if got := ExportLine(e); got != lines[i] {
 			t.Errorf("%s\nPython:\n%s", got, lines[i])
 		}
-		if got := (Format{SortKeys: true, Spaced: true}).Encode(OCSF(e, v.Log, "0.3.0")); got != v.Entries[i].Event {
+		// Recorded with the version the Python server had then.
+		var event struct {
+			Metadata struct{ Product struct{ Version string } }
+		}
+		if err := json.Unmarshal([]byte(v.Entries[i].Event), &event); err != nil || event.Metadata.Product.Version == "" {
+			t.Fatal(err, "or the event has no version")
+		}
+		if got := (Format{SortKeys: true, Spaced: true}).Encode(OCSF(e, v.Log, event.Metadata.Product.Version)); got != v.Entries[i].Event {
 			t.Errorf("%s\nPython:\n%s", got, v.Entries[i].Event)
 		}
 	}
@@ -79,9 +89,80 @@ func TestAnExportIsReadAsItIsWrittenOrNotAtAll(t *testing.T) {
 		"a time without end": {with(`"at":1797379200.0005`, `"at":Infinity`), "seq or time of the wrong type"},
 		"no user":            {with(`"user":"alice"`, `"user":null`), "a field of the wrong type"},
 	} {
-		entries, err := ReadExport([]byte(c.text))
+		entries, err := ReadExport(strings.NewReader(c.text))
 		if c.says == "" && (err != nil || len(entries) != 1) || c.says != "" && (err == nil || !strings.Contains(err.Error(), c.says)) {
 			t.Errorf("%s: %d entries, %v", name, len(entries), err)
+		}
+	}
+}
+
+func TestEveryLineEndEndsALine(t *testing.T) {
+	recorded := recordedExport(t).Export.Entries
+	one, two := recorded[0].Line, recorded[1].Line
+	for _, end := range []string{"\n", "\r\n", "\r"} {
+		text := one + end + two + end
+		// However the file comes: whole, or a byte at a time.
+		for name, file := range map[string]io.Reader{"whole": strings.NewReader(text), "in bytes": iotest.OneByteReader(strings.NewReader(text))} {
+			if entries, err := ReadExport(file); err != nil || len(entries) != 2 {
+				t.Errorf("%q, %s: %d entries, %v", end, name, len(entries), err)
+			}
+		}
+		wrong := one + end + end + "{"
+		for name, file := range map[string]io.Reader{"whole": strings.NewReader(wrong), "in bytes": iotest.OneByteReader(strings.NewReader(wrong))} {
+			if _, err := ReadExport(file); err == nil || err.Error() != "line 3 is not JSON" {
+				t.Errorf("%q, %s: %v", end, name, err)
+			}
+		}
+	}
+}
+
+func TestAFileThatFailsHalfWayIsNoExport(t *testing.T) {
+	line := recordedExport(t).Export.Entries[0].Line
+	_, err := ReadExport(io.MultiReader(strings.NewReader(line+"\n"), iotest.ErrReader(io.ErrUnexpectedEOF)))
+	var ofLine LineError
+	if !errors.Is(err, io.ErrUnexpectedEOF) || errors.As(err, &ofLine) {
+		t.Error(err)
+	}
+	if _, err = ReadExport(io.MultiReader(strings.NewReader(line+"\n"), io.LimitReader(endless{}, longestLine+1))); !errors.As(err, &ofLine) ||
+		err.Error() != "line 2 is longer than an entry" {
+		t.Error(err)
+	}
+}
+
+// endless is a file of one line that does not end.
+type endless struct{}
+
+func (endless) Read(into []byte) (int, error) {
+	for i := range into {
+		into[i] = 'x'
+	}
+	return len(into), nil
+}
+
+func TestEveryToolOfEitherKindOfServerHasAnActivity(t *testing.T) {
+	for file, reads := range map[string][]string{
+		"tool-list.json":         {"search_tickets", "search_knowledge", "get_ticket"},
+		"tracker-tool-list.json": {"search_issues", "find_ready_issues", "get_issue", "check_change"},
+	} {
+		data, err := os.ReadFile("../../docs/" + file)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var list struct{ Tools []struct{ Name string } }
+		if err := json.Unmarshal(data, &list); err != nil || len(list.Tools) < 4 {
+			t.Fatal(err, "or too few tools in "+file)
+		}
+		for _, tool := range list.Tools {
+			want := "Update"
+			if slices.Contains(reads, tool.Name) {
+				want = "Read"
+				if strings.HasPrefix(tool.Name, "search") || strings.HasPrefix(tool.Name, "find") {
+					want = "List"
+				}
+			}
+			if got, _ := OCSF(AuditEntry{Tool: tool.Name}, "log", "v").Get("activity_name"); got != want {
+				t.Errorf("%s: %v, not %s", tool.Name, got, want)
+			}
 		}
 	}
 }

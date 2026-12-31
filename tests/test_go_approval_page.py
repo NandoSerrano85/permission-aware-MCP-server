@@ -207,8 +207,12 @@ def within(value: Any, low: float, high: float) -> str:
     return "<a number of seconds>"
 
 
-def steady(answer: Any, *changes: str) -> Any:
-    """An answer without what is random or follows the clock, each checked for what it is."""
+def steady(answer: Any, *changes: str, by_the_clock: bool = False) -> Any:
+    """An answer without what is random or follows the clock, each checked for what it is.
+
+    The console counts calls by the minute and draws them by the hour or day. The two
+    servers are asked a moment apart, which may be on either side of an end of one, so
+    only a test that has waited for the middle (see ``settle``) compares those counts."""
     if not isinstance(answer, dict) or "status" not in answer:
         return re.sub(r"chg_[\w-]{16}", "<change>", json.dumps(answer))
     body = answer.get("body")
@@ -234,6 +238,12 @@ def steady(answer: Any, *changes: str) -> Any:
             body["limits"] = limits | {
                 "window_resets_in_seconds": within(limits["window_resets_in_seconds"], 1, 60)
             }
+            if not by_the_clock:
+                for user in limits["users"]:
+                    within(user["calls"], 1, 1000)
+                body["limits"] = body["limits"] | {"users": "<those of this minute>"}
+                for drawn in ("calls", "approvals"):
+                    body[drawn] = {name: sum(counts) for name, counts in body[drawn].items()}
             reviews = body["reviews"]
             body["reviews"] = reviews | {
                 "operators": [
@@ -273,6 +283,22 @@ def audited(server: Remote) -> list[tuple[str, ...]]:
     return rows
 
 
+def first_difference(ours: Any, theirs: Any) -> tuple[str, Any, Any]:
+    """The first place where two answers differ, however deep, and what each has there."""
+    if isinstance(ours, dict) and isinstance(theirs, dict) and list(ours) == list(theirs):
+        name = next(name for name in ours if ours[name] != theirs[name])
+        where, ours, theirs = first_difference(ours[name], theirs[name])
+        return f"[{name!r}]{where}", ours, theirs
+    if isinstance(ours, list | tuple) and isinstance(theirs, list | tuple):
+        both = enumerate(zip(ours, theirs, strict=False))
+        at = next((n for n, (a, b) in both if a != b), min(len(ours), len(theirs)))
+        if at < len(ours) and at < len(theirs):
+            where, ours, theirs = first_difference(ours[at], theirs[at])
+            return f"[{at}]{where}", ours, theirs
+        return f"[{at}:]", ours[at:], theirs[at:]
+    return "", ours, theirs
+
+
 def alike(
     pair: list[Remote], used: Callable[[Remote], list[Any]], *, in_order: bool = True
 ) -> list[Any]:
@@ -289,14 +315,9 @@ def alike(
     for number, (ours, theirs) in enumerate(zip(go, python, strict=True)):
         if ours == theirs:
             continue
-        if isinstance(ours, list) and isinstance(theirs, list):  # the log: its first such line
-            at = next(
-                (n for n, (a, b) in enumerate(zip(ours, theirs, strict=False)) if a != b),
-                min(len(ours), len(theirs)),
-            )
-            ours, theirs = ours[at : at + 1], theirs[at : at + 1]
+        where, ours, theirs = first_difference(ours, theirs)
         differ.append(
-            f"answer {number}:\n  go:     {json.dumps(ours)[:900]}\n"
+            f"answer {number}{where}:\n  go:     {json.dumps(ours)[:900]}\n"
             f"  python: {json.dumps(theirs)[:900]}"
         )
     assert not differ, "\n".join(differ)
@@ -507,6 +528,17 @@ def test_the_page_shows_the_terminals_screen_in_both(pair: list[Remote]) -> None
     assert "so far 'dana'" in said[4]["body"]["screen"]
 
 
+def test_a_difference_is_named_by_its_place() -> None:
+    ours = {"a": 1, "b": [{"c": 2}, {"c": [3, 4]}]}
+    assert first_difference(ours, {"a": 1, "b": [{"c": 2}, {"c": [3, 5]}]}) == (
+        "['b'][1]['c'][1]",
+        4,
+        5,
+    )
+    assert first_difference([1, 2], [1]) == ("[1:]", [2], [])
+    assert first_difference({"a": 1}, {"b": 1}) == ("", {"a": 1}, {"b": 1})
+
+
 def test_approving_what_was_shown_is_alike(pair: list[Remote]) -> None:
     def used(server: Remote) -> list[Any]:
         change, other = preview(server), preview(server, "Another note.")
@@ -712,7 +744,7 @@ def test_the_console_is_alike(pair: list[Remote]) -> None:
         said = [ask(server, OVERVIEW + query, operator()) for query in QUERIES]
         said.append(ask(server, OVERVIEW, operator(DANA)))
         said.append(ask(server, OVERVIEW, operator(), method="HEAD"))
-        return [steady(answer, waiting, approved, risky) for answer in said]
+        return [steady(answer, waiting, approved, risky, by_the_clock=True) for answer in said]
 
     settle()
     said = alike(pair, used)

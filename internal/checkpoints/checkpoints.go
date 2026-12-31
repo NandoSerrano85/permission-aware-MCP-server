@@ -12,10 +12,13 @@
 package checkpoints
 
 import (
+	"bytes"
 	"crypto/ed25519"
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/asn1"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
@@ -27,6 +30,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -94,7 +98,8 @@ func (c Checkpoint) SignedBy(public ed25519.PublicKey) bool {
 	if c.Key != KeyID(public) || strings.ContainsAny(c.Signature, "\r\n") { // which Go's decoder would skip
 		return false
 	}
-	signature, err := base64.StdEncoding.DecodeString(c.Signature)
+	// Strict, so that a signature has one spelling: its last character has bits to spare.
+	signature, err := base64.StdEncoding.Strict().DecodeString(c.Signature)
 	return err == nil && ed25519.Verify(public, c.signedBytes(), signature)
 }
 
@@ -159,6 +164,59 @@ func (c Checkpoint) AgainstLog(entries []domain.AuditEntry) string {
 	return ""
 }
 
+// The types of the PEM blocks that hold a key, as the Python server takes them. Only the
+// first type of each can hold an Ed25519 key.
+var (
+	privateTypes = []string{"PRIVATE KEY", "ENCRYPTED PRIVATE KEY", "RSA PRIVATE KEY", "EC PRIVATE KEY", "DSA PRIVATE KEY"}
+	publicTypes  = []string{"PUBLIC KEY", "RSA PUBLIC KEY"}
+)
+
+var ed25519ID = asn1.ObjectIdentifier{1, 3, 101, 112}
+
+// find is the first block of one of these types, whatever else is in the file: a key file
+// may hold both halves of a pair, or say in words what it is for.
+func find(data []byte, types []string) *pem.Block {
+	data = bytes.TrimPrefix(data, []byte("\ufeff"))
+	for {
+		block, rest := pem.Decode(data)
+		if block == nil || slices.Contains(types, block.Type) {
+			return block
+		}
+		data = rest
+	}
+}
+
+// anotherKind reports whether a block holds a key that is not an Ed25519 key. Go cannot read
+// every kind there is, so it is told by its form: one ASN.1 sequence, which in the general
+// types names its algorithm.
+func anotherKind(block *pem.Block, general string) bool {
+	var whole asn1.RawValue
+	rest, err := asn1.Unmarshal(block.Bytes, &whole)
+	if err != nil || len(rest) > 0 || !whole.IsCompound || whole.Tag != asn1.TagSequence {
+		return false
+	}
+	if block.Type != general {
+		return block.Headers["DEK-Info"] == ""
+	}
+	inside := whole.Bytes
+	var version int
+	if general == privateTypes[0] {
+		if inside, err = asn1.Unmarshal(inside, &version); err != nil {
+			return false
+		}
+	}
+	var algorithm pkix.AlgorithmIdentifier
+	_, err = asn1.Unmarshal(inside, &algorithm)
+	return err == nil && !algorithm.Algorithm.Equal(ed25519ID)
+}
+
+// alone reports whether a block holds one ASN.1 value and nothing after it.
+func alone(block *pem.Block) bool {
+	var whole asn1.RawValue
+	rest, err := asn1.Unmarshal(block.Bytes, &whole)
+	return err == nil && len(rest) == 0
+}
+
 // PrivateKey reads the key that checkpoints are signed with, from an unencrypted PEM file
 // that only its owner can read.
 func PrivateKey(path string) (ed25519.PrivateKey, error) {
@@ -167,34 +225,26 @@ func PrivateKey(path string) (ed25519.PrivateKey, error) {
 	}
 	data, mode, err := read(path)
 	switch {
-	case err != nil:
+	case err != nil || !mode.IsRegular(): // the permissions of a pipe say nothing about who can read the key
 		return nil, unusable("%s cannot be read", KeySetting)
 	case mode.Perm()&0o077 != 0:
 		return nil, unusable("%s is readable by other users; run chmod 600 on it", KeySetting)
 	}
-	var key any
-	err = errors.New("no private key")
-	if block, _ := pem.Decode(data); block != nil && block.Headers["DEK-Info"] == "" {
-		switch block.Type {
-		case "PRIVATE KEY":
-			key, err = x509.ParsePKCS8PrivateKey(block.Bytes)
-		case "RSA PRIVATE KEY":
-			key, err = x509.ParsePKCS1PrivateKey(block.Bytes)
-		case "EC PRIVATE KEY":
-			key, err = x509.ParseECPrivateKey(block.Bytes)
+	block := find(data, privateTypes)
+	if block != nil && block.Type != "ENCRYPTED PRIVATE KEY" {
+		if anotherKind(block, privateTypes[0]) {
+			return nil, unusable("%s must be an Ed25519 key; make one with `audit keygen`", KeySetting)
+		}
+		if key, err := x509.ParsePKCS8PrivateKey(block.Bytes); err == nil && alone(block) {
+			if private, ok := key.(ed25519.PrivateKey); ok {
+				return private, nil
+			}
 		}
 	}
-	if err != nil {
-		return nil, unusable("%s is not an unencrypted PEM private key", KeySetting)
-	}
-	private, ok := key.(ed25519.PrivateKey)
-	if !ok {
-		return nil, unusable("%s must be an Ed25519 key; make one with `audit keygen`", KeySetting)
-	}
-	return private, nil
+	return nil, unusable("%s is not an unencrypted PEM private key", KeySetting)
 }
 
-// read opens the file once, so that what is read is what the permissions were those of.
+// read opens the file once, so that what is read is what the mode was that of.
 func read(path string) ([]byte, fs.FileMode, error) {
 	file, err := os.Open(path)
 	if err != nil {
@@ -205,38 +255,28 @@ func read(path string) ([]byte, fs.FileMode, error) {
 	if err != nil {
 		return nil, 0, err
 	}
-	if !info.Mode().IsRegular() {
-		return nil, 0, errors.New("not a file")
-	}
 	data, err := io.ReadAll(io.LimitReader(file, 1<<16)) // a key is a few hundred bytes
 	return data, info.Mode(), err
 }
 
-// PublicKey reads an Ed25519 public key from a PEM file.
+// PublicKey reads an Ed25519 public key from a PEM file, or from a pipe.
 func PublicKey(path string) (ed25519.PublicKey, error) {
 	name := FileName(path)
 	data, _, err := read(path)
 	if err != nil {
 		return nil, unusable("the public key %s cannot be read", name)
 	}
-	var key any
-	err = errors.New("no public key")
-	if block, _ := pem.Decode(data); block != nil {
-		switch block.Type {
-		case "PUBLIC KEY":
-			key, err = x509.ParsePKIXPublicKey(block.Bytes)
-		case "RSA PUBLIC KEY":
-			key, err = x509.ParsePKCS1PublicKey(block.Bytes)
+	if block := find(data, publicTypes); block != nil {
+		if anotherKind(block, publicTypes[0]) {
+			return nil, unusable("%s is not an Ed25519 public key", name)
+		}
+		if key, err := x509.ParsePKIXPublicKey(block.Bytes); err == nil {
+			if public, ok := key.(ed25519.PublicKey); ok {
+				return public, nil
+			}
 		}
 	}
-	if err != nil {
-		return nil, unusable("%s is not a PEM public key", name)
-	}
-	public, ok := key.(ed25519.PublicKey)
-	if !ok {
-		return nil, unusable("%s is not an Ed25519 public key", name)
-	}
-	return public, nil
+	return nil, unusable("%s is not a PEM public key", name)
 }
 
 // WriteKeyPair makes a key pair, the private key readable by its owner only, and returns
@@ -275,21 +315,31 @@ func WriteKeyPair(privatePath, publicPath string) (string, error) {
 // WriteNew writes a file that must not exist yet. One that could not be written whole is
 // not left behind.
 func WriteNew(path string, data []byte, mode fs.FileMode) error {
+	return writeNew(path, mode, func(file io.Writer) error {
+		_, err := file.Write(data)
+		return err
+	})
+}
+
+func writeNew(path string, mode fs.FileMode, write func(io.Writer) error) error {
 	file, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, mode)
 	if err != nil {
 		return err
 	}
-	_, err = file.Write(data)
-	if err = errors.Join(err, file.Close()); err != nil {
+	if err = errors.Join(write(file), file.Close()); err != nil {
 		_ = os.Remove(path)
 	}
 	return err
 }
 
-// FileName is the last part of a path, for a message: "" for a path that ends in none.
+// FileName is the last part of a path, for a message, as the Python server names it: "" for
+// a path that has none.
 func FileName(path string) string {
-	if name := filepath.Base(path); name != "." && name != "/" {
-		return name
+	parts := strings.FieldsFunc(path, func(r rune) bool { return r == '/' })
+	for _, part := range slices.Backward(parts) {
+		if part != "." {
+			return part
+		}
 	}
 	return ""
 }

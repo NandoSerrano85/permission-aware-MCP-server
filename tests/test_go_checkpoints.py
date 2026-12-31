@@ -6,17 +6,20 @@ All data here is synthetic, and every key is made for its test.
 
 from __future__ import annotations
 
+import base64
 import json
 import os
+import re
 import sqlite3
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from pathlib import Path
 from typing import Any
 
 import pytest
 from cryptography.hazmat.primitives import serialization
-from cryptography.hazmat.primitives.asymmetric import ec, rsa
+from cryptography.hazmat.primitives.asymmetric import ec, ed448, rsa
 from test_go_port import Pair, call, with_pair
 from test_go_protocol import GO
 
@@ -27,6 +30,14 @@ pytestmark = pytest.mark.skipif(not GO, reason="TICKET_MCP_TEST_GO_SERVER is not
 
 LANGUAGES = ("go", "python")
 KEY = "TICKET_MCP_AUDIT_SIGNING_KEY"
+
+
+def same(pair: Pair, *arguments: str) -> tuple[int, str]:
+    """What both say to one command: the same, but that Go names the log a checkpoint is of."""
+    code, said = pair.operate("go", *arguments)
+    unnamed = re.sub(r"(checkpoint .*?) of the log .*?(,| matches)", r"\1\2", said)
+    assert (code, unnamed) == pair.operate("python", *arguments), arguments
+    return code, unnamed
 
 
 def made(pair: Pair, language: str, *arguments: str) -> str:
@@ -87,7 +98,9 @@ def test_a_checkpoint_signed_by_either_verifies_with_both(
     async def body(pair: Pair) -> None:
         private, public = keys(pair, maker)
         assert os.stat(private).st_mode & 0o777 == 0o600
-        empty = write(tmp_path, "empty.json", made(pair, signer, "audit", "checkpoint"))
+        empty = str(tmp_path / "empty.json")
+        assert made(pair, "go", "audit", "show") == ""  # which makes the state
+        made(pair, signer, "audit", "checkpoint", "--out", empty)
         await logged(pair)
         # The signature is deterministic, so the files are the same to the byte.
         _, said = pair.same("audit", "checkpoint", "--log-name", "é\U0001f600")
@@ -99,11 +112,11 @@ def test_a_checkpoint_signed_by_either_verifies_with_both(
         given = ("--public-key", public)
         for checkpoint in (empty, first, second):
             given = (*given, "--checkpoint", checkpoint)
-        code, said = pair.same("audit", "verify", *given)
+        code, said = same(pair, "audit", "verify", *given)
         assert (code, said.count("matches, signed")) == (0, 3), said
         export = write(tmp_path, "log.jsonl", made(pair, signer, "audit", "export"))
         pair.settings["TICKET_MCP_STATE"] = str(tmp_path / "gone.sqlite")
-        code, said = pair.same("audit", "verify", "--log", export, *given)
+        code, said = same(pair, "audit", "verify", "--log", export, *given)
         assert (code, said.count("matches, signed")) == (0, 3), said
         assert not (tmp_path / "gone.sqlite").exists()
 
@@ -154,10 +167,10 @@ def test_both_say_the_same_of_a_log_that_was_tampered_with(tmp_path: Path) -> No
             ("text as a number", lines[0].replace('"user":"alice"', '"user":7'), 2, 2),
         ):
             export = write(tmp_path, f"{name}.jsonl", text)
-            code, said = pair.same("audit", "verify", "--log", export)
+            code, said = same(pair, "audit", "verify", "--log", export)
             assert code == alone, (name, said)
             assert ("An export alone" in said) == (code == 0)
-            assert pair.same("audit", "verify", "--log", export, *given)[0] == checked, name
+            assert same(pair, "audit", "verify", "--log", export, *given)[0] == checked, name
         head = json.loads(lines[-1])
         for expected, code in (
             (f"{head['seq']}:{head['entry_hash']}", 0),
@@ -167,7 +180,7 @@ def test_both_say_the_same_of_a_log_that_was_tampered_with(tmp_path: Path) -> No
         ):
             export = str(tmp_path / "whole.jsonl")
             assert (
-                pair.same("audit", "verify", "--log", export, "--expect-head", expected)[0] == code
+                same(pair, "audit", "verify", "--log", export, "--expect-head", expected)[0] == code
             )
 
     with_pair(tmp_path, body)
@@ -214,7 +227,7 @@ def test_both_say_the_same_of_a_checkpoint_that_is_not_right(tmp_path: Path) -> 
         codes = {}
         for name, content in files.items():
             given = ("--checkpoint", write(tmp_path, f"{name}.json", content))
-            codes[name] = pair.same("audit", "verify", *given, "--public-key", public)[0]
+            codes[name] = same(pair, "audit", "verify", *given, "--public-key", public)[0]
         assert {name for name, code in codes.items() if code == 0} == {
             "right",
             "right, on one line",
@@ -224,11 +237,11 @@ def test_both_say_the_same_of_a_checkpoint_that_is_not_right(tmp_path: Path) -> 
         right, wrong = (str(tmp_path / f"{name}.json") for name in ("right", "its head"))
         for pairing in ((right, wrong), (wrong, right)):
             given = tuple(a for file in pairing for a in ("--checkpoint", file))
-            assert pair.same("audit", "verify", *given, "--public-key", public)[0] == 1
-        assert pair.same("audit", "verify", "--checkpoint", right)[0] == 2
-        assert pair.same("audit", "verify", "--checkpoint", "gone", "--public-key", public)[0] == 2
+            assert same(pair, "audit", "verify", *given, "--public-key", public)[0] == 1
+        assert same(pair, "audit", "verify", "--checkpoint", right)[0] == 2
+        assert same(pair, "audit", "verify", "--checkpoint", "gone", "--public-key", public)[0] == 2
         _, other = keys(pair, "python", "other")
-        code, said = pair.same("audit", "verify", "--checkpoint", right, "--public-key", other)
+        code, said = same(pair, "audit", "verify", "--checkpoint", right, "--public-key", other)
         assert (code, "was signed by key" in said) == (2, True), said
 
     with_pair(tmp_path, body)
@@ -269,12 +282,12 @@ def test_both_refuse_the_same_keys(tmp_path: Path) -> None:
             assert (code, KEY in said) == (2, True), (name, said)
             if name != "public":
                 given = ("--checkpoint", signed, "--public-key", str(file))
-                assert pair.same("audit", "verify", *given)[0] == 2, name
+                assert same(pair, "audit", "verify", *given)[0] == 2, name
         rsa_public = theirs.public_key().public_bytes(
             serialization.Encoding.PEM, serialization.PublicFormat.SubjectPublicKeyInfo
         )
         given = ("--checkpoint", signed, "--public-key", write(tmp_path, "rsa.pub", rsa_public))
-        assert "is not an Ed25519 public key" in pair.same("audit", "verify", *given)[1]
+        assert "is not an Ed25519 public key" in same(pair, "audit", "verify", *given)[1]
         for setting in ("", str(tmp_path / "gone.pem"), str(tmp_path)):
             pair.settings[KEY] = setting
             assert pair.same("audit", "checkpoint")[0] == 2
@@ -308,5 +321,118 @@ def test_both_never_replace_a_file_nor_sign_a_broken_log(tmp_path: Path) -> None
             db.execute("DELETE FROM audit WHERE seq = 3")
         code, said = pair.same("audit", "checkpoint")
         assert (code, said) == (1, "AUDIT LOG BROKEN at entry 4: not signing it\n")
+
+    with_pair(tmp_path, body)
+
+
+TOO_LONG = "9" * 20  # for a number of 64 bits
+
+
+def test_go_refuses_what_no_server_writes(tmp_path: Path) -> None:
+    """Where the two differ on purpose. Go reads no number, text or key other than as it is
+    written, so what it cannot hold it refuses. README.md, "The Go server", says each."""
+
+    async def body(pair: Pair) -> None:
+        _, public = keys(pair, "go")
+        await logged(pair)
+        whole = made(pair, "go", "audit", "export").splitlines()
+        line = whole[0]
+        at = re.search(r'"at":([0-9.]+)', line)
+        assert at
+        signed = json.loads(made(pair, "go", "audit", "checkpoint"))
+        verify = ("audit", "verify", "--public-key", public)
+
+        def codes(*arguments: str) -> tuple[int, int]:
+            go, python = (pair.operate(language, *arguments)[0] for language in LANGUAGES)
+            return go, python
+
+        for name, text in {
+            "a number too long": line.replace('"seq":1', f'"seq":{TOO_LONG}'),
+            "a time, not a number": line.replace(at[1], "NaN"),
+            "a time without end": line.replace(at[1], "1e999"),
+            "a time, true": line.replace(at[1], "true"),
+            "half a character": line.replace("alice", "\\ud800"),
+            "too deep": line.replace('"alice"', "[" * 300 + "]" * 300),
+        }.items():
+            assert text != line, name
+            export = write(tmp_path, "odd.jsonl", text)
+            go, python = codes("audit", "verify", "--log", export)
+            assert go == 2, name
+            assert python != 0, name
+        for name, text in {
+            "a number too long": json.dumps(signed | {"seq": int(TOO_LONG)}),
+            "half a character": json.dumps(signed | {"log": "\ud800"}),
+        }.items():
+            assert codes(*verify, "--checkpoint", write(tmp_path, "odd.json", text))[0] == 2, name
+        # The same 64 bytes, spelt another way: the last digit has bits that no byte takes.
+        digits = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+        last = digits[digits.index(signed["signature"][-3]) ^ 1]
+        respelt = signed | {"signature": signed["signature"][:-3] + last + "=="}
+        given = ("--checkpoint", write(tmp_path, "respelt.json", json.dumps(respelt)))
+        assert codes(*verify, *given) == (1, 0)
+        for number in ("1_0", " 2 ", TOO_LONG):
+            assert codes("audit", "export", "--after-seq", number) == (2, 0), number
+        assert codes("audit", "verify", "--expect-head", f"{TOO_LONG}:{'0' * 64}") == (2, 1)
+
+    with_pair(tmp_path, body)
+
+
+def test_go_signs_no_log_that_is_not_there(tmp_path: Path) -> None:
+    async def body(pair: Pair) -> None:
+        keys(pair, "go")
+        assert pair.operate("go", "audit", "show") == (0, "")
+        code, said = pair.operate("go", "audit", "checkpoint")
+        assert code == 0
+        assert said.endswith("warning: the log is empty, so this checkpoint matches every log\n")
+        pair.settings["TICKET_MCP_STATE"] = str(tmp_path / "gone.sqlite")
+        said = "error: there is no state file gone.sqlite, so there is no log to sign\n"
+        assert pair.operate("go", "audit", "checkpoint") == (2, said)
+        assert not (tmp_path / "gone.sqlite").exists()
+
+    with_pair(tmp_path, body)
+
+
+def test_both_read_the_same_key_files(tmp_path: Path) -> None:
+    async def body(pair: Pair) -> None:
+        private, public = keys(pair, "python")
+        await logged(pair)
+        signed = write(tmp_path, "cp.json", made(pair, "python", "audit", "checkpoint"))
+        both = Path(private).read_bytes() + Path(public).read_bytes()
+        named = b"For the hourly job.\n" + both
+        for name, data in {"both": both, "named": named, "marked": b"\xef\xbb\xbf" + both}.items():
+            file = write(tmp_path, f"{name}.pem", data)
+            Path(file).chmod(0o600)
+            pair.settings[KEY] = file
+            assert pair.same("audit", "checkpoint")[0] == 0, name
+        der = base64.b64decode(b"".join(Path(private).read_bytes().splitlines()[1:-1])) + b"\0"
+        lines = (
+            b"-----BEGIN PRIVATE KEY-----",
+            base64.b64encode(der),
+            b"-----END PRIVATE KEY-----",
+        )
+        Path(pair.settings[KEY]).write_bytes(b"\n".join(lines) + b"\n")
+        assert "is not an unencrypted PEM" in pair.same("audit", "checkpoint")[1]
+        curve = ec.generate_private_key(ec.SECP256K1())
+        for form in (
+            serialization.PrivateFormat.PKCS8,
+            serialization.PrivateFormat.TraditionalOpenSSL,
+        ):
+            Path(pair.settings[KEY]).write_bytes(pem(curve, form))
+            code, said = pair.same("audit", "checkpoint")
+            assert (code, "must be an Ed25519 key" in said) == (2, True), said
+        for other in (ed448.Ed448PrivateKey.generate().public_key(), curve.public_key()):
+            data = other.public_bytes(
+                serialization.Encoding.PEM, serialization.PublicFormat.SubjectPublicKeyInfo
+            )
+            given = ("--checkpoint", signed, "--public-key", write(tmp_path, "o.pub", data))
+            assert "is not an Ed25519 public key" in same(pair, "audit", "verify", *given)[1]
+        pipe = tmp_path / "pipe"
+        os.mkfifo(pipe)
+        for language in LANGUAGES:
+            with ThreadPoolExecutor() as pool:
+                sent = pool.submit(pipe.write_bytes, Path(public).read_bytes())
+                given = ("--checkpoint", signed, "--public-key", str(pipe))
+                assert pair.operate(language, "audit", "verify", *given)[0] == 0, language
+                sent.result(10)
 
     with_pair(tmp_path, body)

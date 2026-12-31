@@ -784,7 +784,8 @@ ticket-mcp audit verify --log audit.jsonl --public-key audit.pub \
 
 It reports a rewritten entry (`entry 12 is not the one it signed`), removed entries
 (`the log ends at entry 9, before entry 12 that it signed`) or an altered checkpoint, and
-exits 1. Without `--log` it checks the live state instead.
+exits 1. A checkpoint that names another key than the one given, or that is not a
+checkpoint file at all, exits 2. Without `--log` it checks the live state instead.
 
 For a SIEM, `ticket-mcp audit export --format ocsf` writes one OCSF API Activity event
 (class 6003) per line, which Splunk, Sentinel and Elastic read without a custom parser.
@@ -856,10 +857,27 @@ It differs in these ways:
   the name that the Python driver adds to it.
 
 Its exports and checkpoints are the Python server's, byte for byte, and each server
-verifies what the other wrote (`tests/test_go_checkpoints.py`). It is stricter about a file
-that no server writes: an export with a time that has no decimal point, or a file that is
-not UTF-8, is refused with its line. `audit keygen` also refuses to write both keys to one
-file.
+verifies what the other wrote (`tests/test_go_checkpoints.py`). Its `audit` commands differ
+in these ways:
+
+- It is stricter about what no server writes. An export or a checkpoint that is not UTF-8,
+  is nested deeper than 200 levels, or has half a surrogate pair or a number of an entry
+  beyond 64 bits is refused (exit status 2). So is an export with a time that is not a
+  number with a decimal point or an exponent, or that is too large, and one with a line
+  longer than 16 MiB. A signature has one spelling: the bits that its last character has to
+  spare must be zero.
+- `--after-seq` and the number in `--expect-head` are read in the digits 0 to 9 only, with a
+  sign for the first, up to 64 bits.
+- `audit checkpoint` does not make a state file that is missing: it says so and exits 2. An
+  empty log is signed with a warning, because its checkpoint matches every log.
+- `audit verify` names the log that each checkpoint says it is of, so that a checkpoint of
+  another log can be told from a rewritten one.
+- The signing key must be a file, not a pipe. A public key may come through a pipe.
+- `audit keygen` refuses to write both keys to one file.
+- An answer that could not be written whole, to a full disk for example, is an error. This
+  holds for every command but `serve`.
+- Tools of the issue tracker, which the Python server lacks, map to List, Read or Update
+  in OCSF events.
 
 Its traces work as under [Tracing](#tracing), with nothing to install and the same setting.
 `tests/test_go_tracing.py` sends both servers the same requests over HTTP and stdio, takes a

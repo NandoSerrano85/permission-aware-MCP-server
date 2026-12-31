@@ -29,7 +29,9 @@ change what tools return.
   same to the byte, and each server verifies what the other wrote:
   `tests/test_go_checkpoints.py` runs both on whole, rewritten, shortened and damaged logs,
   altered checkpoints and wrong keys. `evals/vectors.json` holds recorded checkpoints and
-  exports, which the Go tests replay.
+  exports, which the Go tests replay. A log that is not there is not signed, an empty one is
+  signed with a warning, and a command whose answer cannot be written fails. README.md lists
+  what else differs.
 
 - Go server: several tenants, with the Python server's settings (`TICKET_MCP_TENANTS`,
   `TICKET_MCP_TENANT`, `TENANT_<NAME>__...`), `ticket-mcp state add-tenant`, and the same
