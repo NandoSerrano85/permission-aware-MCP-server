@@ -546,10 +546,11 @@ func TestAnyOperatorMayBeDrawnAndTheOneWaitingComesFirst(t *testing.T) {
 // broken is a store in which one operation fails.
 type broken struct {
 	ports.StateStore
-	pending, held, count, audit, hold, shown, used, outcome error
-	auditAfter                                              int // the audit entries that still work
-	passes                                                  int // faults before it is well again, if not 0
-	faults                                                  int
+	pending, held, count, audit, hold, shown, closing, approval error
+	auditAfter, pendingAfter                                    int  // the audit entries and reads that still work
+	passes                                                      int  // faults before it is well again, if not 0
+	unsaid                                                      bool // it closes a change, and says that it failed
+	faults                                                      int
 }
 
 // fails counts one more fault, and reports whether the store is still unwell.
@@ -562,8 +563,10 @@ func (b *broken) fails(fault error) bool {
 }
 
 func (b *broken) Pending(id string) (*domain.PendingChange, error) {
-	if b.fails(b.pending) {
-		return nil, b.pending
+	if b.pending != nil {
+		if b.pendingAfter--; b.pendingAfter < 0 && b.fails(b.pending) {
+			return nil, b.pending
+		}
 	}
 	return b.StateStore.Pending(id)
 }
@@ -605,18 +608,21 @@ func (b *broken) NoteShown(id, operator, channel, risk string, words int, at flo
 	return b.StateStore.NoteShown(id, operator, channel, risk, words, at)
 }
 
-func (b *broken) MarkUsed(id string, at float64) (bool, error) {
-	if b.fails(b.used) {
-		return false, b.used
+func (b *broken) CloseWith(id, outcome string, at float64) (bool, error) {
+	if b.fails(b.closing) {
+		if b.unsaid {
+			must(b.StateStore.CloseWith(id, outcome, at))
+		}
+		return false, b.closing
 	}
-	return b.StateStore.MarkUsed(id, at)
+	return b.StateStore.CloseWith(id, outcome, at)
 }
 
-func (b *broken) RecordOutcome(id, outcome string) (bool, error) {
-	if b.fails(b.outcome) {
-		return false, b.outcome
+func (b *broken) AddApproval(id, fingerprint, approver string, at float64) (bool, []string, error) {
+	if b.fails(b.approval) {
+		return false, nil, b.approval
 	}
-	return b.StateStore.RecordOutcome(id, outcome)
+	return b.StateStore.AddApproval(id, fingerprint, approver, at)
 }
 
 var errStore = errors.New("the store is unwell")
@@ -662,11 +668,11 @@ func TestARejectionIsNotLostToAFaultInOneOfItsSteps(t *testing.T) {
 		store broken
 		says  string // the audit log, if it fails for good
 	}{
-		"the claim":  {broken{used: errStore}, "rejected on their device, but the change could not be closed" + paused},
-		"the reason": {broken{outcome: errStore}, overrules + ", but the closed change does not say so" + paused},
-		"the pause":  {broken{hold: errStore}, overrules + "; pushes for 'alice' could not be paused"},
-		"the review": {broken{shown: errStore}, whole},
-		"the log":    {broken{audit: errStore}, ""},
+		"the closing": {broken{closing: errStore}, "rejected on their device, but the change could not be closed" + paused},
+		"what it had": {broken{pending: errStore, pendingAfter: 1}, "rejected on their device" + paused},
+		"the pause":   {broken{hold: errStore}, overrules + "; pushes for 'alice' could not be paused"},
+		"the review":  {broken{shown: errStore}, whole},
+		"the log":     {broken{audit: errStore}, ""},
 	}
 	for name, c := range faults {
 		for _, passes := range []int{1, 4, 0} {
@@ -685,10 +691,10 @@ func TestARejectionIsNotLostToAFaultInOneOfItsSteps(t *testing.T) {
 				w.followNext()
 				lasts := func(step error) bool { return step != nil && passes == 0 }
 				after := w.pending("chg_1")
-				if (after.UsedAt == nil) != lasts(fault.used) {
+				if (after.UsedAt == nil) != lasts(fault.closing) {
 					t.Errorf("closed: %v", after.UsedAt != nil)
 				}
-				if domain.WasRejected(after.Outcome) == (lasts(fault.used) || lasts(fault.outcome)) {
+				if domain.WasRejected(after.Outcome) == lasts(fault.closing) {
 					t.Errorf("rejected: %v", after.Outcome)
 				}
 				until, held, _ := w.state.HeldUntil("push:alice")
@@ -722,7 +728,7 @@ func TestARejectionIsNotLostToAFaultInOneOfItsSteps(t *testing.T) {
 func TestStoppingDoesNotCutARejectionShort(t *testing.T) {
 	w := newWorld(t, "carol", false)
 	p := w.proposed("chg_1", "alice")
-	w.State = &broken{StateStore: w.state, used: errStore, passes: storeTries - 1}
+	w.State = &broken{StateStore: w.state, closing: errStore, passes: storeTries - 1}
 	w.wait = w.waitFor
 	w.Close()
 	began := time.Now()
@@ -731,6 +737,164 @@ func TestStoppingDoesNotCutARejectionShort(t *testing.T) {
 	}
 	if took := time.Since(began); took > 900*time.Millisecond {
 		t.Errorf("it took %v", took)
+	}
+}
+
+// slow is a store in which nothing works, and which takes ten seconds to say so each time.
+type slow struct {
+	ports.StateStore
+	pass  func(seconds float64)
+	tried []string
+}
+
+func (s *slow) fail(what string) error {
+	s.pass(10)
+	s.tried = append(s.tried, what)
+	return errStore
+}
+
+func (s *slow) CloseWith(string, string, float64) (bool, error) { return false, s.fail("close") }
+func (s *slow) Hold(string, float64) error                      { return s.fail("hold") }
+func (s *slow) NoteShown(string, string, string, string, int, float64) error {
+	return s.fail("shown")
+}
+func (s *slow) AppendAudit(float64, string, string, string, string, string, string) (domain.AuditEntry, error) {
+	return domain.AuditEntry{}, s.fail("audit")
+}
+
+// A store that takes long to fail is not waited for once for every try of every step, and
+// least of all by a server that is stopping. Each step still gets its one try.
+func TestARejectionEndsInTimeWithAStoreThatIsSlowToFail(t *testing.T) {
+	for _, c := range []struct {
+		stopping bool
+		tried    []string
+		took     float64
+	}{
+		{true, []string{"close", "hold", "shown", "audit"}, 40},
+		{false, []string{"close", "close", "close", "hold", "shown", "audit"}, 70},
+	} {
+		w := newWorld(t, "carol", false)
+		p := w.proposed("chg_1", "alice")
+		began := time.Unix(70, 0)
+		other := began
+		pass := func(seconds float64) { other = other.Add(time.Duration(seconds * float64(time.Second))) }
+		w.Approvals.now = func() time.Time { return other }
+		w.wait = func(seconds float64) bool {
+			if !c.stopping {
+				pass(seconds)
+			}
+			return c.stopping
+		}
+		store := &slow{StateStore: w.state, pass: pass}
+		w.State = store
+		if err := w.reject(request{operator: "carol", shown: p}); !errors.Is(err, errStore) {
+			t.Errorf("it said %v", err)
+		}
+		same(t, "tried", store.tried, c.tried)
+		if took := other.Sub(began).Seconds(); took < c.took || took > c.took+15 {
+			t.Errorf("stopping %v: it took %v seconds", c.stopping, took)
+		}
+	}
+}
+
+// A store can close the change and lose the word of it, as a database can that fails over.
+// The next try finds the change closed: by this no, and not by a commit.
+func TestARejectionKnowsItsOwnClosing(t *testing.T) {
+	const overrules, late = "device, which overrules the approval the change had;", "device after the change was committed or closed;"
+	for name, c := range map[string]struct {
+		store     broken
+		unread    bool // from then on
+		committed bool
+		says      string
+	}{
+		"closed, and it was not said":     {broken{closing: errStore, passes: 1, unsaid: true}, false, false, overrules},
+		"a fault, and a commit was first": {broken{closing: errStore, passes: 1}, false, true, late},
+		"closed, and no way to tell": {broken{closing: errStore, unsaid: true, pending: errStore, pendingAfter: 1}, true, false,
+			"device, but whether that closed the change is not known;"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			w := newWorld(t, "carol", false)
+			p := w.proposed("chg_1", "alice")
+			w.side.answers = [][]any{begun("req-1", ""), code("access_denied")}
+			if w.Send(p) != 1 {
+				t.Fatal("not sent")
+			}
+			must(w.state.Approve("chg_1", p.Fingerprint, "hash", w.now+300, "dana"))
+			fault := c.store
+			fault.StateStore = w.state
+			w.State = &fault
+			if c.unread {
+				w.State = &unreadable{broken: &fault}
+			}
+			w.side.before = func(int) {
+				if c.committed {
+					must(w.state.MarkUsed("chg_1", w.now))
+				}
+			}
+			w.followNext()
+			if said := w.audit("refused"); len(said) != 1 || !strings.Contains(said[0], c.says) {
+				t.Errorf("audited %q", said)
+			}
+			if after := w.pending("chg_1"); domain.WasRejected(after.Outcome) == c.committed || after.UsedAt == nil {
+				t.Errorf("rejected %v", domain.WasRejected(after.Outcome))
+			}
+		})
+	}
+}
+
+// unreadable is a store that closes a change without saying so the first time, and in which
+// the change cannot be read after that.
+type unreadable struct {
+	*broken
+	closed int
+}
+
+func (u *unreadable) CloseWith(id, outcome string, at float64) (bool, error) {
+	if u.closed++; u.closed == 1 {
+		return u.broken.CloseWith(id, outcome, at)
+	}
+	return u.StateStore.CloseWith(id, outcome, at)
+}
+
+// The provider gives an answer once. What the store misses of it at first is not lost.
+func TestAnAnswerIsNotLostToAPassingFault(t *testing.T) {
+	const elsewhere = "it is for someone other than the person asked"
+	for name, c := range map[string]struct {
+		store    broken
+		answer   []any
+		outcome  string // the audit line it ends with
+		approved bool
+		logged   string
+	}{
+		"a yes, and a read":           {broken{pending: errStore, pendingAfter: 1}, approvedBy("carol"), "approved", true, ""},
+		"a yes, and a write":          {broken{approval: errStore}, approvedBy("carol"), "approved", true, ""},
+		"a yes, and it is half done":  {broken{audit: errStore}, approvedBy("carol"), "", true, "following a push failed"},
+		"someone else's, and the log": {broken{audit: errStore}, approvedBy("dana"), "refused", false, elsewhere},
+		"it ran out, and the log":     {broken{audit: errStore}, code("expired_token"), "push-expired", false, ""},
+		"a refusal, and the log":      {broken{audit: errStore}, code("invalid_grant"), "push-failed", false, ""},
+	} {
+		t.Run(name, func(t *testing.T) {
+			w := newWorld(t, "carol", false)
+			p := w.proposed("chg_1", "alice")
+			w.side.answers = [][]any{begun("req-1", ""), c.answer}
+			if w.Send(p) != 1 {
+				t.Fatal("not sent")
+			}
+			fault := c.store
+			fault.StateStore, fault.passes = w.state, 1
+			w.State = &fault
+			w.followNext()
+			if after := w.pending("chg_1"); w.Released(after) != c.approved {
+				t.Errorf("approved: %v", after.TokenHash != nil)
+			}
+			if entries := must(w.state.AuditEntries("")); (c.outcome != "" && entries[len(entries)-1].Outcome != c.outcome) ||
+				(c.outcome == "" && len(entries) != 1) {
+				t.Errorf("audited %+v", entries)
+			}
+			if !strings.Contains(w.log.String(), c.logged) || strings.Contains(w.log.String(), "following a push failed") != (c.outcome == "") {
+				t.Errorf("logged %s", w.log)
+			}
+		})
 	}
 }
 
@@ -891,6 +1055,24 @@ func TestANoOverrulesAnApprovalGivenWhileTheDeviceIsAsked(t *testing.T) {
 	}
 }
 
+// An approval that has expired can no longer be committed, so a no overrules nothing.
+func TestANoDoesNotOverruleAnApprovalThatHasExpired(t *testing.T) {
+	for left, overrules := range map[float64]bool{4: false, 5: false, 6: true} {
+		w := newWorld(t, "carol", false)
+		p := w.proposed("chg_1", "alice")
+		w.side.answers = [][]any{begun("req-1", ""), code("access_denied")}
+		if w.Send(p) != 1 {
+			t.Fatal("not sent")
+		}
+		must(w.state.Approve("chg_1", p.Fingerprint, "hash", w.now+left, "dana"))
+		w.followNext()
+		if said := w.audit("refused"); !domain.WasRejected(w.pending("chg_1").Outcome) || len(said) != 1 ||
+			strings.Contains(said[0], "overrules") != overrules {
+			t.Errorf("%v seconds: audited %q", left, said)
+		}
+	}
+}
+
 // Nothing is left to learn from a device once another operator's no has closed the change, or
 // once the time to answer is over: what comes then may be about a request nobody answered.
 func TestADeviceIsNotAskedAgainForNothing(t *testing.T) {
@@ -922,7 +1104,8 @@ func TestADeviceIsNotAskedAgainForNothing(t *testing.T) {
 			w.side.before = func(int) { c.happens(w, p) }
 			w.followNext()
 			if entries := must(w.state.AuditEntries("")); w.side.polls != 1 || len(entries) != 1+c.expired ||
-				len(w.audit("push-expired")) != c.expired || len(w.asked) != 0 || strings.Contains(w.log.String(), "failed") {
+				len(w.audit("push-expired")) != c.expired || len(w.asked) != 0 || strings.Contains(w.log.String(), "failed") ||
+				strings.Contains(w.log.String(), "a push was let go") == (c.expired == 1) {
 				t.Errorf("%d polls, %d audit entries, logged %s", w.side.polls, len(entries), w.log)
 			}
 		})
@@ -1105,29 +1288,49 @@ func TestAskingOnEndsWithThePush(t *testing.T) {
 	}
 }
 
-// One read that fails does not lose the answer, and the audit log says so when all do.
+// A read that fails costs the provider nothing, so the change is read until the push is over.
+// Faults of the store and of the provider do not add up.
 func TestAChangeThatCannotBeReadIsReadAgain(t *testing.T) {
-	for passes, polls := range map[int]int{1: 1, failuresBeforeGivenUp - 1: 1, 0: 0} {
-		w := newWorld(t, "carol", false)
-		p := w.proposed("chg_1", "alice")
-		w.side.answers = [][]any{begun("req-1", ""), code("access_denied")}
-		if w.Send(p) != 1 {
-			t.Fatal("not sent")
-		}
-		w.State = &broken{StateStore: w.state, pending: errStore, passes: passes}
-		w.followNext()
-		if w.side.polls != polls || domain.WasRejected(w.pending("chg_1").Outcome) != (polls == 1) || len(w.asked) != 0 {
-			t.Errorf("%d faults: %d polls, %d marked: %s", passes, w.side.polls, len(w.asked), w.log)
-		}
-		if failed := w.audit("push-failed"); (len(failed) == 1 && strings.HasSuffix(failed[0], "given up: the state store cannot be read")) != (polls == 0) {
-			t.Errorf("%d faults: audited %q", passes, failed)
-		}
-		if again := strings.Count(w.log.String(), "could not be read, and will be again"); again != cmp.Or(passes, failuresBeforeGivenUp-1) {
-			t.Errorf("%d faults: %d logged", passes, again)
-		}
-		if strings.Contains(w.log.String(), "following a push failed") != (polls == 0) {
-			t.Errorf("%d faults: logged %s", passes, w.log)
-		}
+	const no, unwell = "access_denied", 503
+	for _, c := range []struct {
+		name     string
+		interval string
+		passes   int
+		answers  [][]any
+		polls    int
+		lasted   float64
+	}{
+		{"once", "5", 1, [][]any{code(no)}, 1, 10},
+		{"for half a minute", "5", 6, [][]any{code(no)}, 1, 35},
+		{"twice, and then two faults of the provider", "5", 2, [][]any{said(unwell, ""), said(unwell, ""), code(no)}, 3, 25},
+		{"to the end", "5", 0, nil, 0, 300},
+		{"to the end, with a long interval", "150", 0, nil, 0, 300},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			w := newWorld(t, "carol", false)
+			p, sentAt := w.proposed("chg_1", "alice"), w.now
+			w.side.answers = append([][]any{said(200, `{"auth_req_id":"r","expires_in":300,"interval":`+c.interval+`}`)}, c.answers...)
+			if w.Send(p) != 1 {
+				t.Fatal("not sent")
+			}
+			w.State = &broken{StateStore: w.state, pending: errStore, passes: c.passes}
+			w.followNext()
+			if w.side.polls != c.polls || domain.WasRejected(w.pending("chg_1").Outcome) != (c.polls > 0) || len(w.asked) != 0 {
+				t.Errorf("%d polls, %d marked: %s", w.side.polls, len(w.asked), w.log)
+			}
+			if w.now-sentAt != c.lasted {
+				t.Errorf("it lasted %v seconds", w.now-sentAt)
+			}
+			if failed := w.audit("push-failed"); (len(failed) == 1 && strings.HasSuffix(failed[0], "given up: the state store cannot be read")) != (c.polls == 0) {
+				t.Errorf("audited %q", failed)
+			}
+			if again := strings.Count(w.log.String(), "could not be read, and will be again"); c.passes > 0 && again != c.passes {
+				t.Errorf("%d logged", again)
+			}
+			if strings.Contains(w.log.String(), "following a push failed") != (c.polls == 0) {
+				t.Errorf("logged %s", w.log)
+			}
+		})
 	}
 }
 

@@ -539,6 +539,14 @@ func (s *State) MarkUsed(changeID string, at float64) (bool, error) {
 		"UPDATE pending SET used_at = ? WHERE change_id = ? AND used_at IS NULL", at, changeID))
 }
 
+// CloseWith claims the change and keeps its outcome, in one step.
+func (s *State) CloseWith(changeID, outcome string, at float64) (bool, error) {
+	s.turn.Lock()
+	defer s.turn.Unlock()
+	return changedOne(s.db.Exec(
+		"UPDATE pending SET used_at = ?, outcome = ? WHERE change_id = ? AND used_at IS NULL", at, outcome, changeID))
+}
+
 // RecordOutcome keeps a claimed change's outcome, once.
 func (s *State) RecordOutcome(changeID, outcome string) (bool, error) {
 	s.turn.Lock()

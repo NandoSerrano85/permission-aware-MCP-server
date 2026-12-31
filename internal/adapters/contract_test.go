@@ -273,12 +273,33 @@ var contract = []struct {
 		same(t, stored.Outcome, text(`{"result":{"written":true}}`))
 		same(t, stored.UsedAt, number(1_100))
 	}},
+	{"a change is closed with its outcome in one step, and only if nothing claimed it", func(t *testing.T, s store, _ place) {
+		must(t, s.AddPending(pending("chg_1", 2_000)))
+		must(t, s.AddPending(pending("chg_2", 2_000)))
+		yes(t)(s.Approve("chg_1", printed, strings.Repeat("h", 64), 1_300, "operator")) // which does not prevent it
+		yes(t)(s.CloseWith("chg_1", `{"refusal":"no"}`, 1_100.25))
+		no(t)(s.CloseWith("chg_1", `{"refusal":"again"}`, 1_200))
+		no(t)(s.MarkUsed("chg_1", 1_200))
+		no(t)(s.RecordOutcome("chg_1", `{"result":{}}`))
+		stored := found(t, s, "chg_1")
+		same(t, stored.Outcome, text(`{"refusal":"no"}`))
+		same(t, stored.UsedAt, number(1_100.25))
+		yes(t)(s.MarkUsed("chg_2", 1_100))
+		no(t)(s.CloseWith("chg_2", `{"refusal":"no"}`, 1_100))
+		same(t, found(t, s, "chg_2").Outcome, (*string)(nil))
+		no(t)(s.CloseWith("chg_nope", `{"refusal":"no"}`, 1_100))
+	}},
 	{"of many concurrent claims exactly one wins", func(t *testing.T, s store, _ place) {
 		must(t, s.AddPending(pending("chg_1", 2_000)))
 		won := make([]bool, 8)
 		together(8, func(n int) {
 			var err error
-			if won[n], err = s.MarkUsed("chg_1", 1_100); err != nil {
+			if n%2 == 0 {
+				won[n], err = s.MarkUsed("chg_1", 1_100)
+			} else {
+				won[n], err = s.CloseWith("chg_1", `{"refusal":"no"}`, 1_100)
+			}
+			if err != nil {
 				t.Error(err)
 			}
 		})

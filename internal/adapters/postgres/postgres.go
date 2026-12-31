@@ -408,6 +408,13 @@ func (s *State) MarkUsed(changeID string, at float64) (bool, error) {
 	return err == nil && changed == 1, err
 }
 
+// CloseWith claims the change and keeps its outcome, in one step.
+func (s *State) CloseWith(changeID, outcome string, at float64) (bool, error) {
+	changed, err := s.exec("UPDATE pending SET used_at = $1, outcome = $2 "+
+		"WHERE change_id = $3 AND used_at IS NULL", at, outcome, changeID)
+	return err == nil && changed == 1, err
+}
+
 // RecordOutcome keeps a claimed change's outcome, once.
 func (s *State) RecordOutcome(changeID, outcome string) (bool, error) {
 	changed, err := s.exec("UPDATE pending SET outcome = $1 "+

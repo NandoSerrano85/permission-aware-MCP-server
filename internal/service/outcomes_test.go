@@ -215,7 +215,12 @@ func TestARepeatNeedsTheTokenAndTheUser(t *testing.T) {
 // losing is a store in which another commit claims the change first.
 type losing struct{ *sqlite.State }
 
-func (losing) MarkUsed(string, float64) (bool, error) { return false, nil }
+func (s losing) MarkUsed(changeID string, at float64) (bool, error) {
+	if claimed, err := s.State.MarkUsed(changeID, at); err != nil || !claimed {
+		return false, err
+	}
+	return s.State.MarkUsed(changeID, at)
+}
 
 func TestACommitInFlightWritesNothingMore(t *testing.T) {
 	w := newWorld(t)
@@ -246,10 +251,7 @@ func TestACommitInFlightWritesNothingMore(t *testing.T) {
 type overruled struct{ *sqlite.State }
 
 func (s overruled) MarkUsed(changeID string, at float64) (bool, error) {
-	if claimed, err := s.State.MarkUsed(changeID, at); err != nil || !claimed {
-		return false, err
-	}
-	if _, err := s.RecordOutcome(changeID, domain.KeptRefusal(domain.Rejected)); err != nil {
+	if closed, err := s.CloseWith(changeID, domain.KeptRefusal(domain.Rejected), at); err != nil || !closed {
 		return false, err
 	}
 	return s.State.MarkUsed(changeID, at)

@@ -57,9 +57,13 @@ const (
 	// A provider may end a request this many seconds early: it may keep time in whole seconds,
 	// and the machine that ends a request may not agree about the time with the one that took it.
 	margin = 3
-	// What a rejection does to the store is tried this often, a second after the first fault
-	// and then twice as long each time: 15 seconds in all.
-	storeTries = 5
+	// What an answer does to the store is tried this often, a second after the first fault and
+	// then twice as long each time, but nothing is tried again once the answer is this many
+	// seconds old, or this many while the server is stopping. The store may take ten seconds
+	// to fail once.
+	storeTries      = 5
+	storeSeconds    = 30
+	stoppingSeconds = 5
 )
 
 // The characters every provider accepts in a binding message (Auth0 is the strictest).
@@ -343,21 +347,24 @@ func (p *Approvals) at(r request) float64 {
 func (p *Approvals) poll(r request) error {
 	changeID := r.shown.ChangeID
 	interval, failures := r.started.Interval, 0
+	end := func(outcome, detail string) error { return p.record(p.now(), r, outcome, detail) }
 	// No push lasts longer than maxLifetime, so no longer wait could end in a poll.
 	for !p.wait(min(interval, maxLifetime)) {
+		over := p.at(r) >= r.deadline
 		pending, err := p.State.Pending(changeID)
 		if err != nil {
-			if failures++; failures < failuresBeforeGivenUp {
-				p.Log.Warn("a pushed change could not be read, and will be again", "change", changeID, "reason", err)
-				continue
+			if over {
+				return errors.Join(err, end("push-failed", "given up: the state store cannot be read"))
 			}
-			return errors.Join(err, p.audit(r.operator, changeID, "push-failed", "given up: the state store cannot be read"))
+			p.Log.Warn("a pushed change could not be read, and will be again", "change", changeID, "reason", err)
+			continue
 		}
 		if pending == nil || domain.WasRejected(pending.Outcome) {
+			p.Log.Info("a push was let go: its change was rejected, or is no longer kept", "change", changeID)
 			return nil
 		}
-		if p.at(r) >= r.deadline {
-			return p.audit(r.operator, changeID, "push-expired", "not answered in time")
+		if over {
+			return end("push-expired", "not answered in time")
 		}
 		answer, err := p.Client.Poll(r.started.RequestID)
 		if err != nil {
@@ -367,14 +374,14 @@ func (p *Approvals) poll(r request) error {
 				continue
 			}
 			p.Log.Warn("push given up", "change", changeID, "reason", err)
-			return p.audit(r.operator, changeID, "push-failed", "given up: "+err.Error())
+			return end("push-failed", "given up: "+err.Error())
 		}
 		failures = 0
 		switch answer.Status {
 		case ciba.SlowDown:
 			interval += slowDownBy
 		case ciba.Expired:
-			return p.audit(r.operator, changeID, "push-expired", "not answered in time")
+			return end("push-expired", "not answered in time")
 		case ciba.Rejected:
 			// The provider's time to answer began no earlier than this server's, so a no that
 			// is back before it can have ended is not about its end. CIBA then means that the
@@ -382,7 +389,7 @@ func (p *Approvals) poll(r request) error {
 			if p.at(r) < r.deadline-margin {
 				return p.reject(r)
 			}
-			return p.audit(r.operator, changeID, "push-expired", "not answered")
+			return end("push-expired", "not answered")
 		case ciba.Approved:
 			return p.approve(r, answer.IDToken, pending.UsedAt != nil || pending.TokenHash != nil)
 		default:
@@ -398,39 +405,66 @@ func (p *Approvals) poll(r request) error {
 // approve records a yes. One that comes when the change is already decided records nothing,
 // but whoever gave it is still checked: a token for someone else must not go unseen.
 func (p *Approvals) approve(r request, idToken string, decided bool) error {
-	changeID := r.shown.ChangeID
+	began, changeID := p.now(), r.shown.ChangeID
 	subject, err := p.Verify(idToken, r.asked)
+	if err == nil && subject != r.subject {
+		err = errors.New("it is for someone other than the person asked")
+	}
 	if err != nil {
 		p.Log.Warn("an ID token was refused", "change", changeID, "reason", err)
-	}
-	if err != nil || subject != r.subject {
-		return p.audit(r.operator, changeID, "refused",
+		return p.record(began, r, "refused",
 			"the ID token is not valid, or is for someone other than the person asked")
 	}
 	if decided {
 		p.Log.Info("push approval not needed: the change was already decided", "change", changeID)
 		return nil
 	}
-	err = service.ReleaseAsShown(p.State, changeID, r.operator, r.shown.Fingerprint, p.Policy.Limits, p.Clock,
-		session, p.ReleaseToken(changeID))
-	var refused service.ApprovalError
-	if errors.As(err, &refused) || errors.Is(err, service.ErrUnknownChange) {
-		p.Log.Info("push approval not recorded", "change", changeID, "reason", err)
-		return nil
+	// Trying again approves no more than the first try would have: everything is checked anew,
+	// and an operator approves a change once. A fault halfway can still lose the approval.
+	var final, fault error
+	unsaved := p.persist(began, func() error {
+		err := service.ReleaseAsShown(p.State, changeID, r.operator, r.shown.Fingerprint, p.Policy.Limits, p.Clock,
+			session, p.ReleaseToken(changeID))
+		var refused service.ApprovalError
+		if errors.As(err, &refused) || errors.Is(err, service.ErrUnknownChange) {
+			final = err
+			return nil
+		}
+		if err != nil {
+			fault = err
+		}
+		return err
+	})
+	if final == nil {
+		return unsaved
 	}
-	return err
+	p.Log.Info("push approval not recorded", "change", changeID, "reason", final)
+	return fault
 }
 
-// persist does something to the store, again if it fails, and returns the last fault. When the
-// server is stopping it no longer waits in between.
-func (p *Approvals) persist(step func() error) error {
+// persist does something to the store, again if it fails, and returns the last fault. began
+// is when the answer that asks for it came. When the server is stopping it does not wait in
+// between. What the store did without saying so is done again: the audit log can then hold
+// the same line twice, which is better than not at all.
+func (p *Approvals) persist(began time.Time, step func() error) error {
 	for try, wait := 1, 1.0; ; try, wait = try+1, wait*2 {
 		err := step()
 		if err == nil || try == storeTries {
 			return err
 		}
-		p.wait(wait)
+		limit := storeSeconds * time.Second
+		if p.wait(wait) {
+			limit = stoppingSeconds * time.Second
+		}
+		if p.now().Sub(began) >= limit {
+			return err
+		}
 	}
+}
+
+// record writes how a push ended to the audit log.
+func (p *Approvals) record(began time.Time, r request, outcome, detail string) error {
+	return p.persist(began, func() error { return p.audit(r.operator, r.shown.ChangeID, outcome, detail) })
 }
 
 // reject closes the change and pauses pushes for whoever proposed it. Closing comes first:
@@ -438,47 +472,46 @@ func (p *Approvals) persist(step func() error) error {
 // fails, and taken whatever became of the one before, as a rejection must not be lost to a
 // passing fault.
 func (p *Approvals) reject(r request) error {
-	now, changeID, requester := p.Clock(), r.shown.ChangeID, r.shown.User
-	claimed, overruled := false, false
-	unclosed := p.persist(func() (err error) {
-		claimed, err = p.State.MarkUsed(changeID, now)
+	began, now, changeID, requester := p.now(), p.Clock(), r.shown.ChangeID, r.shown.User
+	claimed, faults := false, 0
+	unclosed := p.persist(began, func() (err error) {
+		if claimed, err = p.State.CloseWith(changeID, domain.KeptRefusal(domain.Rejected), now); err != nil {
+			faults++
+		}
 		return err
 	})
-	var unkept, unread error
-	if claimed {
-		unkept = p.persist(func() error {
-			_, err := p.State.RecordOutcome(changeID, domain.KeptRefusal(domain.Rejected))
-			return err
-		})
+	var closed *domain.PendingChange
+	var unread error
+	if claimed || (unclosed == nil && faults > 0) {
 		// Nobody can approve it any more, so this is what the no found.
-		unread = p.persist(func() error {
-			closed, err := p.State.Pending(changeID)
-			overruled = closed != nil && closed.TokenHash != nil
+		unread = p.persist(began, func() (err error) {
+			closed, err = p.State.Pending(changeID)
 			return err
 		})
 	}
-	unpaused := p.persist(func() error { return p.State.Hold("push:"+requester, now+afterRejectionSeconds) })
+	if closed != nil && closed.UsedAt != nil && *closed.UsedAt == now && domain.WasRejected(closed.Outcome) {
+		claimed = true // also by a try that the store said had failed
+	}
+	unpaused := p.persist(began, func() error { return p.State.Hold("push:"+requester, now+afterRejectionSeconds) })
 	// For the rubber-stamp count, a look that did not end in approval. If this operator had
 	// approved the change some other way, that approval stays on the count.
-	unshown := p.persist(func() error { return service.ShowTo(p.State, r.shown, r.operator, session, now) })
+	unshown := p.persist(began, func() error { return service.ShowTo(p.State, r.shown, r.operator, session, now) })
 	what := "rejected on their device"
-	if overruled {
-		what += ", which overrules the approval the change had"
-	}
 	switch {
 	case unclosed != nil:
 		what += ", but the change could not be closed"
+	case !claimed && unread != nil:
+		what += ", but whether that closed the change is not known"
 	case !claimed:
 		what += " after the change was committed or closed"
-	case unkept != nil:
-		what += ", but the closed change does not say so"
+	case closed != nil && closed.TokenHash != nil && (closed.TokenExpiresAt == nil || now < *closed.TokenExpiresAt):
+		what += ", which overrules the approval the change had"
 	}
 	pause := fmt.Sprintf("no pushes for '%s' for %d minutes", domain.Visible(requester), afterRejectionSeconds/60)
 	if unpaused != nil {
 		pause = fmt.Sprintf("pushes for '%s' could not be paused", domain.Visible(requester))
 	}
-	unlogged := p.persist(func() error { return p.audit(r.operator, changeID, "refused", what+"; "+pause) })
-	return errors.Join(unclosed, unkept, unread, unpaused, unshown, unlogged)
+	return errors.Join(unclosed, unread, unpaused, unshown, p.record(began, r, "refused", what+"; "+pause))
 }
 
 func (p *Approvals) audit(operator, changeID, outcome, detail string) error {
