@@ -32,9 +32,12 @@ type Member struct {
 	Projects []string `json:"projects"`
 }
 
-// MayHold reports whether an issue in a project can be this member's to do.
+// MayHold reports whether an issue in a project can be this member's to do. An agent
+// takes an issue by claiming it, so it is a person's, and only of a role known to edit: one
+// this server has not heard of holds nothing.
 func (m Member) MayHold(project string) bool {
-	return m.Role != "viewer" && slices.Contains(m.Projects, project)
+	return m.Kind == "person" && !m.Ended && slices.Contains([]string{"member", "approver", "owner"}, m.Role) &&
+		slices.Contains(m.Projects, project)
 }
 
 // Project is one project of a workspace.
@@ -53,6 +56,12 @@ type Team struct {
 	Me       Member    `json:"me"`
 	Members  []Member  `json:"members"`
 	Projects []Project `json:"projects"`
+}
+
+// Missing reports a tracker from before roles and project access: it does not say which
+// projects a member can open, which is not the same as none.
+func (t Team) Missing() bool {
+	return slices.ContainsFunc(t.Members, func(m Member) bool { return m.Projects == nil })
 }
 
 // Opens reports whether Me can open a project.
@@ -154,6 +163,9 @@ type Tracker interface {
 	// Apply writes a change a person approved. approver is that person's own sign-in
 	// token, which the tracker checks itself; this server never reads it.
 	Apply(agent, approver string, change Approved) (Issue, error)
+	// IssueFor is one issue as that person reads it. It is nobody else's request: an agent's
+	// claim runs on while people look.
+	IssueFor(token, workspace, key string) (Issue, error)
 	// Person is a workspace as the person whose sign-in token this is sees it. The tracker
 	// refuses a token that is not a member's.
 	Person(token, workspace string) (Team, error)

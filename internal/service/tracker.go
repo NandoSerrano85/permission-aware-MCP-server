@@ -661,9 +661,19 @@ func (s *Service) CheckChange(id string) (domain.Object, error) {
 		}
 		return nil, s.deny(tool, arguments, ChangeNotFound, detail, "denied")
 	}
+	// What was decided says something about the project it is in, and a note is new text. An
+	// agent that has lost the project is told how its proposal stands and no more.
+	_, team, err := s.names(tool, arguments)
+	if err != nil {
+		return nil, err
+	}
 	status, verdict := domain.Standing(*pending, s.Clock())
 	if err := s.audit(tool, arguments, "allowed", id+": "+status); err != nil {
 		return nil, err
+	}
+	if !opens(team, proposal) {
+		return domain.Object{{Key: "change_id", Value: id}, {Key: "status", Value: status},
+			{Key: "withheld", Value: "You can no longer open every project this is about, so only its status is given."}}, nil
 	}
 	out := domain.Object{{Key: "change_id", Value: id}, {Key: "status", Value: status},
 		{Key: "kind", Value: proposal.Kind}}

@@ -1,7 +1,8 @@
 // Package faketracker is an in-memory stand-in for the Zentik tracker, for tests. It
 // keeps the tracker's rules that this server relies on: one holder per issue, routine
 // writes only by the holder, an approved change only with an approver's token, and a
-// change refused as void when a field it expects has moved. Passing against it says
+// change refused as void when a field it expects has moved. Everybody is told only of
+// projects they open, in answers and in refusals, as the tracker does. Passing against it says
 // nothing about the real tracker, which has its own tests for each of these.
 package faketracker
 
@@ -26,6 +27,9 @@ type Tracker struct {
 	order    []string
 	limited  map[string][]string  // member id: the projects they can open, if not all
 	applied  map[string][2]string // proposal id: the issue written, who approved
+	// asked counts the requests made in an agent's name, by its subject. Each renews its
+	// claim at the real tracker.
+	asked map[string]int
 	// Applies counts changes written by Apply; Writes counts every write.
 	Applies, Writes int
 	// FailWith makes every call fail as if the tracker could not be reached.
@@ -37,7 +41,7 @@ var _ ports.Tracker = (*Tracker)(nil)
 // New makes a workspace with one project, CHK.
 func New(slug string) *Tracker {
 	return &Tracker{Slug: slug, subjects: map[string]string{}, issues: map[string]*ports.Issue{},
-		limited: map[string][]string{}, applied: map[string][2]string{}, projects: []ports.Project{{Key: "CHK", Name: "Checkout"}}}
+		limited: map[string][]string{}, asked: map[string]int{}, applied: map[string][2]string{}, projects: []ports.Project{{Key: "CHK", Name: "Checkout"}}}
 }
 
 // AddMember adds a person (signIn is their token) or an agent (signIn is its subject).
@@ -125,6 +129,9 @@ func (t *Tracker) member(kind, signIn string) (ports.Member, error) {
 	if t.FailWith != "" {
 		return ports.Member{}, ports.BackendError(t.FailWith)
 	}
+	if kind == "agent" {
+		t.asked[signIn]++
+	}
 	id, known := t.subjects[kind+":"+signIn]
 	at := slices.IndexFunc(t.members, func(m ports.Member) bool { return m.ID == id })
 	if known && t.members[at].Ended {
@@ -176,6 +183,48 @@ func (t *Tracker) Person(token, workspace string) (ports.Team, error) {
 	return t.team(me), err
 }
 
+// Asked is how many requests have been made in an agent's name.
+func (t *Tracker) Asked(agent string) int {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.asked[agent]
+}
+
+// told is an issue as one member is told of it: what blocks it and cannot be opened by them
+// is a number, and only while it is unfinished.
+func (t *Tracker) told(id string, issue *ports.Issue) ports.Issue {
+	out := *issue
+	out.BlockedBy, out.Blockers, out.HiddenBlockers = []string{}, nil, 0
+	for _, key := range issue.BlockedBy {
+		other := t.issues[key]
+		switch {
+		case !t.opens(id, key):
+			if other.Status != "done" {
+				out.HiddenBlockers++
+			}
+			continue
+		case other.Status != "done":
+			out.BlockedBy = append(out.BlockedBy, key)
+		}
+		out.Blockers = append(out.Blockers, ports.Blocker{Key: key, Title: other.Title, Status: other.Status})
+	}
+	return out
+}
+
+func (t *Tracker) IssueFor(token, workspace, key string) (ports.Issue, error) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	me, err := t.member("person", token)
+	if err != nil {
+		return ports.Issue{}, err
+	}
+	issue, found := t.issues[key]
+	if workspace != t.Slug || !found || !t.opens(me.ID, key) {
+		return ports.Issue{}, refuse("not_found", "", "There is no issue "+key+".")
+	}
+	return t.told(me.ID, issue), nil
+}
+
 func (t *Tracker) open(issue *ports.Issue) bool {
 	for _, key := range issue.BlockedBy {
 		if t.issues[key].Status != "done" {
@@ -195,14 +244,16 @@ func (t *Tracker) rows(agent string, limit int, keep func(*ports.Issue) bool) ([
 	out := []ports.IssueRow{}
 	for _, key := range t.order {
 		if issue := t.issues[key]; t.opens(me.ID, key) && keep(issue) && len(out) < limit {
-			out = append(out, issue.IssueRow)
+			out = append(out, t.told(me.ID, issue).IssueRow)
 		}
 	}
 	return out, nil
 }
 
 func (t *Tracker) Ready(agent, project string, limit int) ([]ports.IssueRow, error) {
-	return t.rows(agent, limit, t.open)
+	return t.rows(agent, limit, func(issue *ports.Issue) bool {
+		return t.open(issue) && (project == "" || ports.ProjectOf(issue.Key) == project)
+	})
 }
 
 func (t *Tracker) Search(agent, text string, limit int) ([]ports.IssueRow, error) {
@@ -232,7 +283,7 @@ func (t *Tracker) on(agent, key string, held bool, do func(me ports.Member, issu
 		}
 		t.Writes++
 	}
-	return *issue, nil
+	return t.told(me.ID, issue), nil
 }
 
 func (t *Tracker) Issue(agent, key string) (ports.Issue, error) { return t.on(agent, key, false, nil) }
@@ -295,7 +346,8 @@ func void(field string) error {
 func (t *Tracker) Apply(agent, approver string, change ports.Approved) (ports.Issue, error) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	if _, err := t.member("agent", agent); err != nil {
+	me, err := t.member("agent", agent)
+	if err != nil {
 		return ports.Issue{}, err
 	}
 	by, err := t.member("person", approver)
@@ -309,6 +361,18 @@ func (t *Tracker) Apply(agent, approver string, change ports.Approved) (ports.Is
 	if was, applied := t.applied[change.ProposalID]; applied {
 		return ports.Issue{}, &ports.TrackerRefusal{Code: "conflict", Field: "proposal_id",
 			Message: "That proposal has already been applied.", Issue: was[0], ApprovedBy: was[1]}
+	}
+	// Found above whatever the agent opens now; written only where it opens everything.
+	for _, key := range []string{change.Project, change.Issue, change.Blocker} {
+		if key != "" && !t.opens(me.ID, key) {
+			return ports.Issue{}, refuse("not_found", "", "There is no issue "+key+".")
+		}
+	}
+	if to := text(change.Set.AssigneeID); to != "" {
+		at := slices.IndexFunc(t.team(by).Members, func(m ports.Member) bool { return m.ID == to })
+		if at < 0 || !t.team(by).Members[at].MayHold(change.Project+ports.ProjectOf(change.Issue)) {
+			return ports.Issue{}, refuse("invalid", "assignee_id", "They cannot work on issues in this project.")
+		}
 	}
 	var issue *ports.Issue
 	if change.Kind == domain.ProposeCreate {
@@ -362,5 +426,5 @@ func (t *Tracker) Apply(agent, approver string, change ports.Approved) (ports.Is
 	t.applied[change.ProposalID] = [2]string{issue.Key, by.Name}
 	t.Applies++
 	t.Writes++
-	return *issue, nil
+	return t.told(me.ID, issue), nil
 }

@@ -1066,8 +1066,11 @@ given a token: the tracker writes a risky change only when the request carries t
 of a person named as an approver, and checks it itself. A proposal is void once a field it
 touches changes, expires after 72 hours, is decided one at a time, and cannot be rejected
 without a note. A person is shown, and can decide, only proposals in projects they can open;
-any other is answered as one that does not exist. The tracker says which those are, so this
-needs a tracker that has roles and project access. [The threat model](docs/THREAT_MODEL.md)
+any other is answered as one that does not exist. If the agent has since lost its access or
+one of the projects, approving is refused and the proposal can still be rejected; the agent
+itself is then told the proposal's status and nothing else. The tracker says who opens what,
+so this needs a tracker that has roles and project access: with an older one the tools and
+`approvals` answer that the tracker has to be updated. [The threat model](docs/THREAT_MODEL.md)
 has a section for these rules.
 
 | Setting | What it is |
@@ -1089,8 +1092,8 @@ approved and a proposal can still be rejected.
 If the tracker cannot be reached while an approved change is being written, nothing is
 settled. The proposal stays in the list marked `"unfinished": "approval"`, the agent reads
 `applying`, and approving it again finishes it: the tracker writes a proposal id once, so
-a write whose answer was lost is found and not repeated. It cannot be rejected meanwhile,
-because it may have been written. Left unfinished for 72 hours it expires from the list;
+a write whose answer was lost is found and not repeated, also when the agent has lost the
+project since. It cannot be rejected meanwhile, because it may have been written. Left unfinished for 72 hours it expires from the list;
 the issue's history at the tracker then says whether it was written.
 
 This part has no Python twin and is not in the eval suite. Its tests run against an

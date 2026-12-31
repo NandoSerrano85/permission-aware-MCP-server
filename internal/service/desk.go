@@ -101,18 +101,47 @@ func (d *Desk) person(token, workspace string) (ports.Team, error) {
 // makes an issue in, the issue's, and the blocker's. A proposal holds titles and text of
 // those issues, so one that touches any other project is not theirs to see, let alone to
 // decide. The tracker says which projects those are, on every request.
+//
+// A key that is not one names no project, so a proposal that holds one is nobody's to see.
 func opens(team ports.Team, p domain.Proposal) bool {
-	touched := 0
-	for _, project := range []string{p.Project, ports.ProjectOf(p.Issue), ports.ProjectOf(p.Blocker)} {
-		if project == "" {
+	touched := []string{}
+	if p.Project != "" {
+		touched = append(touched, p.Project)
+	}
+	for _, key := range []string{p.Issue, p.Blocker} {
+		if key == "" {
 			continue
 		}
-		if !team.Opens(project) {
+		if _, err := domain.IssueKey(key); err != nil {
 			return false
 		}
-		touched++
+		touched = append(touched, ports.ProjectOf(key))
 	}
-	return touched > 0
+	return len(touched) > 0 && !slices.ContainsFunc(touched, func(project string) bool { return !team.Opens(project) })
+}
+
+// unaltered reports whether a proposal reads as it did when it was made. Its text also
+// decides who may see it, so one that was altered is shown to nobody.
+func unaltered(pending domain.PendingChange) bool {
+	return pending.Change.WorkNote != nil && domain.ProposalFingerprint(*pending.Change.WorkNote) == pending.Fingerprint
+}
+
+// agentOut says why the agent that proposed a change can no longer have it written, or "".
+// Its access is an owner's to change while a proposal waits. It is read from what the person
+// asking is told of the agent, who opens every project the proposal touches.
+func agentOut(team ports.Team, p domain.Proposal) string {
+	at := slices.IndexFunc(team.Members, func(m ports.Member) bool { return m.Kind == "agent" && m.Name == p.AgentName })
+	if at < 0 || team.Members[at].Ended {
+		return p.AgentName + "'s access has ended"
+	}
+	seen := ports.Team{}
+	for _, key := range team.Members[at].Projects {
+		seen.Projects = append(seen.Projects, ports.Project{Key: key})
+	}
+	if !opens(seen, p) {
+		return p.AgentName + " can no longer open every project this is in"
+	}
+	return ""
 }
 
 func approves(team ports.Team) bool { return team.Me.Kind == "person" && team.Me.Approver }
@@ -190,8 +219,8 @@ func (d *Desk) audit(pending domain.PendingChange, who, outcome, note string) er
 	}
 	recorded := "refused"
 	switch outcome {
-	case "approved":
-		recorded = "approved"
+	case "approved", "denied":
+		recorded = outcome
 	case domain.ProposalApplied:
 		recorded = "committed"
 	}
@@ -226,7 +255,7 @@ func (d *Desk) Waiting(token, workspace string) (Inbox, error) {
 		p, is := domain.DecodeProposal(pending.Change.WorkNote)
 		// One they cannot open is passed over whole: not listed, not closed as void, and
 		// not counted.
-		if !is || p.Workspace != team.Workspace.Slug || !opens(team, p) {
+		if !is || p.Workspace != team.Workspace.Slug || !unaltered(pending) || !opens(team, p) {
 			continue
 		}
 		half := ""
@@ -246,8 +275,10 @@ func (d *Desk) Waiting(token, workspace string) (Inbox, error) {
 			continue
 		}
 		if p.Issue != "" && half == "" {
-			// Read as the agent that proposed: the server has no sight of its own.
-			if issue, err := d.Tracker.Issue(p.Agent, p.Issue); err == nil {
+			// Read as the person looking, who can open all of it. Read as the agent, it would
+			// leave out what the agent has lost since, and would count as a request of the
+			// agent's: an agent that stopped would keep its issue while people had this open.
+			if issue, err := d.Tracker.IssueFor(token, workspace, p.Issue); err == nil {
 				if field := moved(p, issue); field != "" {
 					if err := d.close(pending, "tracker", domain.Verdict{Status: domain.ProposalVoid, Note: voidNote(field)}); err != nil {
 						return Inbox{}, err
@@ -301,6 +332,9 @@ func (d *Desk) close(pending domain.PendingChange, who string, verdict domain.Ve
 
 // find is a proposal of this workspace in projects the person can open, whatever its
 // standing. Any other is answered as one that does not exist.
+//
+// Whoever asks for one they cannot open is told nothing, and it is written down: the ids are
+// random, so they had it from somewhere.
 func (d *Desk) find(team ports.Team, id string) (domain.PendingChange, domain.Proposal, error) {
 	var none domain.PendingChange
 	missing := refusal("not_found", "", "No proposal has that id. It may have expired.")
@@ -316,10 +350,13 @@ func (d *Desk) find(team ports.Team, id string) (domain.PendingChange, domain.Pr
 	}
 	p, is := domain.DecodeProposal(pending.Change.WorkNote)
 	if !is || p.Workspace != team.Workspace.Slug || !opens(team, p) {
+		if err := d.audit(*pending, "person:"+team.Me.Name, "denied", "not in a project they can open"); err != nil {
+			return none, domain.Proposal{}, err
+		}
 		return none, domain.Proposal{}, missing
 	}
 	// The stored text is what was proposed, or nothing is decided.
-	if domain.ProposalFingerprint(*pending.Change.WorkNote) != pending.Fingerprint {
+	if !unaltered(*pending) {
 		return none, domain.Proposal{}, refusal("conflict", "", "This proposal was altered after it was made. It cannot be decided.")
 	}
 	return *pending, p, nil
@@ -375,8 +412,13 @@ func (d *Desk) Approve(token, workspace, id string) (domain.Verdict, error) {
 	}
 	who := "person:" + team.Me.Name
 	status, verdict := domain.Standing(pending, d.Clock())
+	finishing := unfinished(pending, toApprove)
 	switch {
 	case status == domain.ProposalWaiting:
+		// What can be seen to fail is not started: a refused approval is spent.
+		if err := canBeWritten(team, p); err != nil {
+			return none, err
+		}
 		claimed, err := d.claim(pending, toApprove+who)
 		if err != nil {
 			return none, err
@@ -384,7 +426,7 @@ func (d *Desk) Approve(token, workspace, id string) (domain.Verdict, error) {
 		if !claimed {
 			return none, decided(domain.PendingChange{}, domain.ProposalApplying, verdict)
 		}
-	case unfinished(pending, toApprove):
+	case finishing:
 		// An approval whose write never finished. Trying it again is safe: the tracker
 		// writes a proposal once, whatever it is sent.
 	default:
@@ -411,12 +453,51 @@ func (d *Desk) Approve(token, workspace, id string) (domain.Verdict, error) {
 		if refused.Issue != "" {
 			verdict.Issue = refused.Issue
 		}
+	case refused.Code == "forbidden":
+		// The approver's own access ended between this server's question and the tracker's.
+		// Nothing was written for them, and that settles nothing for the other approvers.
+		return none, refusal("forbidden", "", "You can no longer approve this. Another approver can still finish it.")
+	case refused.Code == "not_found" && finishing:
+		// It was sent before and its answer was lost. The tracker finds no record of it, and
+		// cannot write it now. That is not proof that nothing was written.
+		return none, refusal("conflict", "", "This was approved before, and the write did not finish. It cannot be "+
+			"finished now: the tracker cannot find what it is about for %s. Give the agent its access back and approve "+
+			"again, or look at the issue's history.", p.AgentName)
 	case refused.Code == "void":
 		verdict = domain.Verdict{Status: domain.ProposalVoid, By: team.Me.Name, Note: refused.Message}
 	default:
-		verdict = domain.Verdict{Status: domain.ProposalFailed, By: team.Me.Name, Note: refused.Message}
+		// The agent reads what is stored, and the tracker's words are to the approver: they
+		// can say what somebody else may no longer open.
+		verdict = domain.Verdict{Status: domain.ProposalFailed, By: team.Me.Name, Note: notWritten}
+		if err := d.audit(pending, who, "refused by the tracker", refused.Message); err != nil {
+			return none, err
+		}
+		settled, err := d.settle(pending, who, verdict)
+		if err == nil && settled.Note == notWritten {
+			settled.Note = refused.Message
+		}
+		return settled, err
 	}
 	return d.settle(pending, who, verdict)
+}
+
+const notWritten = "The tracker refused to write this. Nothing was changed."
+
+// canBeWritten refuses an approval that the tracker would refuse because somebody's access
+// changed while the proposal waited. The proposal stays: it can be rejected, or approved
+// once an owner has given the access back.
+func canBeWritten(team ports.Team, p domain.Proposal) error {
+	if out := agentOut(team, p); out != "" {
+		return refusal("conflict", "", "%s, so it cannot be written. Reject it, or have an owner give the access back first.", out)
+	}
+	if id := p.Set.AssigneeID; id != nil && *id != "" {
+		project := p.Project + ports.ProjectOf(p.Issue) // one of them is empty
+		if !slices.ContainsFunc(team.Members, func(m ports.Member) bool { return m.ID == *id && m.MayHold(project) }) {
+			return refusal("conflict", "", "The person this would hand the issue to can no longer work on it, so it "+
+				"cannot be written. Reject it, or have an owner give them access first.")
+		}
+	}
+	return nil
 }
 
 // Reject closes one proposal, with the note that says why. The note is required: the

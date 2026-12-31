@@ -9,8 +9,16 @@ change what tools return.
 
 - Go server in front of the Zentik tracker: people see and decide only proposals in projects
   they can open, and an agent can propose an issue only for somebody who can work in its
-  project. `get_issue` and the lists say how many blockers the agent cannot open. This needs
-  a tracker with roles and project access.
+  project, not for another agent. `get_issue` and the lists have a new field,
+  `blocked_by_issues_you_cannot_open`: how many unfinished issues in projects the agent
+  cannot open an issue waits on. `check_change` gives an agent that has lost the project
+  `change_id`, `status` and `withheld` alone. This needs a tracker with roles and project
+  access; with an older one every tool and the approval API answer that it has to be updated.
+- Go server in front of the Zentik tracker: people looking at the list of proposals no longer
+  renew the claim of the agent that proposed, so a stopped agent's issue returns to the queue
+  while somebody has the list open.
+- Go server in front of the Zentik tracker: the tracker's reason for refusing an approved
+  change is told to the approver and no longer to the agent.
 - Go server: what is sent to `localhost` over plain HTTP goes to a loopback address or is
   not sent, whatever the name resolves to, and never through a proxy named in the
   environment, however the name is spelled.

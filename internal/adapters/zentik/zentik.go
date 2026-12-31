@@ -149,7 +149,19 @@ func (c *Client) forAgent(method, path string, query url.Values, agent string, b
 func issuePath(key, rest string) string { return "/issues/" + url.PathEscape(key) + rest }
 
 func (c *Client) Team(agent string) (team ports.Team, err error) {
-	return team, c.forAgent(http.MethodGet, "/me", nil, agent, nil, &team)
+	if err = c.forAgent(http.MethodGet, "/me", nil, agent, nil, &team); err == nil {
+		err = current(team)
+	}
+	return team, err
+}
+
+// current refuses to go on with a tracker that does not say who can open what. Every rule
+// about projects here rests on its word, and guessing would blame the agent or the person.
+func current(team ports.Team) error {
+	if team.Missing() {
+		return ports.BackendError("the tracker is older than this server needs: it does not say which projects each member can open. Update the tracker first")
+	}
+	return nil
 }
 
 type rows struct {
@@ -204,11 +216,22 @@ func (c *Client) Apply(agent, approver string, change ports.Approved) (issue por
 	return issue, c.send(http.MethodPost, "/v1/agent/changes", nil, agent, "", approver, wire(change), &issue)
 }
 
+// IssueFor reads one issue as a person, with their own token and not the server's secret.
+func (c *Client) IssueFor(token, workspace, key string) (issue ports.Issue, err error) {
+	if token == "" {
+		return issue, &ports.TrackerRefusal{Code: "unauthenticated", Message: "Sign in first."}
+	}
+	return issue, c.send(http.MethodGet, "/v1/workspaces/"+url.PathEscape(workspace)+issuePath(key, ""), nil, "", token, "", nil, &issue)
+}
+
 func (c *Client) Person(token, workspace string) (team ports.Team, err error) {
 	if token == "" {
 		return team, &ports.TrackerRefusal{Code: "unauthenticated", Message: "Sign in first."}
 	}
-	return team, c.send(http.MethodGet, "/v1/workspaces/"+url.PathEscape(workspace), nil, "", token, "", nil, &team)
+	if err = c.send(http.MethodGet, "/v1/workspaces/"+url.PathEscape(workspace), nil, "", token, "", nil, &team); err == nil {
+		err = current(team)
+	}
+	return team, err
 }
 
 // wire is a change as the tracker reads it: no priority and nobody assigned are null

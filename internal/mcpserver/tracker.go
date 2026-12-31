@@ -83,15 +83,17 @@ func trackerDefinitions() []domain.Object {
 		tool(domain.GetIssue,
 			"Read an issue",
 			"Read one issue by its key, for example CHK-12: description, acceptance criteria,\n"+
-				"blockers, linked pull requests, and what people and agents said on it.",
+				"blockers, linked pull requests, and what people and agents said on it.\n"+
+				"`blocked_by_issues_you_cannot_open` counts unfinished issues it waits on in projects\n"+
+				"you cannot open. While it is not 0, nobody can claim the issue.",
 			oneIssue, read),
 		tool(domain.ClaimIssue,
 			"Take an issue",
 			"Take an issue to work on. It must be one find_ready_issues lists. If several agents\n"+
 				"ask for the same issue at once, one gets it and the others are refused. You hold\n"+
 				"one issue at a time, for 30 minutes. Every call you make that the tracker answers\n"+
-				"starts the 30 minutes again. check_change does not, and neither does a call this\n"+
-				"server refuses before it reaches the tracker, such as one over the rate limit. If\n"+
+				"starts the 30 minutes again. A call this server refuses before it reaches the\n"+
+				"tracker, such as one over the rate limit, does not. If\n"+
 				"the 30 minutes run out, the issue returns to Ready with its comments, and you no\n"+
 				"longer hold it. A person can also take it back at any time.",
 			oneIssue, routine),
@@ -140,7 +142,8 @@ func trackerDefinitions() []domain.Object {
 				"- \"update\": change `description`, `criteria`, `priority` or `assignee` of `issue`.\n"+
 				"- \"add_blocker\" or \"remove_blocker\": `issue` waits, or no longer waits, on `blocker`.\n\n"+
 				"`criteria` is one criterion a line and replaces the list. `priority` is urgent, high,\n"+
-				"medium, low or none. `assignee` is a member's name, or nobody. If a field the\n"+
+				"medium, low or none. `assignee` is the name of a person who can work in the\n"+
+				"issue's project, not an agent, or nobody. If a field the\n"+
 				"proposal touches changes before a person decides, the proposal is void.",
 			`{"properties":{"kind":{"enum":["create","close","update","add_blocker","remove_blocker"],"type":"string"},`+
 				`"reason":{"type":"string"},"issue":OPTIONAL,"project":OPTIONAL,"blocker":OPTIONAL,"title":OPTIONAL,`+
@@ -152,7 +155,8 @@ func trackerDefinitions() []domain.Object {
 			"See how a proposal stands",
 			"See how one of your proposals stands: waiting, being_applied, applied, rejected (with\n"+
 				"the person's note), void (the issue changed first), expired (nobody decided in 72\n"+
-				"hours) or failed (approved, but the tracker refused to write it).",
+				"hours) or failed (approved, but the tracker refused to write it). If you can no longer\n"+
+				"open a project it is about, you are given its status and nothing else.",
 			`{"properties":{"change_id":{"type":"string"}},"required":["change_id"],"type":"object"}`,
 			read),
 	}

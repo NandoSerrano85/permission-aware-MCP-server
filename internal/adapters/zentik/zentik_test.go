@@ -184,3 +184,48 @@ func TestTheSecretAndTheAddressAreCheckedBeforeAnythingIsSent(t *testing.T) {
 		}
 	}
 }
+
+// The names of the fields, as Zentik's tracker sends them. A field read under another name
+// arrives empty, and an empty role or project list must not read as leave to do anything.
+func TestWhatTheTrackerSaysOfAccessIsRead(t *testing.T) {
+	const member = `{"id":"m-1","name":"Ana","kind":"person","role":"owner","approver":true,"projects":["CHK"]}`
+	answer := ""
+	client, _, requests := tracker(t, func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write([]byte(answer)) })
+	answer = `{"workspace":{"slug":"team","name":"Team"},"me":` + member + `,"projects":[{"key":"CHK","name":"Checkout"}],
+		"members":[` + member + `,{"id":"m-2","name":"Gone","kind":"person","role":"member","ended":true,"projects":[]}]}`
+	for what, ask := range map[string]func() (ports.Team, error){
+		"an agent": func() (ports.Team, error) { return client.Team("a-1") },
+		"a person": func() (ports.Team, error) { return client.Person("tok", "team") },
+	} {
+		team, err := ask()
+		if err != nil {
+			t.Fatal(what, err)
+		}
+		if m := team.Members[0]; m.Role != "owner" || !m.MayHold("CHK") || m.MayHold("PAY") || !team.Opens("CHK") || team.Opens("PAY") {
+			t.Errorf("%s reads %+v", what, team)
+		}
+		if m := team.Members[1]; !m.Ended || m.MayHold("CHK") {
+			t.Errorf("%s reads somebody whose access ended as %+v", what, m)
+		}
+	}
+	answer = `{"key":"CHK-1","blocked_by":[],"hidden_blockers":2}`
+	issue, err := client.IssueFor("tok", "team", "CHK-1")
+	if err != nil || issue.HiddenBlockers != 2 {
+		t.Errorf("%+v %v", issue, err)
+	}
+	if got := (*requests)[len(*requests)-1]; got.path != "/v1/workspaces/team/issues/CHK-1" || got.authorization != "Bearer tok" || got.agent != "" {
+		t.Errorf("a person's issue was asked for as %+v", got)
+	}
+	if _, err := client.IssueFor("", "team", "CHK-1"); err == nil {
+		t.Error("an issue was asked for as nobody")
+	}
+	// A tracker from before roles does not say who opens what.
+	answer = `{"workspace":{"slug":"team"},"me":{"id":"m-1","kind":"person"},"projects":[],"members":[{"id":"m-1","name":"Ana","kind":"person","approver":true}]}`
+	var down ports.BackendError
+	if _, err := client.Person("tok", "team"); !errors.As(err, &down) || !strings.Contains(err.Error(), "older than this server needs") {
+		t.Errorf("an older tracker: %v", err)
+	}
+	if _, err := client.Team("a-1"); !errors.As(err, &down) {
+		t.Errorf("an older tracker, for an agent: %v", err)
+	}
+}

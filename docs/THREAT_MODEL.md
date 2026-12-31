@@ -238,15 +238,29 @@ with titles, descriptions and an agent's reason.
 | | Threat | Answer |
 |---|---|---|
 | I | Somebody who opens one project reads titles and text of another in the list of proposals | Each request asks the tracker which projects the person can open. A proposal is listed only if they open every project it touches: the one it makes an issue in, the issue's, and the blocker's. One that is passed over is neither counted nor mentioned (C37) |
-| E | An approver decides a proposal in a project they cannot open, by its id | It is answered as an id that does not exist, in the same words, whether it waits, was decided or is void. The tracker checks the same again when it writes, so this server failing to does not write it (C37; the second check is proven in the tracker's repository) |
+| E | An approver decides a proposal in a project they cannot open, by its id | It is answered as an id that does not exist, in the same words, whether it waits, was decided or is void. Trying is audited, with who tried. For an approval the tracker checks the same again when it writes, so this server failing to does not write it (C37; the second check is `TestAnApproverDecidesOnlyWhereTheyCanLook` in the tracker's repository). A rejection writes nothing at the tracker, so its one check is this server's, made in the same request |
+| E | An approver's access ends in the moment between this server's check and the tracker's | The tracker refuses, and nothing is settled: another approver can still finish it (C37) |
+| I | A stored proposal is altered, so that it passes for one in another project | Its text must match the fingerprint made when it was proposed, and every key in it must be a key; otherwise it is listed to nobody (C37) |
 | I | Text in an issue has an agent propose a link between a hidden issue and an open one, so that somebody who opens only the second reads the hidden title | Such a proposal touches both projects, so only somebody who opens both sees it (C37) |
 | T | Looking at the list closes a proposal as void, in a project the person looking cannot open | It is passed over before it is compared with its issue (C37) |
-| E | An agent proposes in a project it cannot open, or hands an issue to somebody who cannot open it | The tracker answers an agent about its own projects only, so the issue is not found. An assignee is matched only among people who can work in the issue's project (C37) |
+| T | An agent loses a project while its proposals wait. The blockers it no longer reads make one look out of date, or an approval that was written is recorded as failed | An issue is read as the person looking, who opens all of it, never as the agent. Approving what the agent can no longer have written is refused before it counts, so the proposal can still be rejected. An approval that was cut off is finished if the tracker has it on record, and is never settled as failed because the agent lost its access (C37) |
+| I | An agent that lost a project reads what became of its proposals there: a new issue's key, who decided, and the note | It is given the status alone (C37) |
+| I | A refusal tells the agent that somebody else lost a project | The approver reads the tracker's reason; the agent reads one fixed sentence (C37) |
+| D | A stopped agent keeps its issue because people have the list of proposals open | Looking and deciding make no request in the agent's name, so nothing renews its claim. Approving writes in its name and renews nothing at the tracker (C37) |
+| E | An agent proposes in a project it cannot open, or hands an issue to somebody who cannot open it | The tracker answers an agent about its own projects only, so the issue is not found (the tracker's rule: `TestAHiddenProjectAnswersLikeOneThatIsNotThere` in its repository). An assignee is matched here only among people, not agents, in a role this server knows to edit, who open the issue's project (C37) |
+| E | A tracker from before roles is behind this server, and says nothing of who opens what | Its answer is refused and the reason names the tracker; nothing is guessed (C37) |
 
 What remains: whoever could open a project when they looked keeps what they read. A name is
 no secret either: everybody in a workspace is named to everybody else in it. The agent's own
 free text can still repeat, in a proposal about an open project, something the agent read in
 another one it can open. Give an agent the projects its work needs, and no more.
+An agent is told how many unfinished issues in projects it cannot open an issue waits on, so
+it can notice when one of them is finished, and nothing else about it. And one pull request
+belongs to one issue: `submit_for_review` with one that a hidden issue already has is refused
+as already linked, which says that such an issue exists and not which.
+An approval refused by the tracker because the approver's access ended a moment before stays
+an unfinished approval: another approver can finish it and nobody can reject it, until it
+expires.
 
 *Server → tracker.*
 
