@@ -7,8 +7,10 @@ package service
 // low-risk change while an operator has switched automatic approval on.
 
 import (
+	"context"
 	"errors"
 	"fmt"
+	"math"
 	"reflect"
 	"slices"
 	"strings"
@@ -17,6 +19,7 @@ import (
 
 	"github.com/NandoSerrano85/permission-aware-MCP-server/internal/domain"
 	"github.com/NandoSerrano85/permission-aware-MCP-server/internal/ports"
+	"github.com/NandoSerrano85/permission-aware-MCP-server/internal/telemetry"
 )
 
 // AutoApprover is who approved a change the server approved itself. A login name cannot
@@ -167,7 +170,7 @@ func ShowTo(state ports.StateStore, p domain.PendingChange, operator, channel st
 
 // noteDecision keeps the time an approval took, and logs an alert when it tips the
 // operator into rubber-stamping. Automatic approval is not a person and is not measured.
-func noteDecision(state ports.StateStore, p domain.PendingChange, approver, channel string,
+func noteDecision(ctx context.Context, state ports.StateStore, p domain.PendingChange, approver, channel string,
 	now float64, limits domain.Limits) error {
 	if approver == AutoApprover {
 		return nil
@@ -180,6 +183,13 @@ func noteDecision(state ports.StateStore, p domain.PendingChange, approver, chan
 	if err != nil {
 		return err
 	}
+	for _, this := range reviews {
+		if this.ChangeID == p.ChangeID && this.ShownAt != nil {
+			seconds := max(0, now-*this.ShownAt)
+			telemetry.Annotate(ctx, telemetry.Seconds("ticketmcp.decision_seconds", math.Round(seconds*1000)/1000),
+				telemetry.Flag("ticketmcp.decision_quick", seconds < domain.ReadingSeconds(words)))
+		}
+	}
 	lifetime := float64(limits.PendingChangeMinutes * 60)
 	after := domain.Health(reviews, now, lifetime)
 	before := domain.Health(slices.DeleteFunc(slices.Clone(reviews),
@@ -190,20 +200,25 @@ func noteDecision(state ports.StateStore, p domain.PendingChange, approver, chan
 	_, err = state.AppendAudit(now, "operator", approver, "approval-health",
 		domain.HashArguments(domain.Object{{Key: "operator", Value: approver}}), "alert",
 		"possible rubber-stamping: "+after[0].Summary())
+	if err == nil {
+		telemetry.Event(ctx, "ticketmcp rubber-stamp signal", telemetry.Number("ticketmcp.timed", len(after[0].Decisions)))
+	}
 	return err
 }
 
 // RecordApproval records one operator's approval. The token is minted when the last one
 // needed is in. shown is the change as the operator was shown it, or nil: if the stored
 // change differs from it, or no longer matches its own fingerprint, nothing is approved.
-func RecordApproval(state ports.StateStore, changeID, approver string, limits domain.Limits,
+func RecordApproval(ctx context.Context, state ports.StateStore, changeID, approver string, limits domain.Limits,
 	clock Clock, shown *domain.PendingChange, channel string) (Progress, error) {
-	return recordApproval(state, changeID, approver, limits, clock, shown, channel, domain.Random(18))
+	return recordApproval(ctx, state, changeID, approver, limits, clock, shown, channel, domain.Random(18))
 }
 
 // recordApproval is RecordApproval, with the token the change gets if this completes it.
-func recordApproval(state ports.StateStore, changeID, approver string, limits domain.Limits,
-	clock Clock, shown *domain.PendingChange, channel, token string) (Progress, error) {
+func recordApproval(ctx context.Context, state ports.StateStore, changeID, approver string, limits domain.Limits,
+	clock Clock, shown *domain.PendingChange, channel, token string) (_ Progress, err error) {
+	ctx, span := telemetry.Start(ctx, "ticketmcp approve", telemetry.Internal)
+	defer func() { span.Close(err) }()
 	var none Progress
 	pending, err := state.Pending(changeID)
 	if err != nil {
@@ -257,14 +272,23 @@ func recordApproval(state ports.StateStore, changeID, approver string, limits do
 	if !added {
 		return none, ApprovalError("you have already approved this change; it needs a different operator")
 	}
-	if err := noteDecision(state, *pending, approver, channel, now, limits); err != nil {
+	if err := noteDecision(ctx, state, *pending, approver, channel, now, limits); err != nil {
 		return none, err
 	}
 	progress := Progress{Approvers: approvers, Needed: pending.ApprovalsNeeded}
+	// Only for an approval that stands. Who gave it is in the audit log.
+	stands := func(approved bool) {
+		span.Set(telemetry.Text("ticketmcp.change_id", changeID), telemetry.Number("ticketmcp.approvals", len(approvers)),
+			telemetry.Number("ticketmcp.approvals_needed", pending.ApprovalsNeeded),
+			telemetry.Flag("ticketmcp.approved", approved))
+	}
 	where := fmt.Sprintf("%s on %s for '%s'", changeID, pending.TicketNumber, pending.User)
 	if len(approvers) < pending.ApprovalsNeeded {
 		_, err := state.AppendAudit(now, "operator", approver, "approve", arguments, "approval-recorded",
 			fmt.Sprintf("%s: approval %d of %d", where, len(approvers), pending.ApprovalsNeeded))
+		if err == nil {
+			stands(false)
+		}
 		return progress, err
 	}
 	approved, err := state.Approve(changeID, pending.Fingerprint, domain.HashToken(token, pending.Fingerprint),
@@ -289,6 +313,7 @@ func recordApproval(state ports.StateStore, changeID, approver string, limits do
 	if _, err := state.AppendAudit(now, "operator", approver, "approve", arguments, "approved", detail); err != nil {
 		return none, err
 	}
+	stands(true)
 	progress.Token = token
 	return progress, nil
 }
@@ -300,22 +325,22 @@ var ErrUnknownChange = errors.New("no pending change with this id")
 // fingerprint: on the approval page. The operator saw the change some time before
 // approving it. If the stored change is no longer the one they saw, nothing is approved,
 // and the refusal is logged under session, with channel naming where it came from.
-func ApproveAsShown(state ports.StateStore, changeID, approver, fingerprint string, limits domain.Limits,
+func ApproveAsShown(ctx context.Context, state ports.StateStore, changeID, approver, fingerprint string, limits domain.Limits,
 	clock Clock, channel, session string) (Progress, error) {
-	return approveAsShown(state, changeID, approver, fingerprint, limits, clock, channel, session, domain.Random(18))
+	return approveAsShown(ctx, state, changeID, approver, fingerprint, limits, clock, channel, session, domain.Random(18))
 }
 
 // ReleaseAsShown is ApproveAsShown for an approval with no screen to show a token on: on
 // the operator's own device. If it completes the approval, the change is stored with
 // release, which its server alone can compute and which is passed on to nobody. channel is
 // also the session a refusal is logged under.
-func ReleaseAsShown(state ports.StateStore, changeID, approver, fingerprint string, limits domain.Limits,
+func ReleaseAsShown(ctx context.Context, state ports.StateStore, changeID, approver, fingerprint string, limits domain.Limits,
 	clock Clock, channel, release string) error {
-	_, err := approveAsShown(state, changeID, approver, fingerprint, limits, clock, channel, channel, release)
+	_, err := approveAsShown(ctx, state, changeID, approver, fingerprint, limits, clock, channel, channel, release)
 	return err
 }
 
-func approveAsShown(state ports.StateStore, changeID, approver, fingerprint string, limits domain.Limits,
+func approveAsShown(ctx context.Context, state ports.StateStore, changeID, approver, fingerprint string, limits domain.Limits,
 	clock Clock, channel, session, token string) (Progress, error) {
 	pending, err := state.Pending(changeID)
 	if err != nil {
@@ -332,12 +357,12 @@ func approveAsShown(state ports.StateStore, changeID, approver, fingerprint stri
 		}
 		return Progress{}, ApprovalError("this change differs from the one you were shown; nothing was approved")
 	}
-	return recordApproval(state, changeID, approver, limits, clock, pending, channel, token)
+	return recordApproval(ctx, state, changeID, approver, limits, clock, pending, channel, token)
 }
 
 // Approve approves a change one operator is enough for, and returns its one-time token.
-func Approve(state ports.StateStore, changeID, approver string, limits domain.Limits, clock Clock) (string, error) {
-	progress, err := RecordApproval(state, changeID, approver, limits, clock, nil, "terminal")
+func Approve(ctx context.Context, state ports.StateStore, changeID, approver string, limits domain.Limits, clock Clock) (string, error) {
+	progress, err := RecordApproval(ctx, state, changeID, approver, limits, clock, nil, "terminal")
 	if err != nil {
 		return "", err
 	}
@@ -356,7 +381,7 @@ func AutoApprovalOn(state ports.StateStore) (bool, error) {
 }
 
 // autoApprove approves a low-risk change without an operator, while that is switched on.
-func autoApprove(state ports.StateStore, changeID string, limits domain.Limits, clock Clock) (string, error) {
+func autoApprove(ctx context.Context, state ports.StateStore, changeID string, limits domain.Limits, clock Clock) (string, error) {
 	on, err := AutoApprovalOn(state)
 	if err != nil {
 		return "", err
@@ -368,7 +393,7 @@ func autoApprove(state ports.StateStore, changeID string, limits domain.Limits, 
 	if !on || pending == nil || pending.Risk != domain.Low {
 		return "", ApprovalError("only a low-risk change, while automatic approval is on")
 	}
-	return Approve(state, changeID, AutoApprover, limits, clock)
+	return Approve(ctx, state, changeID, AutoApprover, limits, clock)
 }
 
 // SetAutoApproval switches automatic approval of low-risk changes on or off, and logs it.

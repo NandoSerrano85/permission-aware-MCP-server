@@ -16,6 +16,13 @@ change what tools return.
 
 ### Added
 
+- Go server: OpenTelemetry tracing, off by default, with the Python server's setting
+  (`TICKET_MCP_TRACING=otlp` or `console`) and the standard `OTEL_*` variables. The spans
+  have the same names, attributes and events, and hold no argument, ticket text, note,
+  token, user name or error message: `tests/test_go_tracing.py` compares what both servers
+  send for the same requests, and Go tests put marker text everywhere a caller, a ticket or
+  an operator can write. The README lists what differs.
+
 - Go server: `ticket-mcp audit keygen`, `checkpoint` and `export` (JSON lines or OCSF), and
   `audit verify` with `--log`, `--checkpoint` and `--public-key`, with the Python server's
   settings (`TICKET_MCP_AUDIT_SIGNING_KEY`, `TICKET_MCP_AUDIT_LOG_NAME`). The files are the
@@ -85,7 +92,7 @@ change what tools return.
   themselves, with a list of every field an answer may carry.
 
 - Go server: in remote mode it logs a warning each time it starts that names the parts
-  it lacks (Cedar policies and tracing). A setting for one of them still stops it at startup.
+  it lacks (Cedar policies). A setting for one of them still stops it at startup.
 
 - Go server: `TICKET_MCP_BACKEND=jira` and `zendesk`, with the Python server's settings
   (`JIRA_SITE_URL`, `JIRA_EMAIL`, `JIRA_API_TOKEN`, `JIRA_CLOUD_ID`, `JIRA_TRANSITIONS`;

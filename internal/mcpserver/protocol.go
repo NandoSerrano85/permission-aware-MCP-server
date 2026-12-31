@@ -11,13 +11,16 @@ package mcpserver
 // took more code than answering. Its client tests this server.
 
 import (
+	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"slices"
 	"strings"
 	"sync"
 
 	"github.com/NandoSerrano85/permission-aware-MCP-server/internal/domain"
+	"github.com/NandoSerrano85/permission-aware-MCP-server/internal/telemetry"
 )
 
 // The protocol has two eras. Up to 2025 a connection opens with a handshake that settles a
@@ -47,11 +50,12 @@ var handshakeVersions = []string{"2024-11-05", "2025-03-26", "2025-06-18", lates
 // tool calls it starts run beside it.
 type conversation struct {
 	server *Server
+	ctx    context.Context // the trace its requests belong to, unless they say otherwise
 
 	opened   bool   // the first request has come
 	modern   bool   // it carried an envelope
 	accepted bool   // the handshake is done
-	version  string // settled by the handshake
+	version  string // settled by the handshake, or by the era
 
 	subscriptions []*pending
 
@@ -70,7 +74,8 @@ type conversation struct {
 // pending is a request not yet answered.
 type pending struct {
 	id        any
-	cancelled bool // the client no longer wants the answer
+	span      telemetry.Span // a subscription's, which ends with it
+	cancelled bool           // the client no longer wants the answer
 }
 
 // receive handles one line.
@@ -97,53 +102,82 @@ func (c *conversation) requested(m *message) {
 	if !c.opened {
 		c.opened, c.modern = true, m.method != "initialize" && enveloped(params)
 	}
-	c.serve(m, params, c.gate(m, params))
+	if c.modern {
+		c.version = modernVersion
+	}
+	if refused := c.gate(m, params); refused != nil {
+		c.turnAway(m, params, refused)
+		return
+	}
+	c.serve(m, params)
 }
 
-// serve answers a request, with a refusal if there is one.
-func (c *conversation) serve(m *message, params, refused domain.Object) {
-	if refused != nil {
-		if m.method == "tools/call" {
-			name, _ := params.Get("name")
-			arguments, _ := params.Get("arguments")
-			c.server.malformed(name, arguments, refused)
-		}
-		c.send(failure(m.id, refused))
+// turnAway answers a request that is not one of this era. It is given no span of its own:
+// nothing it says of itself can be relied on.
+func (c *conversation) turnAway(m *message, params, refused domain.Object) {
+	c.server.refusedCall(m, params, refused)
+	c.send(failure(m.id, refused))
+}
+
+// refusedCall audits a request answered with a protocol error, if it is a tool call.
+func (s *Server) refusedCall(m *message, params, refused domain.Object) {
+	if m.method == "tools/call" {
+		name, _ := params.Get("name")
+		arguments, _ := params.Get("arguments")
+		s.malformed(name, arguments, refused)
+	}
+}
+
+// serve answers a request of this era, in a span of its own.
+func (c *conversation) serve(m *message, params domain.Object) {
+	ctx, span := c.trace(m, params)
+	server := c.server.in(ctx)
+	if refused := c.admit(m, params); refused != nil {
+		server.refusedCall(m, params, refused)
+		c.refuse(m.id, refused, span)
 		return
 	}
 	switch m.method {
 	case "tools/call":
-		c.callTool(m.id, params)
+		c.callTool(server, span, m.id, params)
 		return
 	case "subscriptions/listen":
-		c.listen(m.id, params)
+		c.listen(span, m.id, params)
 		return
 	}
 	result, refused := c.answer(m.method, params)
 	if refused != nil {
-		c.send(failure(m.id, refused))
+		c.refuse(m.id, refused, span)
 		return
 	}
+	span.End()
 	c.reply(m.id, result)
 }
 
-// gate refuses a request of the wrong era, or that admit refuses.
+// refuse answers a request with a protocol error, and ends its span with the error's code.
+func (c *conversation) refuse(id any, refused domain.Object, span telemetry.Span) {
+	code, _ := refused.Get("code")
+	text := fmt.Sprint(code)
+	span.Set(telemetry.Text("rpc.response.status_code", text))
+	span.Fail(text)
+	span.End()
+	c.send(failure(id, refused))
+}
+
+// gate refuses a request of the wrong era.
 func (c *conversation) gate(m *message, params domain.Object) domain.Object {
-	version := c.version
 	if c.modern {
-		if refused := checkEnvelope(m.method, params); refused != nil {
-			return refused
-		}
-		version = modernVersion
-	} else if m.method != "initialize" && enveloped(params) {
+		return checkEnvelope(m.method, params)
+	}
+	if m.method != "initialize" && enveloped(params) {
 		return fault(codeInvalidRequest, "this connection serves the handshake protocol era; "+
 			"requests carrying the 2026-07-28 envelope are not accepted on it")
 	}
-	return c.admit(m, params, version)
+	return nil
 }
 
 // admit refuses a request of the wrong version, method, shape or moment.
-func (c *conversation) admit(m *message, params domain.Object, version string) domain.Object {
+func (c *conversation) admit(m *message, params domain.Object) domain.Object {
 	// State a server hands out when it needs another round. This one never does, so any that
 	// comes back is made up.
 	if state, _ := params.Get("requestState"); state != nil && carriesState(m.method) {
@@ -151,7 +185,7 @@ func (c *conversation) admit(m *message, params domain.Object, version string) d
 			domain.Object{{Key: "reason", Value: "invalid_request_state"}})
 	}
 	known, ok := methods[m.method]
-	if !ok || version < known.since || (known.until != "" && version > known.until) {
+	if !ok || c.version < known.since || (known.until != "" && c.version > known.until) {
 		return fault(codeMethodNotFound, "Method not found", m.method)
 	}
 	// The shape is checked first even for a method this server does not offer.
@@ -316,7 +350,7 @@ func (c *conversation) cached(result domain.Object, milliseconds int) domain.Obj
 		domain.Field{Key: "cacheScope", Value: "private"})
 }
 
-func (c *conversation) callTool(id any, params domain.Object) {
+func (c *conversation) callTool(server *Server, span telemetry.Span, id any, params domain.Object) {
 	name, _ := params.Get("name")
 	given, _ := params.Get("arguments")
 	tool, _ := name.(string)
@@ -327,12 +361,18 @@ func (c *conversation) callTool(id any, params domain.Object) {
 	select {
 	case c.slots <- struct{}{}:
 	case <-c.broken:
+		span.Fail("cancelled")
+		span.End()
 		return
 	}
 	p := c.begin(id)
 	c.calls.Go(func() {
 		defer func() { <-c.slots }()
-		text, isError := c.server.call(tool, arguments)
+		text, isError := server.call(tool, arguments)
+		if isError {
+			span.Fail("tool_error")
+		}
+		span.End()
 		// A cancelled call has still been made and audited; only its answer is dropped.
 		if c.end(p) {
 			c.reply(id, domain.Object{
@@ -345,12 +385,14 @@ func (c *conversation) callTool(id any, params domain.Object) {
 
 // listen opens a subscription. Nothing this server lists ever changes, so all it sends is
 // the acknowledgement, and the request stays open until it is cancelled.
-func (c *conversation) listen(id any, params domain.Object) {
+func (c *conversation) listen(span telemetry.Span, id any, params domain.Object) {
 	if len(c.subscriptions) >= maxSubscriptions {
-		c.send(failure(id, fault(codeInternal, "Subscription limit reached")))
+		c.refuse(id, fault(codeInternal, "Subscription limit reached"), span)
 		return
 	}
-	c.subscriptions = append(c.subscriptions, c.begin(id))
+	p := c.begin(id)
+	p.span = span
+	c.subscriptions = append(c.subscriptions, p)
 	c.send(acknowledgement(id, params))
 }
 
@@ -381,6 +423,8 @@ func acknowledgement(id any, params domain.Object) domain.Object {
 
 func (c *conversation) notified(m *message) {
 	params, _ := m.params.(domain.Object)
+	_, span := c.trace(m, params)
+	defer span.End()
 	switch m.method {
 	case "notifications/initialized":
 		if !c.modern {
@@ -395,6 +439,7 @@ func (c *conversation) notified(m *message) {
 			if at := slices.Index(c.subscriptions, p); at >= 0 {
 				c.subscriptions = slices.Delete(c.subscriptions, at, at+1)
 				delete(c.running, key(id))
+				p.span.End()
 			}
 		}
 	}
@@ -435,6 +480,7 @@ func (c *conversation) end(p *pending) bool {
 func (c *conversation) finish() error {
 	c.calls.Wait()
 	for _, p := range c.subscriptions {
+		p.span.End()
 		c.send(failure(p.id, fault(codeClosed, "Connection closed")))
 	}
 	c.mu.Lock()

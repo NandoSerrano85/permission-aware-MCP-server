@@ -17,6 +17,7 @@
 package zendesk
 
 import (
+	"context"
 	"encoding/json"
 	"math"
 	"net/http"
@@ -101,7 +102,7 @@ func New(siteURL, oauthToken string, options Options) (*Backend, error) {
 		}).sign
 	}
 	return &Backend{
-		caller: &httpcall.Caller{Base: base, Client: client, Sign: sign, Clock: clock},
+		caller: &httpcall.Caller{System: System, Base: base, Client: client, Sign: sign, Clock: clock},
 		clock:  clock, noSuchGroup: map[int64]struct{}{},
 	}, nil
 }
@@ -254,8 +255,9 @@ func (b *Backend) CheckNote(note string) error {
 	return nil
 }
 
-func (b *Backend) get(path string, query url.Values, missingIsNil bool) (any, error) {
-	return b.caller.JSON(http.MethodGet, path, query, nil, missingIsNil)
+// get reads from path. operation names the call in a trace, which never holds the path.
+func (b *Backend) get(ctx context.Context, operation, path string, query url.Values, missingIsNil bool) (any, error) {
+	return b.caller.JSON(ctx, operation, http.MethodGet, path, query, nil, missingIsNil)
 }
 
 // whole is an id as Zendesk writes one: a whole number, and not text that holds one.
@@ -273,7 +275,7 @@ func whole(value any) (int64, error) {
 
 // groupNames is group id to name, read again when old or when missing is new to it. An id
 // that a fresh read did not explain, such as a deleted group's, is not asked twice.
-func (b *Backend) groupNames(missing *int64) (map[int64]string, error) {
+func (b *Backend) groupNames(ctx context.Context, missing *int64) (map[int64]string, error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if fresh := b.groupsRead != nil && b.clock()-*b.groupsRead < groupSeconds; !fresh {
@@ -291,7 +293,7 @@ func (b *Backend) groupNames(missing *int64) (map[int64]string, error) {
 	}
 	names := map[int64]string{}
 	for number := 1; number <= maxGroupPages; number++ {
-		page, err := b.get("/api/v2/groups", url.Values{
+		page, err := b.get(ctx, "groups", "/api/v2/groups", url.Values{
 			"per_page": {strconv.Itoa(pageSize)}, "page": {strconv.Itoa(number)},
 		}, false)
 		if err != nil {
@@ -324,7 +326,7 @@ func (b *Backend) groupNames(missing *int64) (map[int64]string, error) {
 	return names, nil
 }
 
-func (b *Backend) ticket(row any) (domain.Ticket, error) {
+func (b *Backend) ticket(ctx context.Context, row any) (domain.Ticket, error) {
 	var r httpcall.Reader
 	name := ""
 	if group := r.Get(row, "group_id"); r.Err() == nil && group != nil {
@@ -332,7 +334,7 @@ func (b *Backend) ticket(row any) (domain.Ticket, error) {
 		if err != nil {
 			return domain.Ticket{}, err
 		}
-		names, err := b.groupNames(&id)
+		names, err := b.groupNames(ctx, &id)
 		if err != nil {
 			return domain.Ticket{}, err
 		}
@@ -352,12 +354,12 @@ func (b *Backend) ticket(row any) (domain.Ticket, error) {
 }
 
 // CheckChange refuses nothing: Zendesk takes any of its settable statuses from any other.
-func (b *Backend) CheckChange(domain.Ticket, domain.Change) error { return nil }
+func (b *Backend) CheckChange(context.Context, domain.Ticket, domain.Change) error { return nil }
 
 // DescribeSite says which of the scope file's groups Zendesk does not have. Its states and
 // priorities are fixed, and checked without asking.
 func (b *Backend) DescribeSite(groups []string, _ bool) (domain.Site, error) {
-	names, err := b.groupNames(nil)
+	names, err := b.groupNames(context.Background(), nil)
 	if err != nil {
 		return domain.Site{}, err
 	}
@@ -375,12 +377,12 @@ func (b *Backend) DescribeSite(groups []string, _ bool) (domain.Site, error) {
 }
 
 // SearchTickets asks for tickets of the caller's groups only.
-func (b *Backend) SearchTickets(text string, limit int, groups []string, offset int) ([]domain.Ticket, error) {
+func (b *Backend) SearchTickets(ctx context.Context, text string, limit int, groups []string, offset int) ([]domain.Ticket, error) {
 	words := domain.SearchWords(text)
 	if len(groups) == 0 || words == "" || offset >= maxSearchResults {
 		return []domain.Ticket{}, nil
 	}
-	names, err := b.groupNames(nil)
+	names, err := b.groupNames(ctx, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -405,7 +407,7 @@ func (b *Backend) SearchTickets(text string, limit int, groups []string, offset 
 	first := offset / pageSize
 	var rows []any
 	for number := first + 1; number <= (end+pageSize-1)/pageSize; number++ {
-		page, err := b.get("/api/v2/search", url.Values{
+		page, err := b.get(ctx, "search", "/api/v2/search", url.Values{
 			"query": {query}, "sort_by": {"updated_at"}, "sort_order": {"desc"},
 			"per_page": {strconv.Itoa(pageSize)}, "page": {strconv.Itoa(number)},
 		}, false)
@@ -425,7 +427,7 @@ func (b *Backend) SearchTickets(text string, limit int, groups []string, offset 
 	from, to := offset-first*pageSize, end-first*pageSize
 	tickets := []domain.Ticket{}
 	for _, row := range rows[min(from, len(rows)):min(to, len(rows))] {
-		read, err := b.ticket(row)
+		read, err := b.ticket(ctx, row)
 		if err != nil {
 			return nil, err
 		}
@@ -435,11 +437,11 @@ func (b *Backend) SearchTickets(text string, limit int, groups []string, offset 
 }
 
 // GetTicket returns nil for a ticket that does not exist, or that the account cannot see.
-func (b *Backend) GetTicket(number string) (*domain.Ticket, error) {
+func (b *Backend) GetTicket(ctx context.Context, number string) (*domain.Ticket, error) {
 	if !ticketID.MatchString(number) { // it goes into the path
 		return nil, httpcall.Unexpected
 	}
-	found, err := b.get("/api/v2/tickets/"+number, nil, true)
+	found, err := b.get(ctx, "ticket", "/api/v2/tickets/"+number, nil, true)
 	if err != nil || found == nil {
 		return nil, err
 	}
@@ -447,7 +449,7 @@ func (b *Backend) GetTicket(number string) (*domain.Ticket, error) {
 	if err != nil {
 		return nil, err
 	}
-	read, err := b.ticket(row)
+	read, err := b.ticket(ctx, row)
 	if err != nil {
 		return nil, err
 	}
@@ -455,12 +457,12 @@ func (b *Backend) GetTicket(number string) (*domain.Ticket, error) {
 }
 
 // SearchKnowledge gives the published articles that match, as text.
-func (b *Backend) SearchKnowledge(text string, limit int) ([]domain.Article, error) {
+func (b *Backend) SearchKnowledge(ctx context.Context, text string, limit int) ([]domain.Article, error) {
 	words := domain.SearchWords(text)
 	if words == "" {
 		return []domain.Article{}, nil
 	}
-	page, err := b.get("/api/v2/help_center/articles/search",
+	page, err := b.get(ctx, "knowledge", "/api/v2/help_center/articles/search",
 		url.Values{"query": {words}, "per_page": {strconv.Itoa(limit)}}, false)
 	if err != nil {
 		return nil, err
@@ -485,7 +487,7 @@ func (b *Backend) SearchKnowledge(text string, limit int) ([]domain.Article, err
 var escape = strings.NewReplacer("&", "&amp;", "<", "&lt;", ">", "&gt;", `"`, "&quot;", "'", "&#x27;")
 
 // UpdateTicket writes the note and the status in one request.
-func (b *Backend) UpdateTicket(target domain.Ticket, change domain.Change) (domain.Ticket, error) {
+func (b *Backend) UpdateTicket(ctx context.Context, target domain.Ticket, change domain.Change) (domain.Ticket, error) {
 	body := domain.Object{}.Set("safe_update", true).Set("updated_stamp", target.Version)
 	if change.WorkNote != nil {
 		if err := b.CheckNote(*change.WorkNote); err != nil {
@@ -502,7 +504,7 @@ func (b *Backend) UpdateTicket(target domain.Ticket, change domain.Change) (doma
 	if !ticketID.MatchString(target.SysID) { // it goes into the path
 		return domain.Ticket{}, httpcall.Unexpected
 	}
-	if _, err := b.caller.JSON(http.MethodPut, "/api/v2/tickets/"+target.SysID, nil,
+	if _, err := b.caller.JSON(ctx, "update", http.MethodPut, "/api/v2/tickets/"+target.SysID, nil,
 		domain.Object{}.Set("ticket", body), false); err != nil {
 		return domain.Ticket{}, err
 	}
@@ -513,15 +515,15 @@ func (b *Backend) UpdateTicket(target domain.Ticket, change domain.Change) (doma
 }
 
 // ReadBack reads the ticket afresh, and looks for marker in its newest comments.
-func (b *Backend) ReadBack(target domain.Ticket, marker string) (*domain.AfterWrite, error) {
-	current, err := b.GetTicket(target.Number)
+func (b *Backend) ReadBack(ctx context.Context, target domain.Ticket, marker string) (*domain.AfterWrite, error) {
+	current, err := b.GetTicket(ctx, target.Number)
 	if err != nil || current == nil {
 		return nil, err
 	}
 	if !ticketID.MatchString(current.SysID) { // it goes into the path
 		return nil, httpcall.Unexpected
 	}
-	page, err := b.get("/api/v2/tickets/"+current.SysID+"/comments",
+	page, err := b.get(ctx, "comments", "/api/v2/tickets/"+current.SysID+"/comments",
 		url.Values{"sort_order": {"desc"}, "per_page": {strconv.Itoa(pageSize)}}, false)
 	if err != nil {
 		return nil, err

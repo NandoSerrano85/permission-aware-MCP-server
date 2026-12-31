@@ -807,9 +807,10 @@ person with `SERVICENOW_AUTH=per-user`), Jira Service Management and Zendesk, th
 approval page and the operators' console (`TICKET_MCP_APPROVAL_CLIENT_ID`), approving in
 Slack (the four `SLACK_` and `TICKET_MCP_SLACK_` settings), approving by push (the three
 `TICKET_MCP_CIBA_` settings), several tenants, and the commands `approve`, `mode`,
-`state migrate`, `state add-tenant`, `tools` and `audit`, with signed checkpoints and exports.
+`state migrate`, `state add-tenant`, `tools` and `audit`, with signed checkpoints and
+exports, and OpenTelemetry traces (`TICKET_MCP_TRACING`).
 
-It does not have these yet: Cedar and tracing.
+It does not have these yet: Cedar policies.
 This is on purpose, one part at a time. A setting for a part it lacks stops it at startup
 with an error that names the setting. It never starts and ignores one, because that would
 leave off a protection its operator asked for. A test checks every setting the Python
@@ -859,6 +860,24 @@ verifies what the other wrote (`tests/test_go_checkpoints.py`). It is stricter a
 that no server writes: an export with a time that has no decimal point, or a file that is
 not UTF-8, is refused with its line. `audit keygen` also refuses to write both keys to one
 file.
+
+Its traces work as under [Tracing](#tracing), with nothing to install and the same setting.
+`tests/test_go_tracing.py` sends both servers the same requests over HTTP and stdio, takes a
+change from its preview to its write, and compares what each sends to a stand-in for a
+collector. What a caller chooses freely stays out: a method, a notification or a tool this
+server does not know is recorded as `unknown`, a request's id only when it is a number of up
+to 20 digits or a UUID, and a `tracestate` not at all. What differs:
+
+- When a request ends with a JSON-RPC error, `error.type` is its code.
+- A subscription that the client cancels, or that ends with the session, is not marked
+  failed.
+- Calls to the issue tracker (`TICKET_MCP_BACKEND=tracker`) have no span of their own.
+- An address in `OTEL_EXPORTER_OTLP_ENDPOINT` or `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` that is
+  not `http` or `https`, or that holds a user name or a query, stops the server at startup.
+  Credentials for a collector go in `OTEL_EXPORTER_OTLP_HEADERS`.
+- With `OTEL_SDK_DISABLED=true` tracing stays off, and the log says so.
+- When the server stops it sends the spans it still has, for up to 5 seconds.
+- `console` writes one line of JSON for each span.
 
 Its approval page serves the Python server's own five files, byte for byte, and answers
 the page's calls with the same statuses, headers and JSON: `evals/vectors.json` holds

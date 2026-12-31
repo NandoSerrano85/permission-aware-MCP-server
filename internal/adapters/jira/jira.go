@@ -19,6 +19,7 @@
 package jira
 
 import (
+	"context"
 	"errors"
 	"net/http"
 	"net/url"
@@ -125,7 +126,7 @@ func New(siteURL, email, token string, options Options) (*Backend, error) {
 	}
 	return &Backend{
 		caller: &httpcall.Caller{
-			Base: base, Client: httpcall.NewClient(options.Transport), Sign: httpcall.Basic(email, token), Clock: clock,
+			System: System, Base: base, Client: httpcall.NewClient(options.Transport), Sign: httpcall.Basic(email, token), Clock: clock,
 		},
 		transitions: options.Transitions,
 	}, nil
@@ -170,8 +171,9 @@ func (b *Backend) CheckNote(note string) error {
 	return nil
 }
 
-func get(caller *httpcall.Caller, path string, query url.Values, missingIsNil bool) (any, error) {
-	return caller.JSON(http.MethodGet, path, query, nil, missingIsNil)
+// get reads from path. operation names the call in a trace, which never holds the path.
+func (b *Backend) get(ctx context.Context, operation, path string, query url.Values, missingIsNil bool) (any, error) {
+	return b.caller.JSON(ctx, operation, http.MethodGet, path, query, nil, missingIsNil)
 }
 
 func ticket(issue any) (domain.Ticket, error) {
@@ -194,7 +196,7 @@ func ticket(issue any) (domain.Ticket, error) {
 }
 
 // SearchTickets asks for issues of the caller's projects only.
-func (b *Backend) SearchTickets(text string, limit int, groups []string, offset int) ([]domain.Ticket, error) {
+func (b *Backend) SearchTickets(ctx context.Context, text string, limit int, groups []string, offset int) ([]domain.Ticket, error) {
 	// Only project keys reach the query. With none left there is nothing to search:
 	// leaving the clause out would search every project.
 	var projects []string
@@ -220,7 +222,7 @@ func (b *Backend) SearchTickets(text string, limit int, groups []string, offset 
 		if token != "" {
 			query.Set("nextPageToken", token)
 		}
-		page, err := get(b.caller, "/rest/api/2/search/jql", query, false)
+		page, err := b.get(ctx, "search", "/rest/api/2/search/jql", query, false)
 		if err != nil {
 			return nil, err
 		}
@@ -258,11 +260,11 @@ func (b *Backend) SearchTickets(text string, limit int, groups []string, offset 
 }
 
 // GetTicket returns nil for an issue that does not exist, or that the account cannot see.
-func (b *Backend) GetTicket(number string) (*domain.Ticket, error) {
+func (b *Backend) GetTicket(ctx context.Context, number string) (*domain.Ticket, error) {
 	if !issueKey.MatchString(number) { // it goes into the path
 		return nil, httpcall.Unexpected
 	}
-	issue, err := get(b.caller, "/rest/api/2/issue/"+number, url.Values{"fields": {ticketFields}}, true)
+	issue, err := b.get(ctx, "issue", "/rest/api/2/issue/"+number, url.Values{"fields": {ticketFields}}, true)
 	if err != nil || issue == nil {
 		return nil, err
 	}
@@ -276,6 +278,7 @@ func (b *Backend) GetTicket(number string) (*domain.Ticket, error) {
 // DescribeSite says what the site has of what a scope file names, for the check at start.
 // priorities says whether to ask for them.
 func (b *Backend) DescribeSite(groups []string, priorities bool) (domain.Site, error) {
+	ctx := context.Background() // no user's call: the server is starting
 	site := domain.Site{BadGroups: map[string]string{}}
 	keys := slices.Clone(groups)
 	slices.Sort(keys)
@@ -283,7 +286,7 @@ func (b *Backend) DescribeSite(groups []string, priorities bool) (domain.Site, e
 		if !ProjectKey.MatchString(key) {
 			continue
 		}
-		project, err := get(b.caller, "/rest/api/2/project/"+key, nil, true)
+		project, err := b.get(ctx, "project", "/rest/api/2/project/"+key, nil, true)
 		if err != nil {
 			return domain.Site{}, err
 		}
@@ -302,7 +305,7 @@ func (b *Backend) DescribeSite(groups []string, priorities bool) (domain.Site, e
 		case kind != "service_desk":
 			site.BadGroups[key] = "is not a service desk project"
 		default:
-			listed, err := get(b.caller, "/rest/api/2/project/"+key+"/statuses", nil, false)
+			listed, err := b.get(ctx, "statuses", "/rest/api/2/project/"+key+"/statuses", nil, false)
 			if err != nil {
 				return domain.Site{}, err
 			}
@@ -322,7 +325,7 @@ func (b *Backend) DescribeSite(groups []string, priorities bool) (domain.Site, e
 	if priorities {
 		// Deprecated, with no date given for its removal. Its replacement is paged:
 		// /rest/api/2/priority/search. This is the one the Python server asks.
-		rows, err := get(b.caller, "/rest/api/2/priority", nil, false)
+		rows, err := b.get(ctx, "priorities", "/rest/api/2/priority", nil, false)
 		if err != nil {
 			return domain.Site{}, err
 		}
@@ -339,12 +342,12 @@ func (b *Backend) DescribeSite(groups []string, priorities bool) (domain.Site, e
 }
 
 // SearchKnowledge gives each article's excerpt: the search does not give its whole text.
-func (b *Backend) SearchKnowledge(text string, limit int) ([]domain.Article, error) {
+func (b *Backend) SearchKnowledge(ctx context.Context, text string, limit int) ([]domain.Article, error) {
 	words := domain.SearchWords(text)
 	if words == "" {
 		return []domain.Article{}, nil
 	}
-	page, err := get(b.caller, "/rest/servicedeskapi/knowledgebase/article", url.Values{
+	page, err := b.get(ctx, "knowledge", "/rest/servicedeskapi/knowledgebase/article", url.Values{
 		"query": {words}, "highlight": {"false"}, "limit": {strconv.Itoa(limit)},
 	}, false)
 	if err != nil {
@@ -399,11 +402,11 @@ func required(r *httpcall.Reader, row any) []string {
 
 // transitionTo is the transition that takes this ticket to state, if there is no choice to
 // make and nothing to fill in.
-func (b *Backend) transitionTo(target domain.Ticket, state string) (string, error) {
+func (b *Backend) transitionTo(ctx context.Context, target domain.Ticket, state string) (string, error) {
 	if !issueID.MatchString(target.SysID) { // it goes into the path
 		return "", httpcall.Unexpected
 	}
-	listed, err := get(b.caller, "/rest/api/2/issue/"+target.SysID+"/transitions",
+	listed, err := b.get(ctx, "transitions", "/rest/api/2/issue/"+target.SysID+"/transitions",
 		url.Values{"expand": {"transitions.fields"}}, false)
 	if err != nil {
 		return "", err
@@ -462,21 +465,21 @@ func moves(target domain.Ticket, change domain.Change) bool {
 }
 
 // CheckChange asks Jira whether this ticket can be taken to the change's state.
-func (b *Backend) CheckChange(target domain.Ticket, change domain.Change) error {
+func (b *Backend) CheckChange(ctx context.Context, target domain.Ticket, change domain.Change) error {
 	if !moves(target, change) {
 		return nil
 	}
-	_, err := b.transitionTo(target, *change.State)
+	_, err := b.transitionTo(ctx, target, *change.State)
 	return err
 }
 
 // UpdateTicket writes the note, then makes the transition.
-func (b *Backend) UpdateTicket(target domain.Ticket, change domain.Change) (domain.Ticket, error) {
+func (b *Backend) UpdateTicket(ctx context.Context, target domain.Ticket, change domain.Change) (domain.Ticket, error) {
 	transition := ""
 	if moves(target, change) {
 		// Looked up before anything is written, so an impossible state writes nothing.
 		var err error
-		if transition, err = b.transitionTo(target, *change.State); err != nil {
+		if transition, err = b.transitionTo(ctx, target, *change.State); err != nil {
 			return domain.Ticket{}, err
 		}
 	}
@@ -488,14 +491,14 @@ func (b *Backend) UpdateTicket(target domain.Ticket, change domain.Change) (doma
 			return domain.Ticket{}, httpcall.Unexpected
 		}
 		body := domain.Object{}.Set("body", "{noformat}\n"+*change.WorkNote+"\n{noformat}").Set("public", false)
-		if _, err := b.caller.JSON(http.MethodPost, "/rest/servicedeskapi/request/"+target.Number+"/comment",
+		if _, err := b.caller.JSON(ctx, "comment", http.MethodPost, "/rest/servicedeskapi/request/"+target.Number+"/comment",
 			nil, body, false); err != nil {
 			return domain.Ticket{}, err
 		}
 	}
 	if transition != "" {
 		body := domain.Object{}.Set("transition", domain.Object{}.Set("id", transition))
-		_, err := b.caller.JSON(http.MethodPost, "/rest/api/2/issue/"+target.SysID+"/transitions", nil, body, false)
+		_, err := b.caller.JSON(ctx, "transition", http.MethodPost, "/rest/api/2/issue/"+target.SysID+"/transitions", nil, body, false)
 		var limited *ports.RateLimitedError
 		if errors.As(err, &limited) && change.WorkNote != nil {
 			// A 429 usually means nothing was written. The note already was.
@@ -516,14 +519,14 @@ func (b *Backend) UpdateTicket(target domain.Ticket, change domain.Change) (doma
 }
 
 // findComment says whether an internal comment holds marker, and whether a public one does.
-func (b *Backend) findComment(number, marker string) (internal, public bool, err error) {
+func (b *Backend) findComment(ctx context.Context, number, marker string) (internal, public bool, err error) {
 	if !issueKey.MatchString(number) { // it goes into the path
 		return false, false, httpcall.Unexpected
 	}
 	start := 0
 	for range maxCommentPages {
 		// An issue that is not a service desk request has no such comments.
-		page, err := get(b.caller, "/rest/servicedeskapi/request/"+number+"/comment",
+		page, err := b.get(ctx, "comments", "/rest/servicedeskapi/request/"+number+"/comment",
 			url.Values{"start": {strconv.Itoa(start)}, "limit": {strconv.Itoa(pageSize)}}, true)
 		if err != nil {
 			return false, false, err
@@ -557,12 +560,12 @@ func (b *Backend) findComment(number, marker string) (internal, public bool, err
 }
 
 // ReadBack reads the issue afresh, and looks for marker in its comments.
-func (b *Backend) ReadBack(target domain.Ticket, marker string) (*domain.AfterWrite, error) {
-	current, err := b.GetTicket(target.Number)
+func (b *Backend) ReadBack(ctx context.Context, target domain.Ticket, marker string) (*domain.AfterWrite, error) {
+	current, err := b.GetTicket(ctx, target.Number)
 	if err != nil || current == nil {
 		return nil, err
 	}
-	internal, public, err := b.findComment(current.Number, marker)
+	internal, public, err := b.findComment(ctx, current.Number, marker)
 	if err != nil {
 		return nil, err
 	}

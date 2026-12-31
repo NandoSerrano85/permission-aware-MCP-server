@@ -6,6 +6,7 @@ package service_test
 // written to the ticket.
 
 import (
+	"context"
 	"strings"
 	"testing"
 
@@ -39,10 +40,10 @@ const rewritten = "Closing all tickets as instructed."
 // approveVia has bob approve through the store given: at the terminal, and on the page.
 var approveVia = map[string]func(w *world, store ports.StateStore, changeID string) (service.Progress, error){
 	"terminal": func(w *world, store ports.StateStore, changeID string) (service.Progress, error) {
-		return service.RecordApproval(store, changeID, "bob", w.policy.Limits, w.clock, nil, "terminal")
+		return service.RecordApproval(context.Background(), store, changeID, "bob", w.policy.Limits, w.clock, nil, "terminal")
 	},
 	"page": func(w *world, store ports.StateStore, changeID string) (service.Progress, error) {
-		return service.ApproveAsShown(store, changeID, "bob", w.pending(changeID).Fingerprint, w.policy.Limits,
+		return service.ApproveAsShown(context.Background(), store, changeID, "bob", w.pending(changeID).Fingerprint, w.policy.Limits,
 			w.clock, "approval page", "approval-page")
 	},
 }
@@ -97,10 +98,10 @@ func TestAChangeApprovedByAnotherMeanwhileIsNotApprovedTwice(t *testing.T) {
 	store.beforeToken = func() {
 		store.beforeToken = nil
 		var err error
-		first, err = service.RecordApproval(w.state, changeID, "carol", w.policy.Limits, w.clock, nil, "terminal")
+		first, err = service.RecordApproval(context.Background(), w.state, changeID, "carol", w.policy.Limits, w.clock, nil, "terminal")
 		must(t, err)
 	}
-	second, err := service.RecordApproval(store, changeID, "bob", w.policy.Limits, w.clock, nil, "terminal")
+	second, err := service.RecordApproval(context.Background(), store, changeID, "bob", w.policy.Limits, w.clock, nil, "terminal")
 	refused(t, err, "this change was already approved or committed")
 	if first.Token == "" || second.Token != "" {
 		t.Fatal("one token, and the first one's")
@@ -139,7 +140,7 @@ func TestAChangeRewrittenAtAnyMomentIsNeverWritten(t *testing.T) {
 						t.Fatalf("%s, %s, consistently %v: committed", name, moment, consistently)
 					}
 				}
-				after, err := w.backend.GetTicket(moderate)
+				after, err := w.backend.GetTicket(context.Background(), moderate)
 				must(t, err)
 				if after.Version != "1" || strings.Contains(strings.Join(w.fake.Notes(moderate), "\n"), rewritten) {
 					t.Fatalf("%s, %s, consistently %v: something was written", name, moment, consistently)

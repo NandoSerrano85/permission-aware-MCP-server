@@ -6,6 +6,7 @@ package remote_test
 // stand-in that records what it is sent: no test here reaches the network.
 
 import (
+	"context"
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/hex"
@@ -494,7 +495,7 @@ func TestASlackOutageCostsThePreviewNothing(t *testing.T) {
 		equal(t, len(r.side.posted()), 1)
 		contains(t, r.logs.String(), "change not posted to Slack", "change="+change)
 		// The page and the terminal still approve it.
-		if _, err := service.Approve(r.state, change, "carol", r.policy.Limits, now); err != nil {
+		if _, err := service.Approve(context.Background(), r.state, change, "carol", r.policy.Limits, now); err != nil {
 			t.Errorf("%s: %v", name, err)
 		}
 	}

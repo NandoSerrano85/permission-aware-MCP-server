@@ -7,6 +7,7 @@
 package mcpserver
 
 import (
+	"context"
 	"errors"
 	"log/slog"
 	"slices"
@@ -16,8 +17,8 @@ import (
 	"github.com/NandoSerrano85/permission-aware-MCP-server/internal/service"
 )
 
-// Version is the server's version, the same as the Python server's.
-const Version = "0.3.0"
+// Version is the server's version.
+const Version = domain.Version
 
 // The list depends on the user, so a shared cache must not keep it. Scopes are read once
 // at startup, so it cannot change while the server runs.
@@ -28,6 +29,13 @@ type Server struct {
 	Service    *service.Service
 	Log        *slog.Logger
 	MaxMessage int // in bytes; DefaultMaxMessage when it is 0
+}
+
+// in is the same server for one request, in the trace of ctx.
+func (s *Server) in(ctx context.Context) *Server {
+	same := *s
+	same.Service = s.Service.In(ctx)
+	return &same
 }
 
 // call runs one tool and returns the text of the result and whether it is an error.

@@ -2,6 +2,7 @@
 package ports
 
 import (
+	"context"
 	"fmt"
 	"math"
 
@@ -31,7 +32,9 @@ type HalfWrittenError struct {
 
 func (e *HalfWrittenError) Error() string { return e.Message }
 
-// TicketBackend is a ticketing system. Its methods return the errors above on failure.
+// TicketBackend is a ticketing system. Its methods return the errors above on failure. The
+// context given to those that make requests says which trace they belong to; a request that
+// has begun is not cut short when it ends.
 type TicketBackend interface {
 	// TicketNumber is a ticket number as this system writes it. It goes into a request's
 	// path or query, so anything else is a domain.InvalidInput.
@@ -40,18 +43,18 @@ type TicketBackend interface {
 	CheckNote(note string) error
 	// CheckChange refuses a change this ticket cannot take as it stands, before anyone is
 	// asked to approve it. It writes nothing.
-	CheckChange(ticket domain.Ticket, change domain.Change) error
+	CheckChange(ctx context.Context, ticket domain.Ticket, change domain.Change) error
 	// SearchTickets returns at most limit matches, all from groups, skipping the first
 	// offset. The group filter must apply before the limit and the offset, and the order
 	// must be the same from one call to the next.
-	SearchTickets(text string, limit int, groups []string, offset int) ([]domain.Ticket, error)
+	SearchTickets(ctx context.Context, text string, limit int, groups []string, offset int) ([]domain.Ticket, error)
 	// GetTicket returns nil for a ticket that does not exist.
-	GetTicket(number string) (*domain.Ticket, error)
-	SearchKnowledge(text string, limit int) ([]domain.Article, error)
-	UpdateTicket(ticket domain.Ticket, change domain.Change) (domain.Ticket, error)
+	GetTicket(ctx context.Context, number string) (*domain.Ticket, error)
+	SearchKnowledge(ctx context.Context, text string, limit int) ([]domain.Article, error)
+	UpdateTicket(ctx context.Context, ticket domain.Ticket, change domain.Change) (domain.Ticket, error)
 	// ReadBack reads the ticket afresh and says whether a work note holds marker; nil if
 	// the ticket no longer exists. It must not trust what the write itself returned.
-	ReadBack(ticket domain.Ticket, marker string) (*domain.AfterWrite, error)
+	ReadBack(ctx context.Context, ticket domain.Ticket, marker string) (*domain.AfterWrite, error)
 }
 
 // RateKey is one rate limit counted on a call.
@@ -70,7 +73,7 @@ type OutcomeCount struct {
 // ApprovalNotifier tells operators that a change awaits their approval: in Slack. It
 // returns at once and fails quietly: a preview never waits for it and never fails by it.
 type ApprovalNotifier interface {
-	AwaitingApproval(pending domain.PendingChange)
+	AwaitingApproval(ctx context.Context, pending domain.PendingChange)
 }
 
 // PushApprover asks operators on their own devices, through the identity provider. A change

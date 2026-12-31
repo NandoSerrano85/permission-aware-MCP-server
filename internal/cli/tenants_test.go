@@ -162,6 +162,8 @@ var serverWide = map[string]string{
 	"TICKET_MCP_USER": "of serve over stdio, for one user", "TICKET_MCP_STATE": "a file, and never a tenant's",
 	"TICKET_MCP_STATE_URL": "one database, which keeps them apart", "TICKET_MCP_STATE_OWNER_URL": "the same",
 	"TICKET_MCP_STATE_SCHEMA": "the same", "TICKET_MCP_TRACING": "one process, one tracer",
+	"OTEL_SERVICE_NAME": "of the tracer", "OTEL_SDK_DISABLED": "the same",
+	"OTEL_EXPORTER_OTLP_ENDPOINT": "the same", "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT": "the same",
 	"TICKET_MCP_MAX_MESSAGE_BYTES": "a limit of the process", "TICKET_MCP_TRACKER_URL": "a tracker server has no tenants",
 	checkpoints.KeySetting:      "a file of whoever signs, not a tenant's",
 	"TICKET_MCP_TRACKER_SECRET": "the same", "TICKET_MCP_TRACKER_SECRET_FILE": "the same",

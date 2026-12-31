@@ -10,6 +10,7 @@ package slack
 
 import (
 	"bytes"
+	"context"
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/hex"
@@ -27,6 +28,7 @@ import (
 	"github.com/NandoSerrano85/permission-aware-MCP-server/internal/adapters/httpcall"
 	"github.com/NandoSerrano85/permission-aware-MCP-server/internal/domain"
 	"github.com/NandoSerrano85/permission-aware-MCP-server/internal/service"
+	"github.com/NandoSerrano85/permission-aware-MCP-server/internal/telemetry"
 )
 
 const (
@@ -106,7 +108,7 @@ func section(text string) domain.Object {
 	return domain.Object{{Key: "type", Value: "section"}, {Key: "text", Value: plain(text)}}
 }
 
-func context(text string) domain.Object {
+func contextBlock(text string) domain.Object {
 	return domain.Object{{Key: "type", Value: "context"}, {Key: "elements", Value: []any{plain(text)}}}
 }
 
@@ -183,7 +185,7 @@ func ChangeMessage(p domain.PendingChange, approvers []string, done string) doma
 		blocks = append(blocks, section(piece))
 	}
 	if done != "" {
-		blocks = append(blocks, context(done))
+		blocks = append(blocks, contextBlock(done))
 		return message()
 	}
 	button := domain.Object{
@@ -202,7 +204,7 @@ func ChangeMessage(p domain.PendingChange, approvers []string, done string) doma
 	}
 	blocks = append(blocks,
 		domain.Object{{Key: "type", Value: "actions"}, {Key: "elements", Value: []any{button}}},
-		context("The one-time token goes only to the operator whose approval completes "+
+		contextBlock("The one-time token goes only to the operator whose approval completes "+
 			"the change, in a message only they can see."))
 	return message()
 }
@@ -246,20 +248,36 @@ func (c *Client) send(address string, body domain.Object, token, reaching string
 	return response.StatusCode, answer, nil
 }
 
+const (
+	statusCode = "http.response.status_code"
+	spanError  = "SlackError" // how a call that could not be made is marked in a trace
+)
+
+// begin begins the span of a call to Slack, which names the call and not its address.
+func begin(ctx context.Context, name string) telemetry.Span {
+	_, span := telemetry.Start(ctx, name, telemetry.Client, telemetry.Text("http.request.method", http.MethodPost))
+	return span
+}
+
 // Post posts a message to a channel. Its error is an Error.
-func (c *Client) Post(channel string, message domain.Object) error {
+func (c *Client) Post(ctx context.Context, channel string, message domain.Object) error {
+	span := begin(ctx, "Slack chat.postMessage")
+	defer span.End()
 	body := append(domain.Object{{Key: "channel", Value: channel}, {Key: "unfurl_links", Value: false}}, message...)
 	status, answer, err := c.send(apiURL, body, c.token, "could not post to Slack")
 	if err != nil {
+		span.Fail(spanError)
 		return err
 	}
-	if len(answer) > longestAnswer {
+	var said any
+	if len(answer) <= longestAnswer {
+		said, err = domain.Decode(answer)
+	}
+	if err != nil || len(answer) > longestAnswer {
+		span.Fail(spanError)
 		return Error("could not post to Slack: JSONDecodeError")
 	}
-	said, err := domain.Decode(answer)
-	if err != nil {
-		return Error("could not post to Slack: JSONDecodeError")
-	}
+	span.Set(telemetry.Number(statusCode, status))
 	fields, _ := said.(domain.Object)
 	ok, _ := fields.Get("ok")
 	if status == http.StatusOK && httpcall.Truthy(ok) {
@@ -306,15 +324,19 @@ func slacksOwn(address string) (string, bool) {
 // Respond answers a button press through the URL Slack gave with it. Only a Slack response
 // URL is called, whatever the request said, and the bot token is not sent with it. Its
 // error is an Error.
-func (c *Client) Respond(responseURL string, message domain.Object) error {
+func (c *Client) Respond(ctx context.Context, responseURL string, message domain.Object) error {
 	address, isSlacks := slacksOwn(responseURL)
 	if !isSlacks {
 		return Error("the response URL is not Slack's")
 	}
+	span := begin(ctx, "Slack response_url")
+	defer span.End()
 	status, _, err := c.send(address, message, "", "could not answer in Slack")
 	if err != nil {
+		span.Fail(spanError)
 		return err
 	}
+	span.Set(telemetry.Number(statusCode, status))
 	if status != http.StatusOK {
 		return Error("Slack refused the answer: " + strconv.Itoa(status))
 	}
@@ -341,7 +363,7 @@ func NewNotifier(client *Client, channel string, log *slog.Logger) *Notifier {
 }
 
 // AwaitingApproval posts the change, and returns before it is posted.
-func (n *Notifier) AwaitingApproval(pending domain.PendingChange) {
+func (n *Notifier) AwaitingApproval(ctx context.Context, pending domain.PendingChange) {
 	n.posting.Add(1)
 	go func() {
 		defer n.posting.Done()
@@ -350,7 +372,7 @@ func (n *Notifier) AwaitingApproval(pending domain.PendingChange) {
 				n.log.Error("could not make the Slack message for a change", "change", pending.ChangeID)
 			}
 		}()
-		if err := n.client.Post(n.channel, ChangeMessage(pending, nil, "")); err != nil {
+		if err := n.client.Post(ctx, n.channel, ChangeMessage(pending, nil, "")); err != nil {
 			n.log.Warn("change not posted to Slack", "change", pending.ChangeID, "reason", err)
 		}
 	}()

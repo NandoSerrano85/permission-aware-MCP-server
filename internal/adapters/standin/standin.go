@@ -4,6 +4,7 @@
 package standin
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"io"
@@ -239,21 +240,21 @@ func made(backend Backend, c Call) (any, error) {
 	case "check_note":
 		return nil, backend.CheckNote(a.Note)
 	case "search_tickets":
-		return backend.SearchTickets(a.Text, a.Limit, a.Groups, a.Offset)
+		return backend.SearchTickets(context.Background(), a.Text, a.Limit, a.Groups, a.Offset)
 	case "get_ticket":
-		found, err := backend.GetTicket(a.Number)
+		found, err := backend.GetTicket(context.Background(), a.Number)
 		if found == nil {
 			return nil, err
 		}
 		return found, err
 	case "search_knowledge":
-		return backend.SearchKnowledge(a.Text, a.Limit)
+		return backend.SearchKnowledge(context.Background(), a.Text, a.Limit)
 	case "check_change":
-		return nil, backend.CheckChange(a.Ticket, change)
+		return nil, backend.CheckChange(context.Background(), a.Ticket, change)
 	case "update_ticket":
-		return backend.UpdateTicket(a.Ticket, change)
+		return backend.UpdateTicket(context.Background(), a.Ticket, change)
 	case "read_back":
-		after, err := backend.ReadBack(a.Ticket, a.Marker)
+		after, err := backend.ReadBack(context.Background(), a.Ticket, a.Marker)
 		if after == nil {
 			return nil, err
 		}

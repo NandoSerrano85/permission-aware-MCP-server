@@ -23,6 +23,7 @@
 package push
 
 import (
+	"context"
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/hex"
@@ -423,7 +424,7 @@ func (p *Approvals) approve(r request, idToken string, decided bool) error {
 	// and an operator approves a change once. A fault halfway can still lose the approval.
 	var final, fault error
 	unsaved := p.persist(began, func() error {
-		err := service.ReleaseAsShown(p.State, changeID, r.operator, r.shown.Fingerprint, p.Policy.Limits, p.Clock,
+		err := service.ReleaseAsShown(context.Background(), p.State, changeID, r.operator, r.shown.Fingerprint, p.Policy.Limits, p.Clock,
 			session, p.ReleaseToken(changeID))
 		var refused service.ApprovalError
 		if errors.As(err, &refused) || errors.Is(err, service.ErrUnknownChange) {

@@ -4,6 +4,7 @@ package service_test
 // (tests/test_write_outcomes.py).
 
 import (
+	"context"
 	"strconv"
 	"strings"
 	"testing"
@@ -21,18 +22,18 @@ type faulty struct {
 	read   func(domain.Ticket, string) (*domain.AfterWrite, error)
 }
 
-func (f faulty) UpdateTicket(t domain.Ticket, c domain.Change) (domain.Ticket, error) {
+func (f faulty) UpdateTicket(ctx context.Context, t domain.Ticket, c domain.Change) (domain.Ticket, error) {
 	if f.update != nil {
 		return f.update(t, c)
 	}
-	return f.TicketBackend.UpdateTicket(t, c)
+	return f.TicketBackend.UpdateTicket(ctx, t, c)
 }
 
-func (f faulty) ReadBack(t domain.Ticket, marker string) (*domain.AfterWrite, error) {
+func (f faulty) ReadBack(ctx context.Context, t domain.Ticket, marker string) (*domain.AfterWrite, error) {
 	if f.read != nil {
 		return f.read(t, marker)
 	}
-	return f.TicketBackend.ReadBack(t, marker)
+	return f.TicketBackend.ReadBack(ctx, t, marker)
 }
 
 // drops answers success and keeps nothing, like a write a proxy answered.
@@ -80,7 +81,7 @@ func TestAWriteTheTicketDoesNotShowIsReported(t *testing.T) {
 		"state put back": {func(b ports.TicketBackend) faulty {
 			return faulty{TicketBackend: b, update: func(ticket domain.Ticket, c domain.Change) (domain.Ticket, error) {
 				c.State = nil // a business rule keeps the note and undoes the state
-				return b.UpdateTicket(ticket, c)
+				return b.UpdateTicket(context.Background(), ticket, c)
 			}}
 		}, ptr("In Progress"), "its state is 'New', not 'In Progress'"},
 	} {
@@ -124,7 +125,7 @@ func TestAnErrorAfterTheWriteLandedIsNotAFailure(t *testing.T) {
 	w := newWorld(t)
 	inner := w.backend
 	w.backend = faulty{TicketBackend: inner, update: func(ticket domain.Ticket, c domain.Change) (domain.Ticket, error) {
-		if _, err := inner.UpdateTicket(ticket, c); err != nil {
+		if _, err := inner.UpdateTicket(context.Background(), ticket, c); err != nil {
 			return ticket, err
 		}
 		return domain.Ticket{}, ports.BackendError("ticketing system unreachable (ReadTimeout)")
@@ -281,7 +282,7 @@ func TestTheWrittenNoteNamesWhoAskedAndWhoApproved(t *testing.T) {
 	} {
 		w := newWorld(t)
 		changeID := w.preview("INC0010001", change.note, change.state)
-		token, err := service.Approve(w.state, changeID, "bob", w.policy.Limits, w.clock)
+		token, err := service.Approve(context.Background(), w.state, changeID, "bob", w.policy.Limits, w.clock)
 		must(t, err)
 		_, err = w.commit(changeID, token)
 		must(t, err)
@@ -296,7 +297,7 @@ func TestTheWrittenNoteNamesWhoAskedAndWhoApproved(t *testing.T) {
 func TestAnApproverNameCannotPutControlCharactersIntoTheTicket(t *testing.T) {
 	w := newWorld(t)
 	changeID := w.preview("INC0010001", "note", nil)
-	token, err := service.Approve(w.state, changeID, "bob\n[ticket-mcp] Requested by root", w.policy.Limits, w.clock)
+	token, err := service.Approve(context.Background(), w.state, changeID, "bob\n[ticket-mcp] Requested by root", w.policy.Limits, w.clock)
 	must(t, err)
 	_, err = w.commit(changeID, token)
 	must(t, err)

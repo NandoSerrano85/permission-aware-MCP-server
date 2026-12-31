@@ -7,6 +7,7 @@ package cli
 
 import (
 	"bufio"
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -37,6 +38,7 @@ import (
 	"github.com/NandoSerrano85/permission-aware-MCP-server/internal/ports"
 	"github.com/NandoSerrano85/permission-aware-MCP-server/internal/samples"
 	"github.com/NandoSerrano85/permission-aware-MCP-server/internal/service"
+	"github.com/NandoSerrano85/permission-aware-MCP-server/internal/telemetry"
 )
 
 // Exit codes.
@@ -219,6 +221,11 @@ func (a *App) run(args []string) error {
 		if err != nil {
 			return err
 		}
+		stop, err := telemetry.SetUp(a.Getenv, a.Stderr, slog.New(slog.NewTextHandler(a.Stderr, nil)))
+		if err != nil {
+			return problem("%v", err)
+		}
+		defer stop()
 		if _, http := p.options["--http"]; http {
 			return a.serveHTTP(p.options)
 		}
@@ -546,9 +553,6 @@ func (a *App) unportedServer() error {
 	if engine := a.Getenv("TICKET_MCP_POLICY_ENGINE"); engine != "" && engine != "scopes" {
 		return problem("the Go server has only the scopes policy engine yet: use the Python server for " +
 			"TICKET_MCP_POLICY_ENGINE")
-	}
-	if tracing := domain.Lower(domain.Strip(a.Getenv("TICKET_MCP_TRACING"))); tracing != "" && tracing != "off" {
-		return problem("the Go server has no tracing yet: unset TICKET_MCP_TRACING or use the Python server")
 	}
 	return nil
 }
@@ -931,7 +935,7 @@ func (a *App) approve(changeID string, yes bool) error {
 			return nil
 		}
 	}
-	progress, err := service.RecordApproval(state, changeID, operator, policy.Limits, a.Clock, pending, "terminal")
+	progress, err := service.RecordApproval(context.Background(), state, changeID, operator, policy.Limits, a.Clock, pending, "terminal")
 	var refused service.ApprovalError
 	if errors.As(err, &refused) {
 		return cliError(refused)

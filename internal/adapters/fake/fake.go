@@ -4,6 +4,7 @@
 package fake
 
 import (
+	"context"
 	"encoding/json"
 	"slices"
 	"strconv"
@@ -60,10 +61,10 @@ func (b *Backend) TicketNumber(text string) (string, error) { return domain.Tick
 func (b *Backend) CheckNote(string) error { return nil }
 
 // CheckChange accepts any change.
-func (b *Backend) CheckChange(domain.Ticket, domain.Change) error { return nil }
+func (b *Backend) CheckChange(context.Context, domain.Ticket, domain.Change) error { return nil }
 
 // SearchTickets matches on the short description, within groups.
-func (b *Backend) SearchTickets(text string, limit int, groups []string, offset int) ([]domain.Ticket, error) {
+func (b *Backend) SearchTickets(_ context.Context, text string, limit int, groups []string, offset int) ([]domain.Ticket, error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if err := b.check(); err != nil {
@@ -85,7 +86,7 @@ func (b *Backend) SearchTickets(text string, limit int, groups []string, offset 
 }
 
 // GetTicket returns the ticket with this number, or nil.
-func (b *Backend) GetTicket(number string) (*domain.Ticket, error) {
+func (b *Backend) GetTicket(_ context.Context, number string) (*domain.Ticket, error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if err := b.check(); err != nil {
@@ -99,7 +100,7 @@ func (b *Backend) GetTicket(number string) (*domain.Ticket, error) {
 }
 
 // SearchKnowledge matches articles by title.
-func (b *Backend) SearchKnowledge(text string, limit int) ([]domain.Article, error) {
+func (b *Backend) SearchKnowledge(_ context.Context, text string, limit int) ([]domain.Article, error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if err := b.check(); err != nil {
@@ -116,7 +117,7 @@ func (b *Backend) SearchKnowledge(text string, limit int) ([]domain.Article, err
 }
 
 // UpdateTicket adds the note, sets the state and moves the version on.
-func (b *Backend) UpdateTicket(ticket domain.Ticket, change domain.Change) (domain.Ticket, error) {
+func (b *Backend) UpdateTicket(_ context.Context, ticket domain.Ticket, change domain.Change) (domain.Ticket, error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if err := b.check(); err != nil {
@@ -149,7 +150,7 @@ func bump(ticket *domain.Ticket) error {
 }
 
 // ReadBack reads the ticket again and looks for marker in its notes.
-func (b *Backend) ReadBack(ticket domain.Ticket, marker string) (*domain.AfterWrite, error) {
+func (b *Backend) ReadBack(_ context.Context, ticket domain.Ticket, marker string) (*domain.AfterWrite, error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if err := b.check(); err != nil {

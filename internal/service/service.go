@@ -9,6 +9,7 @@ package service
 
 import (
 	"cmp"
+	"context"
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
@@ -21,6 +22,7 @@ import (
 
 	"github.com/NandoSerrano85/permission-aware-MCP-server/internal/domain"
 	"github.com/NandoSerrano85/permission-aware-MCP-server/internal/ports"
+	"github.com/NandoSerrano85/permission-aware-MCP-server/internal/telemetry"
 )
 
 const (
@@ -79,7 +81,17 @@ type Config struct {
 }
 
 // Service is scoped reads and approved writes for one user in one server session.
-type Service struct{ Config }
+type Service struct {
+	Config
+	ctx context.Context // the trace that what it does belongs to, and nothing more
+}
+
+// In is the same service, for one call in the trace of ctx. It is a copy: the calls of one
+// user run side by side. A call that has begun is carried through and audited whatever
+// becomes of ctx, so it does not end with it.
+func (s *Service) In(ctx context.Context) *Service {
+	return &Service{s.Config, context.WithoutCancel(ctx)}
+}
 
 // New makes a Service.
 func New(config Config) *Service {
@@ -91,15 +103,22 @@ func New(config Config) *Service {
 	if config.Account == "" {
 		config.Account = "shared"
 	}
-	return &Service{config}
+	return &Service{config, context.Background()}
 }
 
 // --- shared plumbing --------------------------------------------------------------
 
 func (s *Service) audit(tool string, arguments domain.Object, outcome, detail string) error {
-	_, err := s.State.AppendAudit(s.Clock(), s.Session, s.User, tool,
+	entry, err := s.State.AppendAudit(s.Clock(), s.Session, s.User, tool,
 		domain.HashArguments(arguments), outcome, detail)
-	return err
+	if err != nil {
+		return err
+	}
+	// Which entry to read, and not what it says of whom.
+	result := telemetry.Text("ticketmcp.outcome", outcome)
+	telemetry.Annotate(s.ctx, telemetry.Text("ticketmcp.session", s.Session), result)
+	telemetry.Event(s.ctx, "ticketmcp.audit", telemetry.Number("ticketmcp.audit.seq", entry.Seq), result)
+	return nil
 }
 
 // deny audits a refusal and returns it. If the audit log cannot be written, that error is
@@ -202,8 +221,9 @@ func (s *Service) holdKey() string { return "account:" + s.Account }
 // hold holds this account for as long as the ticketing system asked, and returns seconds.
 func (s *Service) hold(retryAfter float64) (int, error) {
 	wait := min(max(retryAfter, 1.0), maxHold)
-	err := s.State.Hold(s.holdKey(), s.Clock()+wait)
-	return int(math.Ceil(wait)), err
+	seconds := int(math.Ceil(wait))
+	telemetry.Event(s.ctx, "ticketmcp.rate_limited", telemetry.Number("ticketmcp.hold_seconds", seconds))
+	return seconds, s.State.Hold(s.holdKey(), s.Clock()+wait)
 }
 
 // guard turns a failed validation or backend step into an audited refusal. It returns
@@ -400,7 +420,7 @@ func (s *Service) fillPage(term string, size int, groups []string, start int) ([
 	var kept []placed
 	position, dropped, exhausted := start, 0, false
 	for range fillRounds {
-		found, err := s.Backend.SearchTickets(term, want, groups, position)
+		found, err := s.Backend.SearchTickets(s.ctx, term, want, groups, position)
 		if err != nil {
 			return nil, nil, 0, err
 		}
@@ -463,7 +483,7 @@ func (s *Service) scopedTicket(tool string, arguments domain.Object, number stri
 	if err != nil {
 		return none, s.guard(tool, arguments, err)
 	}
-	ticket, err := s.Backend.GetTicket(valid)
+	ticket, err := s.Backend.GetTicket(s.ctx, valid)
 	if err != nil {
 		return none, s.guard(tool, arguments, err)
 	}
@@ -508,7 +528,7 @@ func (s *Service) SearchKnowledge(text string, size json.Number) (domain.Object,
 	if err != nil {
 		return nil, s.guard(tool, arguments, err)
 	}
-	found, err := s.Backend.SearchKnowledge(term, want)
+	found, err := s.Backend.SearchKnowledge(s.ctx, term, want)
 	if err != nil {
 		return nil, s.guard(tool, arguments, err)
 	}
@@ -568,7 +588,7 @@ func (s *Service) PreviewChange(number string, workNote, state *string) (domain.
 		return nil, s.deny(tool, arguments, "not permitted: "+reason, reason, "denied")
 	}
 	// Only for a change that is allowed: a refusal must not say what the system would do.
-	if err := s.Backend.CheckChange(ticket, change); err != nil {
+	if err := s.Backend.CheckChange(s.ctx, ticket, change); err != nil {
 		return nil, s.guard(tool, arguments, err)
 	}
 	now := s.Clock()
@@ -600,6 +620,8 @@ func (s *Service) PreviewChange(number string, workNote, state *string) (domain.
 		fmt.Sprintf("%s on %s, %s risk: nothing written", pending.ChangeID, ticket.Number, risk)); err != nil {
 		return nil, err
 	}
+	telemetry.Annotate(s.ctx, telemetry.Text("ticketmcp.change_id", pending.ChangeID),
+		telemetry.Text("ticketmcp.risk", risk), telemetry.Number("ticketmcp.approvals_needed", needed))
 	after := ticket.State
 	if state != nil {
 		after = *state
@@ -626,10 +648,11 @@ func (s *Service) PreviewChange(number string, workNote, state *string) (domain.
 			return nil, err
 		}
 		if on {
-			token, err := autoApprove(s.State, pending.ChangeID, s.Policy.Limits, s.Clock)
+			token, err := autoApprove(s.ctx, s.State, pending.ChangeID, s.Policy.Limits, s.Clock)
 			if err != nil {
 				return nil, err
 			}
+			telemetry.Annotate(s.ctx, telemetry.Flag("ticketmcp.auto_approved", true))
 			preview.Set("attribution_to_add", domain.Attribution(pending, AutoApprover))
 			return append(result,
 				domain.Field{Key: "approval_token", Value: token},
@@ -690,7 +713,7 @@ func (s *Service) tellOperators(pending domain.PendingChange) {
 			slog.Error("could not tell operators about a change", "change", pending.ChangeID)
 		}
 	}()
-	s.Notifier.AwaitingApproval(pending)
+	s.Notifier.AwaitingApproval(s.ctx, pending)
 }
 
 // CommitChange applies a previewed change, if an operator approved exactly that change.
@@ -712,6 +735,9 @@ func (s *Service) CommitChange(changeID, approvalToken string) (domain.Object, e
 	pending, err := s.State.Pending(changeID)
 	if err != nil {
 		return nil, err
+	}
+	if pending != nil { // otherwise the id is whatever the caller wrote
+		telemetry.Annotate(s.ctx, telemetry.Text("ticketmcp.change_id", pending.ChangeID))
 	}
 	// A tracker proposal is decided by a person at the tracker, and by no token.
 	if pending != nil {
@@ -803,7 +829,7 @@ func (s *Service) write(arguments domain.Object, pending domain.PendingChange, t
 	}
 	written := domain.AsWritten(pending.Change, domain.Attribution(pending, signer))
 
-	updated, err := s.Backend.UpdateTicket(ticket, written)
+	updated, err := s.Backend.UpdateTicket(s.ctx, ticket, written)
 	writeError, half := "", false
 	var limited *ports.RateLimitedError
 	var partial *ports.HalfWrittenError
@@ -834,7 +860,7 @@ func (s *Service) write(arguments domain.Object, pending domain.PendingChange, t
 
 	// Neither the write's success nor its error is trusted: read the ticket again. The
 	// attribution line holds the change id, so the re-read can find this write.
-	after, err := s.Backend.ReadBack(ticket, changeID)
+	after, err := s.Backend.ReadBack(s.ctx, ticket, changeID)
 	readError, unread := "", false
 	switch {
 	case err == nil:

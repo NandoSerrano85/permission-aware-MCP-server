@@ -6,6 +6,7 @@ package slack_test
 
 import (
 	"bytes"
+	"context"
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/hex"
@@ -455,7 +456,7 @@ func (s *slackStub) made() []call {
 func TestAPostGoesToSlackWithTheBotTokenAndTheMessage(t *testing.T) {
 	stub := &slackStub{}
 	message := slack.ChangeMessage(change("Rebooted the AP."), nil, "")
-	if err := slack.NewClient(botToken, stub).Post("C0OPS0001", message); err != nil {
+	if err := slack.NewClient(botToken, stub).Post(context.Background(), "C0OPS0001", message); err != nil {
 		t.Fatal(err)
 	}
 	calls := stub.made()
@@ -513,7 +514,7 @@ func TestAFailedPostNamesNoCredentialAndNoAddress(t *testing.T) {
 			return answer(403, `{"ok": false, "error": {"a": 1}}`), nil
 		}, "Slack refused the message: 403"},
 	} {
-		err := slack.NewClient(secret, &slackStub{answer: c.answer}).Post("C1", domain.Object{{Key: "text", Value: "x"}})
+		err := slack.NewClient(secret, &slackStub{answer: c.answer}).Post(context.Background(), "C1", domain.Object{{Key: "text", Value: "x"}})
 		var refused slack.Error
 		if !errors.As(err, &refused) || err.Error() != c.want {
 			t.Errorf("%s: %v, want %s", c.name, err, c.want)
@@ -572,7 +573,7 @@ func TestAnswersGoOnlyToSlacksResponseURLs(t *testing.T) {
 		"https://127.0.0.1/x",
 		"",
 	} {
-		err := client.Respond(address, message)
+		err := client.Respond(context.Background(), address, message)
 		if err == nil || err.Error() != "the response URL is not Slack's" {
 			t.Errorf("%q: %v", address, err)
 		}
@@ -589,7 +590,7 @@ func TestAnswersGoOnlyToSlacksResponseURLs(t *testing.T) {
 		"https://hooks.slack.com":                            "https://hooks.slack.com",
 	} {
 		before := len(stub.made())
-		if err := client.Respond(address, message); err != nil {
+		if err := client.Respond(context.Background(), address, message); err != nil {
 			t.Errorf("%q: %v", address, err)
 			continue
 		}
@@ -620,7 +621,7 @@ func TestAnAnswerThatSlackRefusesSaysNoMoreThanItsStatus(t *testing.T) {
 		{func(*http.Request) (*http.Response, error) { return nil, io.ErrUnexpectedEOF },
 			"could not answer in Slack: RemoteProtocolError"},
 	} {
-		err := slack.NewClient(botToken, &slackStub{answer: c.answer}).Respond(address, domain.Object{})
+		err := slack.NewClient(botToken, &slackStub{answer: c.answer}).Respond(context.Background(), address, domain.Object{})
 		if err == nil || err.Error() != c.want {
 			t.Errorf("%v, want %s", err, c.want)
 		}
@@ -635,10 +636,10 @@ func TestNoRedirectIsFollowed(t *testing.T) {
 	}
 	stub := &slackStub{answer: elsewhere}
 	client := slack.NewClient(botToken, stub)
-	if err := client.Post("C1", domain.Object{}); err == nil {
+	if err := client.Post(context.Background(), "C1", domain.Object{}); err == nil {
 		t.Error("a post that was sent elsewhere is taken for posted")
 	}
-	err := client.Respond("https://hooks.slack.com/actions/x", domain.Object{})
+	err := client.Respond(context.Background(), "https://hooks.slack.com/actions/x", domain.Object{})
 	if err == nil || err.Error() != "Slack refused the answer: 302" {
 		t.Errorf("%v", err)
 	}
@@ -689,7 +690,7 @@ func TestEachChangeIsPostedInTheBackgroundWithItsScreen(t *testing.T) {
 	pending := change("Rebooted the AP.")
 	returned := make(chan struct{})
 	go func() {
-		notifier.AwaitingApproval(pending)
+		notifier.AwaitingApproval(context.Background(), pending)
 		close(returned)
 	}()
 	select {
@@ -728,7 +729,7 @@ func TestASlackOutageIsLoggedAndNoMore(t *testing.T) {
 		var logged bytes.Buffer
 		notifier := slack.NewNotifier(slack.NewClient(botToken, &slackStub{answer: down}), "C0OPS0001",
 			slog.New(slog.NewTextHandler(&logged, nil)))
-		notifier.AwaitingApproval(change("Rebooted the AP."))
+		notifier.AwaitingApproval(context.Background(), change("Rebooted the AP."))
 		notifier.Wait()
 		line := logged.String()
 		if strings.Count(line, "\n") != 1 || !strings.Contains(line, "change=chg_test1") {

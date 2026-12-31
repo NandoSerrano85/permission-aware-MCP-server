@@ -416,6 +416,17 @@ evidence = [
   "tests/test_tracing.py::test_a_servicenow_request_is_a_client_span_naming_the_table_only",
   "tests/test_tracing.py::test_an_exception_is_recorded_by_its_type_never_its_message",
   "tests/test_tracing.py::test_a_tool_call_is_one_server_span_that_names_its_audit_entry",
+  "internal/mcpserver/trace_test.go::TestNothingTheCallerTheTicketOrTheOperatorWroteReachesASpan",
+  "internal/mcpserver/trace_test.go::TestOnlyAnIDThatHoldsNoTextIsRecorded",
+  "internal/remote/trace_test.go::TestAnHTTPRequestIsASpanWithItsRouteAndStatusOnly",
+  "internal/remote/trace_test.go::TestOnlyThisServersOwnPathsAndMethodsAreNamed",
+  "internal/adapters/trace_test.go::TestAServiceNowRequestIsASpanThatNamesItsTableOnly",
+  "internal/adapters/trace_test.go::TestAJiraRequestIsASpanThatNamesItsOperationOnly",
+  "internal/adapters/trace_test.go::TestAZendeskRequestIsASpanThatNamesItsOperationOnly",
+  "internal/adapters/trace_test.go::TestWhatIsSentToSlackIsInTheTraceOfWhatAskedForIt",
+  "internal/telemetry/telemetry_test.go::TestAnErrorIsRecordedByItsTypeNeverItsMessage",
+  "tests/test_go_tracing.py::test_every_http_request_makes_the_same_spans",
+  "tests/test_go_tracing.py::test_a_change_can_be_followed_from_its_preview_to_its_write",
 ]
 
 [[control]]

@@ -81,7 +81,7 @@ func address(options map[string]string) (string, error) {
 }
 
 // NotYet names the parts of the Python server that this one does not have yet.
-var NotYet = []string{"Cedar policies", "tracing"}
+var NotYet = []string{"Cedar policies"}
 
 // serveHTTP serves every user whose requests carry an access token, until it is told to stop.
 func (a *App) serveHTTP(options map[string]string) error {

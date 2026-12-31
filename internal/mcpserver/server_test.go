@@ -92,10 +92,10 @@ type slow struct {
 	asked, let chan struct{}
 }
 
-func (s slow) GetTicket(number string) (*domain.Ticket, error) {
+func (s slow) GetTicket(ctx context.Context, number string) (*domain.Ticket, error) {
 	s.asked <- struct{}{}
 	<-s.let
-	return s.TicketBackend.GetTicket(number)
+	return s.TicketBackend.GetTicket(ctx, number)
 }
 
 // A client that stops listening, but does not close its other end, ends the session. The
@@ -212,7 +212,7 @@ func TestOnlySoManyCallsRunAtOnce(t *testing.T) {
 // broken fails every read, as nothing expected would.
 type broken struct{ ports.TicketBackend }
 
-func (broken) GetTicket(string) (*domain.Ticket, error) { panic("out of order") }
+func (broken) GetTicket(context.Context, string) (*domain.Ticket, error) { panic("out of order") }
 
 // audited is a log that notes how many audit entries there were at each line written to it.
 type audited struct {
@@ -438,7 +438,7 @@ func TestACallerChosenToolNameIsStoredEscapedAndShort(t *testing.T) {
 
 type crashing struct{ ports.TicketBackend }
 
-func (crashing) GetTicket(string) (*domain.Ticket, error) { panic("disk on fire") }
+func (crashing) GetTicket(context.Context, string) (*domain.Ticket, error) { panic("disk on fire") }
 
 func TestACrashIsLoggedAndItsCauseKeptBack(t *testing.T) {
 	r := start(t, "alice", crashing{})

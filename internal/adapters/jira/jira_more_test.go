@@ -4,6 +4,7 @@ package jira_test
 // when something fails, and what is refused before it reaches a path.
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -64,11 +65,11 @@ func TestARedirectIsNotFollowed(t *testing.T) {
 			return &standin.Answer{Status: status, Headers: map[string]string{"Location": "https://evil.example.test" + seen.Path}}
 		}}
 		made := backend(t, system, jira.Options{})
-		_, err := made.GetTicket("ITS-1")
+		_, err := made.GetTicket(context.Background(), "ITS-1")
 		refused(t, err, fmt.Sprintf("ticketing system returned HTTP %d", status))
-		_, err = made.UpdateTicket(target, domain.Change{WorkNote: &note})
+		_, err = made.UpdateTicket(context.Background(), target, domain.Change{WorkNote: &note})
 		refused(t, err, fmt.Sprintf("ticketing system returned HTTP %d", status))
-		_, err = made.UpdateTicket(target, domain.Change{State: &state})
+		_, err = made.UpdateTicket(context.Background(), target, domain.Change{State: &state})
 		refused(t, err, fmt.Sprintf("ticketing system returned HTTP %d", status))
 		requests := system.Sent()
 		if len(requests) != 4 {
@@ -94,11 +95,11 @@ func TestAFailureToReachJiraNamesNoAddressAndNoCredential(t *testing.T) {
 		"NetworkError":        errors.New(told),
 	} {
 		made, note := backend(t, &standin.System{Fail: failure}, jira.Options{}), "n"
-		_, err := made.SearchTickets("x", 1, []string{"ITS"}, 0)
+		_, err := made.SearchTickets(context.Background(), "x", 1, []string{"ITS"}, 0)
 		if err == nil || err.Error() != "ticketing system unreachable ("+kind+")" || errors.Unwrap(err) != nil {
 			t.Fatalf("%s: %v", kind, err)
 		}
-		_, err = made.UpdateTicket(target, domain.Change{WorkNote: &note})
+		_, err = made.UpdateTicket(context.Background(), target, domain.Change{WorkNote: &note})
 		if err == nil || err.Error() != "ticketing system unreachable ("+kind+")" {
 			t.Fatalf("%s: %v", kind, err)
 		}
@@ -147,7 +148,7 @@ func TestCredentialsAreOnlyEverSentToAnAtlassianHostOverTLS(t *testing.T) {
 		if err != nil {
 			t.Fatalf("%q: %v", address, err)
 		}
-		if _, err := made.GetTicket("ITS-1"); err != nil {
+		if _, err := made.GetTicket(context.Background(), "ITS-1"); err != nil {
 			t.Fatal(err)
 		}
 		request, to, path := system.Sent()[0], site, "/rest/api/2/issue/ITS-1"
@@ -171,7 +172,7 @@ func TestMissingCredentialsAreRefusedAndNothingPrintsWhatIsHidden(t *testing.T) 
 		backend(t, system, jira.Options{}),
 		backend(t, system, jira.Options{CloudID: cloud, Transitions: map[string]string{"resolved": "Resolve quietly"}}),
 	} {
-		if _, err := made.GetTicket("ITS-1"); err != nil {
+		if _, err := made.GetTicket(context.Background(), "ITS-1"); err != nil {
 			t.Fatal(err)
 		}
 		for _, format := range []string{"%v", "%+v", "%#v", "%s"} {
@@ -192,12 +193,12 @@ func TestWhatIsNotAnIssuesKeyOrIdReachesNoPath(t *testing.T) {
 		"ITS-1/../../user", "ITS-1?expand=x", "ITS-1#x", "ITS 1", "ITS-1%2F2", "..", "", "its-1", "ITS-0", "ITS-01",
 		"ITS-1\n", "ITS-1/comment", "ITS-１", "I-1", "ITS-12345678901", "101",
 	} {
-		if _, err := made.GetTicket(odd); err == nil {
+		if _, err := made.GetTicket(context.Background(), odd); err == nil {
 			t.Fatalf("%q is read", odd)
 		}
-		_, err := made.UpdateTicket(domain.Ticket{Number: odd, SysID: "101"}, domain.Change{WorkNote: &note})
+		_, err := made.UpdateTicket(context.Background(), domain.Ticket{Number: odd, SysID: "101"}, domain.Change{WorkNote: &note})
 		refused(t, err, "ticketing system returned an unexpected response")
-		_, err = made.ReadBack(domain.Ticket{Number: odd, SysID: "101"}, "chg_1")
+		_, err = made.ReadBack(context.Background(), domain.Ticket{Number: odd, SysID: "101"}, "chg_1")
 		refused(t, err, "ticketing system returned an unexpected response")
 	}
 	// An issue's id is Jira's own, and is read from its answer: it is checked all the same.
@@ -205,8 +206,8 @@ func TestWhatIsNotAnIssuesKeyOrIdReachesNoPath(t *testing.T) {
 		"101/../../user", "101/transitions", "a/b", "101?x=1", "101#x", "1 1", "1%2F1", "..", "", "101\n", "1.1", "é",
 	} {
 		moved := domain.Ticket{Number: "ITS-1", SysID: odd, State: "Open"}
-		refused(t, made.CheckChange(moved, domain.Change{State: &state}), "ticketing system returned an unexpected response")
-		_, err := made.UpdateTicket(moved, domain.Change{WorkNote: &note, State: &state})
+		refused(t, made.CheckChange(context.Background(), moved, domain.Change{State: &state}), "ticketing system returned an unexpected response")
+		_, err := made.UpdateTicket(context.Background(), moved, domain.Change{WorkNote: &note, State: &state})
 		refused(t, err, "ticketing system returned an unexpected response")
 	}
 	if sent := system.Sent(); len(sent) != 0 {
@@ -216,7 +217,7 @@ func TestWhatIsNotAnIssuesKeyOrIdReachesNoPath(t *testing.T) {
 	// read.
 	for _, odd := range []string{"ITS-1/../../../api/2/myself", "ITS-1?expand=x", "its-1", "", "ITS-1/comment"} {
 		moved := &standin.System{Answers: []standin.Answer{standin.OK(strings.Replace(issue, `"key":"ITS-1"`, `"key":"`+odd+`"`, 1))}}
-		_, err := backend(t, moved, jira.Options{}).ReadBack(domain.Ticket{Number: "ITS-1", SysID: "101"}, "chg_1")
+		_, err := backend(t, moved, jira.Options{}).ReadBack(context.Background(), domain.Ticket{Number: "ITS-1", SysID: "101"}, "chg_1")
 		refused(t, err, "ticketing system returned an unexpected response")
 		if sent := moved.Sent(); len(sent) != 1 || sent[0].Path != "/rest/api/2/issue/ITS-1" {
 			t.Fatalf("%q: %+v", odd, sent)
@@ -236,13 +237,13 @@ func TestAnAnswerThatIsTooLongOrHoldsTooMuchIsRefused(t *testing.T) {
 		`{"issues":[` + strings.Repeat("0,", 1<<20) + `0]}`,
 	} {
 		made := backend(t, &standin.System{Answers: []standin.Answer{standin.OK(body)}}, jira.Options{})
-		_, err := made.GetTicket("ITS-1")
+		_, err := made.GetTicket(context.Background(), "ITS-1")
 		refused(t, err, "ticketing system returned an unexpected response")
-		_, err = made.SearchTickets("x", 1, []string{"ITS"}, 0)
+		_, err = made.SearchTickets(context.Background(), "x", 1, []string{"ITS"}, 0)
 		refused(t, err, "ticketing system returned an unexpected response")
 	}
 	made := backend(t, &standin.System{Answers: []standin.Answer{standin.OK(issue + strings.Repeat(" ", 1<<20))}}, jira.Options{})
-	if found, err := made.GetTicket("ITS-1"); err != nil || found == nil {
+	if found, err := made.GetTicket(context.Background(), "ITS-1"); err != nil || found == nil {
 		t.Fatal(err)
 	}
 }
@@ -257,7 +258,7 @@ func TestTheNoteIsWrittenBeforeTheStateAndAnImpossibleStateWritesNothing(t *test
 		return &answer
 	}}
 	made := backend(t, system, jira.Options{})
-	after, err := made.UpdateTicket(target, domain.Change{WorkNote: &note, State: &state})
+	after, err := made.UpdateTicket(context.Background(), target, domain.Change{WorkNote: &note, State: &state})
 	if err != nil || after.State != "Resolved" {
 		t.Fatalf("%+v %v", after, err)
 	}
@@ -269,7 +270,7 @@ func TestTheNoteIsWrittenBeforeTheStateAndAnImpossibleStateWritesNothing(t *test
 		"GET /rest/api/2/issue/101/transitions", "POST /rest/servicedeskapi/request/ITS-1/comment", "POST /rest/api/2/issue/101/transitions",
 	})
 	elsewhere := "Cancelled"
-	_, err = made.UpdateTicket(target, domain.Change{WorkNote: &note, State: &elsewhere})
+	_, err = made.UpdateTicket(context.Background(), target, domain.Change{WorkNote: &note, State: &elsewhere})
 	refused(t, err, "this ticket has no transition to 'Cancelled' now")
 	if sent := system.Sent(); len(sent) != 4 || sent[3].Method != http.MethodGet {
 		t.Fatalf("%d requests", len(sent))

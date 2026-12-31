@@ -3,6 +3,7 @@ package mcpserver
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -53,7 +54,7 @@ type received struct {
 // stop listening and never close its other end.
 func (s *Server) Serve(in io.Reader, out io.Writer) error {
 	c := &conversation{
-		server: s, out: out, version: latestHandshake,
+		server: s, ctx: context.Background(), out: out, version: latestHandshake,
 		running: map[string]*pending{}, broken: make(chan struct{}), slots: make(chan struct{}, maxCalls),
 	}
 	limit := s.MaxMessage
