@@ -96,9 +96,9 @@ change what tools return.
 
 ### Changed
 
-- Where `TICKET_MCP_TENANTS` is set, `approve`, `mode`, `reviews`, `auto-approve` and
-  `audit` need `TICKET_MCP_TENANT` to say which tenant they are for. Set it to `default`
-  for state from before tenants.
+- Where `TICKET_MCP_TENANTS` is set, `approve`, `mode`, `reviews`, `auto-approve`,
+  `audit`, `policy compile` and `policy check` need `TICKET_MCP_TENANT` to say which tenant
+  they are for. Set it to `default` for state from before tenants.
 
 - Slack approvals, both servers: a press of a change's button that can approve nothing
   more is now written to the audit log, as `refused` with "pressed again", under the

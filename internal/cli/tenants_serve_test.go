@@ -5,12 +5,14 @@ package cli
 // stand-ins, and every value is synthetic.
 
 import (
+	"context"
 	"crypto/hmac"
 	"crypto/rand"
 	"crypto/rsa"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -27,6 +29,7 @@ import (
 	"time"
 
 	"github.com/go-jose/go-jose/v4"
+	"github.com/jackc/pgx/v5"
 
 	"github.com/NandoSerrano85/permission-aware-MCP-server/internal/adapters/slack"
 )
@@ -60,9 +63,24 @@ func eventually(t *testing.T, what string, is func() bool) {
 
 // outside is the network beyond the server: what was asked of whom, and with what.
 type outside struct {
-	mu    sync.Mutex
-	asked []string
-	hold  func(*http.Request) // called before a request is answered
+	mu     sync.Mutex
+	asked  []string
+	closed int
+	hold   func(*http.Request) // called before a request is answered
+	status func(*http.Request) int
+}
+
+// CloseIdleConnections is what a client that is closed calls.
+func (o *outside) CloseIdleConnections() {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	o.closed++
+}
+
+func (o *outside) timesClosed() int {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	return o.closed
 }
 
 func (o *outside) RoundTrip(r *http.Request) (*http.Response, error) {
@@ -82,7 +100,16 @@ func (o *outside) RoundTrip(r *http.Request) (*http.Response, error) {
 		answer = fmt.Sprintf(`{"issuer":%q,"backchannel_authentication_endpoint":%q,"token_endpoint":%q,`+
 			`"backchannel_token_delivery_modes_supported":["poll"]}`, at, at+"/bc", at+"/token")
 	}
-	return &http.Response{StatusCode: 200, Header: http.Header{"Content-Type": {"application/json"}},
+	if strings.HasSuffix(r.URL.Path, "/bc") {
+		answer = `{"auth_req_id":"r1","expires_in":300,"interval":1}`
+	}
+	status := 200
+	if o.status != nil {
+		if status = o.status(r); status == 0 {
+			return nil, errors.New("not reached")
+		}
+	}
+	return &http.Response{StatusCode: status, Header: http.Header{"Content-Type": {"application/json"}},
 		Body: io.NopCloser(strings.NewReader(answer)), Request: r}, nil
 }
 
@@ -117,6 +144,50 @@ func everythingOn(t *testing.T, tenants ...string) map[string]string {
 		}
 	}
 	return env
+}
+
+// agent signs in alice's agent at any tenant's identity provider. env is changed so that
+// the server takes its tokens.
+func agent(t *testing.T, env map[string]string) (bearer func(tenant string) string, _ map[string]string) {
+	t.Helper()
+	key, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+	keys := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_ = json.NewEncoder(w).Encode(jose.JSONWebKeySet{Keys: []jose.JSONWebKey{{Key: key.Public(), KeyID: "k", Algorithm: "RS256", Use: "sig"}}})
+	}))
+	t.Cleanup(keys.Close)
+	signer, err := jose.NewSigner(jose.SigningKey{Algorithm: jose.RS256, Key: jose.JSONWebKey{Key: key, KeyID: "k"}}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	env["TENANT_ACME__TICKET_MCP_JWKS_URL"], env["TENANT_GLOBEX__TICKET_MCP_JWKS_URL"] = keys.URL, keys.URL
+	return func(tenant string) string {
+		claims, _ := json.Marshal(map[string]any{"iss": "https://" + tenant + "-idp.example.test",
+			"aud": env["TENANT_"+strings.ToUpper(tenant)+"__TICKET_MCP_PUBLIC_URL"], "sub": "a", "scope": "tickets:read tickets:write",
+			"iat": 990, "exp": 2_000, "client_id": "agent"}) // tenantApp's clock says 1000
+		signed, err := signer.Sign(claims)
+		if err != nil {
+			t.Error(err)
+			return ""
+		}
+		text, _ := signed.CompactSerialize()
+		return text
+	}, env
+}
+
+// propose asks for a change, which then waits for an operator.
+func propose(front http.Handler, path, bearer string) *httptest.ResponseRecorder {
+	request := httptest.NewRequest("POST", path, strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":`+
+		`{"name":"update_ticket","arguments":{"mode":"dry_run","number":"INC0010001","work_note":"Rebooted the AP."}}}`))
+	request.Host = "127.0.0.1:8000"
+	for name, value := range map[string]string{"Content-Type": "application/json", "Accept": "application/json", "Authorization": "Bearer " + bearer} {
+		request.Header.Set(name, value)
+	}
+	answer := httptest.NewRecorder()
+	front.ServeHTTP(answer, request)
+	return answer
 }
 
 // press is a press at a tenant's Slack endpoint by somebody of another workspace: it is
@@ -167,7 +238,8 @@ func TestTenantsAreClosedWholeInOrderAndAllAtOnce(t *testing.T) {
 			}
 		}}
 		app, _, _ := tenantApp(env)
-		app.SlackTransport, app.PushTransport = inSlack, &outside{}
+		providers := &outside{}
+		app.SlackTransport, app.PushTransport = inSlack, providers
 		log, logger := debugLog()
 		front, closeAll, err := app.tenants(logger)
 		if err != nil {
@@ -193,6 +265,209 @@ func TestTenantsAreClosedWholeInOrderAndAllAtOnce(t *testing.T) {
 		if heard := inSlack.heard(); len(heard) != 2 {
 			t.Errorf("Slack heard %v", heard)
 		}
+		if inSlack.timesClosed() != 2 || providers.timesClosed() != 2 {
+			t.Errorf("Slack's clients were closed %d times and the push clients %d", inSlack.timesClosed(), providers.timesClosed())
+		}
+		noneLeft(t, env)
+	}
+}
+
+// A post to Slack and a question to the identity provider about a change may be under way
+// when the server is stopped. Neither is cut off, and nothing is closed under them.
+func TestClosingWaitsForWhatIsUnderWayAboutAChange(t *testing.T) {
+	bearer, env := agent(t, everythingOn(t, "acme", "globex"))
+	for name, path := range map[string]string{"a post to Slack": "/api/chat.postMessage", "a question to the provider": "/token"} {
+		t.Run(name, func(t *testing.T) {
+			begun, release := make(chan struct{}), make(chan struct{})
+			var once sync.Once
+			hold := func(r *http.Request) {
+				if r.URL.Path == path {
+					once.Do(func() { close(begun) })
+					<-release
+				}
+			}
+			app, _, _ := tenantApp(env)
+			app.SlackTransport, app.PushTransport = &outside{hold: hold}, &outside{hold: hold}
+			log, logger := debugLog()
+			front, closeAll, err := app.tenants(logger)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if answer := propose(front, "/t/acme/mcp", bearer("acme")); answer.Code != 200 || !strings.Contains(answer.Body.String(), "chg_") {
+				t.Fatalf("%d %s\n%s", answer.Code, answer.Body, log)
+			}
+			select {
+			case <-begun:
+			case <-time.After(10 * time.Second):
+				t.Fatalf("it was not made\n%s", log)
+			}
+			done := make(chan struct{})
+			go func() { closeAll(); close(done) }()
+			select {
+			case <-done:
+				t.Error("everything was closed under it")
+			case <-time.After(300 * time.Millisecond):
+			}
+			close(release)
+			<-done
+			noneLeft(t, env)
+		})
+	}
+}
+
+// A tenant may hold 5 connections, as the README says, however many calls wait for the
+// database. A server for one tenant may hold 10, as the Python server's.
+func TestATenantHoldsNoMoreConnectionsThanItMay(t *testing.T) {
+	bearer, env := agent(t, everythingOn(t, "acme"))
+	for _, c := range []struct {
+		variable, path string
+		most           int
+	}{{"TICKET_MCP_TENANTS", "/t/acme/mcp", 5}, {"TICKET_MCP_TENANT", "/mcp", 10}} {
+		delete(env, "TICKET_MCP_TENANTS")
+		env[c.variable], env["TENANT_ACME__TICKET_MCP_PUBLIC_URL"] = "acme", "http://127.0.0.1:8000"+c.path
+		app, _, _ := tenantApp(env)
+		app.SlackTransport, app.PushTransport = &outside{}, &outside{}
+		front, closeAll := http.Handler(nil), func() {}
+		if c.variable == "TICKET_MCP_TENANTS" {
+			served, closer, err := app.tenants(slog.New(slog.DiscardHandler))
+			if err != nil {
+				t.Fatal(err)
+			}
+			front, closeAll = served, closer
+		} else {
+			its := app.forTenant("acme")
+			settings, err := its.remoteSettings("")
+			if err != nil {
+				t.Fatal(err)
+			}
+			served, closer, err := its.handler(slog.New(slog.DiscardHandler), settings)
+			if err != nil {
+				t.Fatal(err)
+			}
+			front, closeAll = served, closer
+		}
+		conn, err := pgx.Connect(context.Background(), os.Getenv("TICKET_MCP_TEST_POSTGRES_URL"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Before the schema is dropped, which would wait for the locks if a check here failed.
+		t.Cleanup(func() { _ = conn.Close(context.Background()) })
+		held, err := conn.Begin(context.Background())
+		if err != nil {
+			t.Fatal(err)
+		}
+		// So that every call that needs the state stays where it is, on a connection of its own.
+		if _, err := held.Exec(context.Background(), `DO $$ DECLARE one record; BEGIN
+			FOR one IN SELECT tablename FROM pg_tables WHERE schemaname = '`+env["TICKET_MCP_STATE_SCHEMA"]+`' LOOP
+				EXECUTE format('LOCK TABLE %I.%I IN ACCESS EXCLUSIVE MODE', '`+env["TICKET_MCP_STATE_SCHEMA"]+`', one.tablename);
+			END LOOP; END $$`); err != nil {
+			t.Fatal(err)
+		}
+		var calls sync.WaitGroup
+		for range 14 {
+			calls.Go(func() { propose(front, c.path, bearer("acme")) })
+		}
+		eventually(t, fmt.Sprintf("%s: %d connections are used", c.variable, c.most), func() bool { return connections(t, env) >= c.most })
+		time.Sleep(300 * time.Millisecond)
+		if now := connections(t, env); now != c.most {
+			t.Errorf("%s: it holds %d connections, not %d", c.variable, now, c.most)
+		}
+		if err := held.Rollback(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		calls.Wait()
+		closeAll()
+		noneLeft(t, env)
+	}
+}
+
+// An identity provider that is down when the server starts is asked again, and then costs
+// its own tenant and no other. One that is set up wrongly stops the server.
+func TestOneTenantsIdentityProviderDoesNotKeepTheOthersDown(t *testing.T) {
+	env := everythingOn(t, "acme", "globex")
+	for _, c := range []struct {
+		name    string
+		answers []int // of globex's provider, the last one from then on; 0 is no answer
+		waits   []time.Duration
+		says    string
+		refused string
+	}{
+		{"unwell", []int{503}, startupWaits, "discovery failed: HTTPStatusError", ""},
+		{"too busy", []int{429}, startupWaits, "discovery failed: HTTPStatusError", ""},
+		{"not reached", []int{0}, startupWaits, "discovery failed: NetworkError", ""},
+		{"well again", []int{503, 0, 200}, startupWaits[:2], "", ""},
+		{"no such provider", []int{404}, nil, "", "tenant globex: push approvals: discovery failed: HTTPStatusError"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			var (
+				mu     sync.Mutex
+				asked  int
+				waited []time.Duration
+			)
+			app, _, _ := tenantApp(env)
+			app.SlackTransport = never{t}
+			app.PushTransport = &outside{status: func(r *http.Request) int {
+				if r.URL.Host != "globex-idp.example.test" {
+					return 200
+				}
+				mu.Lock()
+				defer mu.Unlock()
+				asked++
+				return c.answers[min(asked, len(c.answers))-1]
+			}}
+			app.Wait = func(pause time.Duration) bool {
+				mu.Lock()
+				defer mu.Unlock()
+				waited = append(waited, pause)
+				return true
+			}
+			log, logger := debugLog()
+			front, closeAll, err := app.tenants(logger)
+			if !slices.Equal(waited, c.waits) || asked != len(c.waits)+1 {
+				t.Errorf("asked %d times, after %v", asked, waited)
+			}
+			if c.refused != "" {
+				if err == nil || err.Error() != c.refused {
+					t.Errorf("%v", err)
+				}
+				noneLeft(t, env)
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			closeAll()
+			noneLeft(t, env)
+			served := []string{"acme", "globex"}
+			if c.says != "" {
+				served = served[:1]
+				if !strings.Contains(log.String(), `level=ERROR msg="tenant globex is NOT being served: push approvals: `+c.says+`" tenant=globex`) {
+					t.Errorf("it said %s", log)
+				}
+			}
+			if !slices.Equal(front.Names(), served) {
+				t.Errorf("%v are served", front.Names())
+			}
+		})
+	}
+}
+
+// A mistake that stops the server hides no tenant that would have been left out.
+func TestEveryTenantLeftOutIsNamedBeforeARefusal(t *testing.T) {
+	env := everythingOn(t, "globex") // which comes first
+	for name, value := range map[string]string{"TICKET_MCP_BACKEND": "jira", "JIRA_SITE_URL": "https://example.atlassian.net",
+		"JIRA_EMAIL": "a@example.test", "JIRA_API_TOKEN": "synthetic"} {
+		env["TENANT_ACME__"+name] = value
+	}
+	app, _, _ := tenantApp(env)
+	app.Transport, app.SlackTransport = unwell{}, never{t}
+	app.PushTransport = &outside{status: func(*http.Request) int { return 404 }}
+	log, logger := debugLog()
+	if _, _, err := app.tenants(logger); err == nil || !strings.HasPrefix(err.Error(), "tenant globex: ") {
+		t.Fatal(err)
+	}
+	if !strings.Contains(log.String(), "tenant acme is NOT being served") {
+		t.Errorf("it said %s", log)
 	}
 }
 
@@ -244,20 +519,7 @@ func TestOneTenantsSlowStartIsNotAddedToAnothers(t *testing.T) {
 // A change proposed at one tenant is told to that tenant's Slack app and identity
 // provider, with that tenant's credentials, and to no other's.
 func TestEachTenantsSlackAndProviderHearOnlyOfItsOwnChanges(t *testing.T) {
-	key, err := rsa.GenerateKey(rand.Reader, 2048)
-	if err != nil {
-		t.Fatal(err)
-	}
-	keys := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		_ = json.NewEncoder(w).Encode(jose.JSONWebKeySet{Keys: []jose.JSONWebKey{{Key: key.Public(), KeyID: "k", Algorithm: "RS256", Use: "sig"}}})
-	}))
-	defer keys.Close()
-	signer, err := jose.NewSigner(jose.SigningKey{Algorithm: jose.RS256, Key: jose.JSONWebKey{Key: key, KeyID: "k"}}, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	env := everythingOn(t, "acme", "globex")
-	env["TENANT_ACME__TICKET_MCP_JWKS_URL"], env["TENANT_GLOBEX__TICKET_MCP_JWKS_URL"] = keys.URL, keys.URL
+	bearer, env := agent(t, everythingOn(t, "acme", "globex"))
 	for tenant, other := range map[string]string{"acme": "globex", "globex": "acme"} {
 		inSlack, providers := &outside{}, &outside{}
 		app, _, _ := tenantApp(env)
@@ -267,27 +529,7 @@ func TestEachTenantsSlackAndProviderHearOnlyOfItsOwnChanges(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		claims, _ := json.Marshal(map[string]any{"iss": "https://" + tenant + "-idp.example.test", "aud": env["TENANT_"+strings.ToUpper(tenant)+"__TICKET_MCP_PUBLIC_URL"],
-			"sub": "a", "scope": "tickets:read tickets:write", "iat": 990, "exp": 2_000, "client_id": "agent"})
-		signed, err := signer.Sign(claims)
-		if err != nil {
-			t.Fatal(err)
-		}
-		bearer, err := signed.CompactSerialize()
-		if err != nil {
-			t.Fatal(err)
-		}
-		ask := func(at string) *httptest.ResponseRecorder {
-			request := httptest.NewRequest("POST", "/t/"+at+"/mcp", strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":`+
-				`{"name":"update_ticket","arguments":{"mode":"dry_run","number":"INC0010001","work_note":"Rebooted the AP."}}}`))
-			request.Host = "127.0.0.1:8000"
-			for name, value := range map[string]string{"Content-Type": "application/json", "Accept": "application/json", "Authorization": "Bearer " + bearer} {
-				request.Header.Set(name, value)
-			}
-			answer := httptest.NewRecorder()
-			front.ServeHTTP(answer, request)
-			return answer
-		}
+		ask := func(at string) *httptest.ResponseRecorder { return propose(front, "/t/"+at+"/mcp", bearer(tenant)) }
 		if answer := ask(tenant); answer.Code != 200 || !strings.Contains(answer.Body.String(), "chg_") {
 			t.Fatalf("%d %s\n%s", answer.Code, answer.Body, log)
 		}
@@ -326,9 +568,20 @@ func TestEachTenantsSlackAndProviderHearOnlyOfItsOwnChanges(t *testing.T) {
 }
 
 // The whole of it, stopped as a supervisor stops it: a tenant that is left out is not said
-// to be served, and the server does not end before Slack has been told what it is owed.
+// to be served, and the server does not end before Slack has been told what it is owed. A
+// server for one tenant alone does not either.
 func TestAStoppedServerFirstTellsSlackWhatItIsOwed(t *testing.T) {
+	for _, alone := range []bool{false, true} {
+		t.Run(fmt.Sprintf("alone=%v", alone), func(t *testing.T) { stoppedServer(t, alone) })
+	}
+}
+
+func stoppedServer(t *testing.T, alone bool) {
 	env := everythingOn(t, "acme")
+	if alone {
+		delete(env, "TICKET_MCP_TENANTS")
+		env["TICKET_MCP_TENANT"], env["TENANT_ACME__TICKET_MCP_PUBLIC_URL"] = "acme", "http://127.0.0.1:8000/mcp"
+	}
 	for name, value := range map[string]string{"TICKET_MCP_BACKEND": "jira", "JIRA_SITE_URL": "https://example.atlassian.net",
 		"JIRA_EMAIL": "a@example.test", "JIRA_API_TOKEN": "synthetic"} {
 		env["TENANT_GLOBEX__"+name] = value
@@ -355,11 +608,14 @@ func TestAStoppedServerFirstTellsSlackWhatItIsOwed(t *testing.T) {
 		}
 		return strings.Contains(said.String(), "msg=serving")
 	})
-	if !strings.Contains(said.String(), " tenants=acme\n") {
+	if !alone && !strings.Contains(said.String(), " tenants=acme\n") {
 		t.Errorf("it said %s", said)
 	}
 	request := press(t, "acme")
 	request.RequestURI, request.URL.Scheme, request.URL.Host = "", "http", at
+	if alone {
+		request.URL.Path = "/slack/actions"
+	}
 	response, err := http.DefaultClient.Do(request)
 	if err != nil {
 		t.Fatal(err)
@@ -387,4 +643,5 @@ func TestAStoppedServerFirstTellsSlackWhatItIsOwed(t *testing.T) {
 	if heard := inSlack.heard(); len(heard) != 1 {
 		t.Errorf("Slack heard %v", heard)
 	}
+	noneLeft(t, env)
 }

@@ -1205,7 +1205,9 @@ def run_demo(state: SqliteState, policy: ScopePolicy, out: list[str]) -> None:
 def _cmd_demo(args: argparse.Namespace) -> int:
     lines: list[str] = []
     with SqliteState(Path(args.state)) as state:
-        run_demo(state, _policy(), lines)
+        # Sample data and a state of its own, so it needs no tenant.
+        env = None if os.environ.get(TENANT_ENV) else os.environ
+        run_demo(state, _policy(env), lines)
         print("What happened\n")
         print("\n".join(lines))
         print("\nAudit log\n")

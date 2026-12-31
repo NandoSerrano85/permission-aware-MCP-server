@@ -19,6 +19,7 @@ import (
 	"net/url"
 	"os"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"testing/iotest"
@@ -194,7 +195,8 @@ func TestDiscoveryIsReadAsThePythonServerReadsIt(t *testing.T) {
 				c.Issuer, all.Resource, side)
 			sameRequests(t, side.sent, c.Sent)
 			if err != nil {
-				sameError(t, err, c.Error, false)
+				// Which of them may pass is this server's own: the Python server asks once.
+				sameError(t, err, c.Error, slices.Contains([]string{"unwell", "not reached", "too slow"}, c.Name))
 				return
 			}
 			if c.Error != nil {

@@ -41,7 +41,7 @@ func (a *App) forTenant(name string) *App {
 		values, err = nil, problem("tenant '%s' cannot have TICKET_MCP_BACKEND=%s: run a server for that alone", name, trackerKind)
 	}
 	its := *a
-	its.tenant, its.unsettled, its.connections = name, err, tenantConnections
+	its.tenant, its.unsettled = name, err
 	its.LookupEnv = func(key string) (string, bool) {
 		if slices.Contains(domain.PerTenant, key) {
 			value, set := values[key]
@@ -93,7 +93,10 @@ func (a *App) tenants(log *slog.Logger) (_ *remote.Tenants, closeAll func(), err
 		return nil, nil, errTenantState
 	}
 	// Every tenant's settings are read first, so that a mistake in the last one is found
-	// before anything is opened for the first.
+	// before anything is opened for the first. This one is the whole server's.
+	if _, err := a.maxMessage(); err != nil {
+		return nil, nil, err
+	}
 	var (
 		apps     []*App
 		settings []*remoteSettings
@@ -103,6 +106,7 @@ func (a *App) tenants(log *slog.Logger) (_ *remote.Tenants, closeAll func(), err
 		if err := its.settled(); err != nil {
 			return nil, nil, err
 		}
+		its.connections = tenantConnections
 		apps = append(apps, its)
 	}
 	for _, its := range apps {
@@ -143,19 +147,25 @@ func (a *App) tenants(log *slog.Logger) (_ *remote.Tenants, closeAll func(), err
 			closeEvery()
 		}
 	}()
-	var handlers []*remote.Handler
+	var (
+		handlers []*remote.Handler
+		refused  error
+	)
 	for i, its := range apps {
 		var site siteError
 		switch err := servers[i].err; {
 		case errors.As(err, &site):
-			// One tenant's ticketing system must not keep the others down.
+			// One tenant's ticketing system or identity provider must not keep the others down.
 			log.Error(fmt.Sprintf("tenant %s is NOT being served: %v", its.tenant, err), "tenant", its.tenant,
 				"until", "the server is started again")
-		case err != nil:
-			return nil, nil, problem("tenant %s: %v", its.tenant, err)
-		default:
+		case err != nil && refused == nil:
+			refused = problem("tenant %s: %v", its.tenant, err)
+		case err == nil:
 			handlers = append(handlers, servers[i].handler)
 		}
+	}
+	if refused != nil {
+		return nil, nil, refused
 	}
 	if handlers == nil {
 		return nil, nil, problem("no tenant could be served")

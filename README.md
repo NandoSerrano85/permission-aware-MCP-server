@@ -496,7 +496,7 @@ ticket-mcp serve --http --host 0.0.0.0 --port 8000
 - The tenants share one process and, in a browser, one origin. Each has its own database
   connections and rate limits, but they share threads and memory. Where that is too close,
   run a server per tenant.
-- A server may hold up to 5 database connections for each tenant. Set PostgreSQL's
+- A server may hold up to 5 database connections for each tenant in `TICKET_MCP_TENANTS`. Set PostgreSQL's
   `max_connections` above 5 × tenants × servers, with room for the commands: the default
   of 100 is used up by 20 busy tenants, or by 10 on two servers. A call that finds no
   connection waits 10 seconds and fails.
@@ -836,14 +836,23 @@ refusals, and both servers can serve the same tenants from one database. A tenan
 have the issue tracker (`TICKET_MCP_BACKEND=tracker`), which only the Go server has.
 It differs in these ways:
 
-- It sets the tenants up at the same time, so that one slow ticketing system does not add
-  to another's wait, and closes them at the same time.
+- It checks every tenant's settings before it opens anything, then sets the tenants up at
+  the same time, so that one slow ticketing system does not add to another's wait. It
+  closes them at the same time.
+- A tenant that uses push approvals is left out, as for its ticketing system, when its
+  identity provider cannot be reached at startup, answers HTTP 5xx or says to slow down.
+  The provider is asked again first, up to three times, after half a second, one second and
+  two; a server for one tenant asks again too, and then stops. In the Python server, which
+  asks once, this stops the server. Any other answer that is not a discovery document this
+  server can use stops both.
 - A tenant that is left out is logged as an error with its name in `tenant`, and the line
   that says what is served names only the tenants that are.
 - `/t/acme` is `404`, not a redirect to `/t/acme/`. So are `/t/acme/mcp//`, the metadata
   path with `//` at its end, and `/t/acme/.well-known/oauth-protected-resource/t/acme/mcp`.
-- When `state add-tenant` is run by a role that may not, the error gives PostgreSQL's code
-  without the name that the Python driver adds to it.
+- `mode` names the tenant whose mode it sets, and says so when that tenant is not in
+  `TICKET_MCP_TENANTS`.
+- When the database refuses `state add-tenant`, the error gives PostgreSQL's code without
+  the name that the Python driver adds to it.
 
 Its approval page serves the Python server's own five files, byte for byte, and answers
 the page's calls with the same statuses, headers and JSON: `evals/vectors.json` holds

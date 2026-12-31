@@ -619,6 +619,17 @@ def test_a_tenant_setup_that_would_not_hold_is_refused(
     assert message in capsys.readouterr().err
 
 
+def test_the_demo_needs_no_tenant(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], tmp_path: Path
+) -> None:
+    """It uses sample tickets and a state of its own, whatever the server is set up for."""
+    for name in (*PER_TENANT, "TICKET_MCP_TENANT"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("TICKET_MCP_TENANTS", "globex,acme")
+    assert main(["demo", "--state", str(tmp_path / "demo.sqlite")]) == 0
+    assert "hash chain: intact" in capsys.readouterr().out
+
+
 def _serve(monkeypatch: pytest.MonkeyPatch, path: str) -> list[int]:
     """Run `serve --http`, and in place of listening, ask the app for ``path``."""
     seen: list[int] = []
