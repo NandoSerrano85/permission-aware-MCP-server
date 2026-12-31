@@ -884,11 +884,11 @@ SERVED = {
     "TICKET_MCP_CIBA_CLIENT_ID",
     "TICKET_MCP_CIBA_CLIENT_SECRET",
     "TICKET_MCP_CIBA_SHOWS_DETAILS",
+    "TICKET_MCP_TENANTS",
+    "TICKET_MCP_TENANT",
 }
 # It does not start with one of these, each of a part that it does not have yet:
 NOT_PORTED = [
-    "TICKET_MCP_TENANTS",
-    "TICKET_MCP_TENANT",
     "TICKET_MCP_CEDAR_POLICIES",
     "TICKET_MCP_POLICY_ENGINE",
     "TICKET_MCP_TRACING",
@@ -934,7 +934,6 @@ def test_no_setting_of_the_python_server_is_unknown_to_the_go_server() -> None:
 def test_the_go_server_says_at_startup_what_it_lacks(tmp_path: Path, keys_url: str) -> None:
     """Nobody should take it for the whole server: it says so each time it starts."""
     lacks = [
-        "tenants",
         "Cedar policies",
         "tracing",
         "signed audit checkpoints",
@@ -950,7 +949,7 @@ def test_the_go_server_says_at_startup_what_it_lacks(tmp_path: Path, keys_url: s
     assert f'lacks="{", ".join(lacks)}"' in notice[0]
     # The README says the same, and each of them is a setting that stops it: see NOT_PORTED.
     readme = " ".join((ROOT / "README.md").read_text(encoding="utf-8").split())
-    assert "It does not have these yet: tenants, Cedar, tracing and signed checkpoints." in readme
+    assert "It does not have these yet: Cedar, tracing and signed checkpoints." in readme
     assert "says so in its log each time it starts" in readme
 
 

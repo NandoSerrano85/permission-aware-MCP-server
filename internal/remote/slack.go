@@ -69,6 +69,7 @@ type reply struct {
 
 // slackActions serves the endpoint, bound to one state store and scope file.
 type slackActions struct {
+	path     string
 	settings slack.Settings
 	answers  SlackAnswers
 	scopes   *domain.ScopePolicy
@@ -79,25 +80,25 @@ type slackActions struct {
 	gate     sync.Mutex
 }
 
-func newSlackActions(config Slack, base service.Config, log *slog.Logger) (*slackActions, error) {
+func newSlackActions(config Slack, path string, base service.Config, log *slog.Logger) (*slackActions, error) {
 	settings := config.Settings
 	if settings.BotToken == "" || settings.SigningSecret == "" || settings.Channel == "" ||
 		settings.TeamID == "" || config.Answers == nil {
 		return nil, unsafe("Slack approvals need a bot token, a signing secret, a channel and a workspace")
 	}
-	return &slackActions{settings: settings, answers: config.Answers, scopes: base.Policy, state: base.State,
+	return &slackActions{path: path, settings: settings, answers: config.Answers, scopes: base.Policy, state: base.State,
 		clock: base.Clock, log: log}, nil
 }
 
 // serve answers a request for the endpoint's path, and reports whether it was one.
 func (s *slackActions) serve(w http.ResponseWriter, r *http.Request) bool {
 	path := r.URL.Path
-	if path != slackPath {
-		if strings.TrimRight(path, "/") != slackPath {
+	if path != s.path {
+		if strings.TrimRight(path, "/") != s.path {
 			return false
 		}
 		// The same answer as for /mcp/, and what the Python server's router gives.
-		w.Header().Set("Location", (&url.URL{Path: slackPath, RawQuery: r.URL.RawQuery}).String())
+		w.Header().Set("Location", (&url.URL{Path: s.path, RawQuery: r.URL.RawQuery}).String())
 		w.Header().Set("Content-Length", "0") // which Go leaves out of the answer to a HEAD
 		w.WriteHeader(http.StatusTemporaryRedirect)
 		return true

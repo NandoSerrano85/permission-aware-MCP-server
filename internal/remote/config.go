@@ -29,6 +29,7 @@ const (
 const (
 	mcpPath      = "/mcp"
 	metadataPath = "/.well-known/oauth-protected-resource"
+	tenantsPath  = "/t/"
 )
 
 // Asymmetric only. "none" and the HMAC family are refused outright: with HS256 the
@@ -56,6 +57,9 @@ type Config struct {
 	// Slack is set where operators approve in Slack too. Without it there is no endpoint
 	// for Slack to call.
 	Slack *Slack
+	// Tenant is the tenant this is the server for, when one process serves several. All its
+	// paths are then under /t/<tenant>/.
+	Tenant string
 	// BackendFor, when set, is the ticketing system as each user's own account there. Each
 	// user is then held to their own rate limits by the ticketing system.
 	BackendFor func(user string) ports.TicketBackend
@@ -95,7 +99,12 @@ func (c Config) Check() error {
 		return unsafe("the public URL must be an http or https URL")
 	case public.User != nil:
 		return unsafe("the public URL must not hold a user name or password")
-	case strings.TrimRight(public.Path, "/") != mcpPath:
+	case c.Tenant != "" && domain.CheckTenantName(c.Tenant) != nil:
+		return unsafe("%v", domain.CheckTenantName(c.Tenant))
+	case strings.TrimRight(public.Path, "/") != c.prefix()+mcpPath:
+		if c.Tenant != "" {
+			return unsafe("tenant %s's public URL must end in %s", c.Tenant, c.prefix()+mcpPath)
+		}
 		return unsafe("the public URL must end in %s", mcpPath)
 	case strings.ContainsAny(c.PublicURL, "?#"):
 		return unsafe("the public URL must not have a query or fragment")
@@ -164,6 +173,14 @@ func (c Config) connectSources() string {
 	return strings.Join(append([]string{"'self'"}, slices.Compact(origins)...), " ")
 }
 
+// prefix is where this server's paths start: at the root, or under its tenant.
+func (c Config) prefix() string {
+	if c.Tenant == "" {
+		return ""
+	}
+	return tenantsPath + c.Tenant
+}
+
 // Resource is this server as a token names it: its public URL, with no slash after it.
 func (c Config) Resource() string { return strings.TrimRight(c.PublicURL, "/") }
 
@@ -187,7 +204,7 @@ func (c Config) algorithms() []string {
 // (RFC 9728).
 func (c Config) metadataURL() string {
 	public := split(c.PublicURL)
-	return public.Scheme + "://" + canonicalHost(public) + metadataPath + mcpPath
+	return public.Scheme + "://" + canonicalHost(public) + metadataPath + c.prefix() + mcpPath
 }
 
 // canonicalHost is the host and port without a port that goes without saying.

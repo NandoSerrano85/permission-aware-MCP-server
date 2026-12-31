@@ -504,6 +504,17 @@ evidence = [
   "tests/test_tenancy.py::test_a_token_opens_its_own_tenant_only",
   "tests/test_tenancy.py::test_one_tenant_cannot_read_approve_or_commit_anothers_change",
   "tests/test_tenancy.py::test_a_setting_left_unprefixed_is_refused_not_shared",
+  "internal/adapters/tenants_test.go::TestNothingOneTenantKeepsIsSeenOrChangedByAnother",
+  "internal/adapters/tenants_test.go::TestRowLevelSecurityHoldsForAQueryThatForgetsTheTenant",
+  "internal/adapters/tenants_test.go::TestARoleAboveRowLevelSecurityCannotServeTenants",
+  "internal/adapters/postgres_test.go::TestATenantAddedWhileTheServerRunsIsKeptApart",
+  "internal/remote/tenants_test.go::TestATokenOpensItsOwnTenantOnly",
+  "internal/remote/tenants_test.go::TestOneTenantCannotReadApproveOrCommitAnothersChange",
+  "internal/remote/tenants_test.go::TestNothingAnswersOutsideATenant",
+  "internal/cli/tenants_test.go::TestATenantSetupThatWouldNotHoldIsRefused",
+  "internal/cli/tenants_test.go::TestEverySettingIsATenantsOwnOrTheWholeServersForAReason",
+  "tests/test_go_tenants.py::test_every_path_answers_alike_and_only_with_its_own_tenants_token",
+  "tests/test_go_tenants.py::test_a_change_passes_between_the_servers_and_never_between_the_tenants",
 ]
 
 [[control]]

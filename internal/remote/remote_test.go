@@ -144,6 +144,7 @@ func public(kid string, key *rsa.PrivateKey) any {
 type rig struct {
 	*testing.T
 	*httptest.Server
+	prefix  string // of its paths, when it is one of several tenants
 	handler *remote.Handler
 	state   *sqlite.State
 	policy  *domain.ScopePolicy
@@ -211,7 +212,7 @@ func newRigOf(t *testing.T, extra string, change func(config *remote.Config, bas
 	server := httptest.NewServer(handler)
 	t.Cleanup(server.Close)
 	t.Cleanup(handler.Close)
-	return &rig{t, server, handler, state, policy, logs}
+	return &rig{t, server, "", handler, state, policy, logs}
 }
 
 type reply struct {
@@ -266,7 +267,7 @@ func (r *rig) post(method string, params map[string]any, bearer string, extra ma
 	maps.Copy(header, extra)
 	maps.DeleteFunc(header, func(_, value string) bool { return value == "" })
 	body := must(json.Marshal(map[string]any{"jsonrpc": "2.0", "id": 1, "method": method, "params": params}))
-	return r.send("POST", "/mcp", string(body), header)
+	return r.send("POST", r.prefix+"/mcp", string(body), header)
 }
 
 func (r *rig) tools(bearer string) []string {

@@ -50,8 +50,14 @@ const (
 type App struct {
 	Getenv         func(string) string
 	LookupEnv      func(string) (string, bool)
+	Environ        func() []string // every variable, as NAME=value: for the tenants' own
 	Stdin          io.Reader
 	Stdout, Stderr io.Writer
+
+	// Of a tenant: see forTenant.
+	tenant      string
+	unsettled   error
+	connections int32
 
 	// Clock and AnyUser are for the test build (internal/testserver) alone: no setting,
 	// variable or flag sets them. Clock tells the time to the server and the operator
@@ -79,7 +85,8 @@ type App struct {
 // New is the release build's App: the real clock, and only listed users.
 func New() *App {
 	return &App{
-		Getenv: os.Getenv, LookupEnv: os.LookupEnv, Stdin: os.Stdin, Stdout: os.Stdout, Stderr: os.Stderr,
+		Getenv: os.Getenv, LookupEnv: os.LookupEnv, Environ: os.Environ,
+		Stdin: os.Stdin, Stdout: os.Stdout, Stderr: os.Stderr,
 		Clock: func() float64 { return float64(time.Now().UnixMicro()) / 1e6 },
 	}
 }
@@ -88,6 +95,22 @@ func New() *App {
 type cliError string
 
 func (e cliError) Error() string { return string(e) }
+
+// siteError means that the ticketing system could not be asked about the scope file, or
+// does not have what it names. With several tenants, only that one is then not served.
+type siteError string
+
+func (e siteError) Error() string { return string(e) }
+
+// As makes it a problem the user can fix, as any cliError. It wraps nothing: what is
+// inside an error of a ticketing system could name its address.
+func (e siteError) As(target any) bool {
+	known, asked := target.(*cliError)
+	if asked {
+		*known = cliError(e)
+	}
+	return asked
+}
 
 func problem(format string, args ...any) error { return cliError(fmt.Sprintf(format, args...)) }
 
@@ -103,6 +126,7 @@ const usage = `usage: ticket-mcp {serve,approve,mode,state,tools,approvals,audit
   mode [normal|read-only|paused] show or change what the server may do
   state migrate                  create or update the PostgreSQL schema, as its owner
         [--grant-to ROLE]        also grant this role what the server needs, and nothing more
+  state add-tenant NAME          set up a tenant in the schema, as its owner
   tools [--json]                 print the SHA-256 of the tool definitions
   approvals                      with TICKET_MCP_BACKEND=tracker: serve the API people decide proposals through
         [--host HOST]            address to listen on (127.0.0.1)
@@ -110,6 +134,10 @@ const usage = `usage: ticket-mcp {serve,approve,mode,state,tools,approvals,audit
   audit {show,verify}            show or verify the audit log
         [--session NAME]         show: one session only
         [--expect-head SEQ:HASH] verify: also require this head, recorded earlier
+
+With PostgreSQL state, serve --http serves every tenant that TICKET_MCP_TENANTS names, each
+under /t/NAME/ and with its own settings behind its prefix, such as TENANT_ACME__TICKET_MCP_SCOPES.
+The other commands act on the one tenant that TICKET_MCP_TENANT names.
 
 This is the Go port, which is not complete. Settings come from TICKET_MCP_* environment variables.
 `
@@ -238,14 +266,6 @@ func (a *App) arguments(args []string, positional int, flags, takesValue []strin
 
 // --- settings ----------------------------------------------------------------------
 
-// refuseUnported stops a command whose settings ask for a part that is not ported yet.
-func (a *App) refuseUnported() error {
-	if a.Getenv("TICKET_MCP_TENANT") != "" {
-		return problem("TICKET_MCP_TENANT is set, and the Go server does not have it yet: use the Python server")
-	}
-	return nil
-}
-
 func inCheckout() bool {
 	_, err := os.Stat("config/scopes.toml")
 	return err == nil
@@ -267,6 +287,9 @@ func capitalize(s string) string {
 }
 
 func (a *App) policy() (*domain.ScopePolicy, error) {
+	if err := a.settled(); err != nil {
+		return nil, err
+	}
 	if a.backendKind() == trackerKind {
 		if err := a.trackerSettings(); err != nil {
 			return nil, err
@@ -318,15 +341,22 @@ type stateStore interface {
 
 // openState opens PostgreSQL when TICKET_MCP_STATE_URL is set, else the SQLite file.
 func (a *App) openState() (stateStore, error) {
-	if err := a.refuseUnported(); err != nil {
-		return nil, err
-	}
 	if url := a.Getenv("TICKET_MCP_STATE_URL"); url != "" {
-		state, err := postgres.Open(url, a.stateSchema(), postgres.Wait)
+		tenant, connections := domain.DefaultTenant, int32(postgres.Connections)
+		if a.tenant != "" {
+			tenant = a.tenant
+		}
+		if a.connections != 0 {
+			connections = a.connections
+		}
+		state, err := postgres.OpenTenant(url, a.stateSchema(), tenant, connections, postgres.Wait)
 		if err != nil {
 			return nil, err // not state: a nil *State would not be a nil stateStore
 		}
 		return a.ownStore(state)
+	}
+	if a.tenant != "" {
+		return nil, errTenantState
 	}
 	path, err := a.statePath()
 	if err != nil {
@@ -637,11 +667,11 @@ func (a *App) sharedAccount(kind string, policy *domain.ScopePolicy) (ports.Tick
 	backend.Retrying(nil)
 	if err != nil {
 		_ = backend.Close()
-		return nil, problem("could not check the scope file against %s: %v", system, err)
+		return nil, siteError(fmt.Sprintf("could not check the scope file against %s: %v", system, err))
 	}
 	if len(problems) > 0 {
 		_ = backend.Close()
-		return nil, problem("the scope file does not fit %s:\n  %s", system, strings.Join(problems, "\n  "))
+		return nil, siteError(fmt.Sprintf("the scope file does not fit %s:\n  %s", system, strings.Join(problems, "\n  ")))
 	}
 	return backend, nil
 }
@@ -765,9 +795,16 @@ func (a *App) service(policy *domain.ScopePolicy, users []string) (config servic
 }
 
 func (a *App) serve() error {
-	if a.Getenv("TICKET_MCP_TENANTS") != "" {
+	if a.Getenv(tenantsVariable) != "" {
 		return problem("TICKET_MCP_TENANTS is for remote mode (serve --http), where each request's token " +
 			"is checked against its tenant")
+	}
+	a, err := a.selected()
+	if err != nil {
+		return err
+	}
+	if err := a.settled(); err != nil {
+		return err
 	}
 	if settings, err := a.slackSettings(); err != nil {
 		return err
@@ -780,9 +817,6 @@ func (a *App) serve() error {
 		return problem("push approvals need remote mode (serve --http), with its identity provider")
 	}
 	if err := a.unportedServer(); err != nil {
-		return err
-	}
-	if err := a.refuseUnported(); err != nil {
 		return err
 	}
 	policy, err := a.policy()
@@ -823,6 +857,10 @@ func (a *App) serve() error {
 }
 
 func (a *App) approve(changeID string, yes bool) error {
+	a, err := a.selected()
+	if err != nil {
+		return err
+	}
 	policy, err := a.policy()
 	if err != nil {
 		return err
@@ -888,6 +926,10 @@ func (a *App) mode(positional []string) error {
 		return problem("argument mode: invalid choice: %s (choose from 'normal', 'read-only', 'paused')",
 			domain.Repr(positional[0]))
 	}
+	a, err := a.selected()
+	if err != nil {
+		return err
+	}
 	operator, err := a.operator()
 	if err != nil {
 		return err
@@ -913,13 +955,10 @@ func (a *App) mode(positional []string) error {
 	return nil
 }
 
-// state creates or updates the PostgreSQL schema, as its owner.
+// state creates or updates the PostgreSQL schema, or sets up a tenant in it, as its owner.
 func (a *App) state(p parsed) error {
 	if len(p.positional) == 0 || (p.positional[0] != "migrate" && p.positional[0] != "add-tenant") {
-		return problem("state needs migrate")
-	}
-	if p.positional[0] == "add-tenant" {
-		return problem("the Go server does not have tenants yet: use the Python server for state add-tenant")
+		return problem("state needs migrate or add-tenant")
 	}
 	url := a.Getenv("TICKET_MCP_STATE_OWNER_URL")
 	if url == "" {
@@ -927,6 +966,9 @@ func (a *App) state(p parsed) error {
 	}
 	if url == "" {
 		return problem("set TICKET_MCP_STATE_OWNER_URL (or TICKET_MCP_STATE_URL) to migrate")
+	}
+	if p.positional[0] == "add-tenant" {
+		return a.addTenant(url, p)
 	}
 	if len(p.positional) > 1 {
 		return problem("state migrate takes no tenant; it updates the schema for all of them")
@@ -972,6 +1014,9 @@ func (a *App) audit(p parsed) error {
 	}
 	expected, err := expectedHead(p.options)
 	if err != nil {
+		return err
+	}
+	if a, err = a.selected(); err != nil {
 		return err
 	}
 	state, err := a.openState()

@@ -41,7 +41,7 @@ const (
 	ApproveScope = "tickets:approve"
 
 	pagePath    = "/approve"
-	changesPath = pagePath + "/api/changes/"
+	changesPath = "/api/changes/" // under the page's own
 	// Refusals of the page are audited under this session.
 	pageSession = "approval-page"
 	pageChannel = "approval page"
@@ -73,6 +73,7 @@ type page struct {
 	clientID string
 	resource string
 	policy   string           // the page's content security policy
+	path     string           // where the page is
 	files    map[string]asset // by path
 	verify   func(text string) (token, error)
 	scopes   *domain.ScopePolicy
@@ -88,22 +89,22 @@ func newPage(config Config, base service.Config, verify func(string) (token, err
 		scopes: base.Policy, state: base.State, clock: base.Clock, push: base.Push, log: log,
 		policy: "default-src 'none'; script-src 'self'; style-src 'self'; connect-src " + config.connectSources() +
 			"; img-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
-		files: map[string]asset{},
+		path: config.prefix() + pagePath, files: map[string]asset{},
 	}
 	index, err := assets.ReadFile("assets/index.html")
 	if err != nil {
 		return nil, err
 	}
-	p.files[pagePath] = asset{"text/html; charset=utf-8", index}
+	p.files[p.path] = asset{"text/html; charset=utf-8", index}
 	for name, kind := range assetKinds {
 		body, err := assets.ReadFile("assets/" + name)
 		if err != nil {
 			return nil, err
 		}
-		p.files[pagePath+"/"+name] = asset{kind, body}
+		p.files[p.path+"/"+name] = asset{kind, body}
 	}
 	// What the page needs to sign an operator in.
-	p.files[pagePath+"/config.json"] = asset{"application/json", []byte(domain.Result.Encode(domain.Object{
+	p.files[p.path+"/config.json"] = asset{"application/json", []byte(domain.Result.Encode(domain.Object{
 		{Key: "issuer", Value: config.Issuer},
 		{Key: "client_id", Value: config.ApprovalClientID},
 		{Key: "resource", Value: config.Resource()},
@@ -115,13 +116,13 @@ func newPage(config Config, base service.Config, verify func(string) (token, err
 // has reports a path the page answers, by whatever method.
 func (p *page) has(path string) bool {
 	_, isFile := p.files[path]
-	_, isChange := changeIn(path)
-	return isFile || isChange || path == pagePath+"/api/overview"
+	_, isChange := p.changeIn(path)
+	return isFile || isChange || path == p.path+"/api/overview"
 }
 
 // changeIn is the change id that ends a path, which is any text without a slash.
-func changeIn(path string) (id string, found bool) {
-	id, found = strings.CutPrefix(path, changesPath)
+func (p *page) changeIn(path string) (id string, found bool) {
+	id, found = strings.CutPrefix(path, p.path+changesPath)
 	return id, found && id != "" && !strings.Contains(id, "/")
 }
 
@@ -141,7 +142,7 @@ func (p *page) serve(w http.ResponseWriter, r *http.Request) bool {
 	}
 	reading := r.Method == http.MethodGet || r.Method == http.MethodHead
 	file, isFile := p.files[path]
-	id, isChange := changeIn(path)
+	id, isChange := p.changeIn(path)
 	switch {
 	case isChange && r.Method == http.MethodPost:
 		p.guarded(w, r, id, p.approve)

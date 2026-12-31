@@ -14,7 +14,7 @@
 //     other than one entry forward, whoever asks. The server's role has no UPDATE or DELETE
 //     grant on the log either (sql/roles.sql).
 //   - Every row belongs to a tenant, named in each transaction, and row-level security keeps
-//     the others' rows from it. This server is always the "default" tenant.
+//     the others' rows from it. A store serves one tenant. A server for one is "default".
 //
 // The connection URL holds a credential. It comes from the environment only, and is never
 // logged or put in an error: the driver's own errors can quote it, so none leaves here.
@@ -41,16 +41,16 @@ import (
 const Wait = 10 * time.Second
 
 const (
-	retryEvery     = 250 * time.Millisecond
-	defaultTenant  = "default"
-	maxConnections = 10
+	retryEvery = 250 * time.Millisecond
+	// Connections is the most that the store of a server for one tenant holds at once.
+	Connections = 10
 	// Local to the transaction, so it cannot outlive it.
 	setTenant = "SELECT set_config('ticketmcp.tenant', $1, true)"
 	// Names the tenant, and says whether that is enough to keep it apart: row-level security
-	// holds this role back, or there is no other tenant. A role above it counts every
+	// holds this role back, or there is only the default tenant. A role above it counts every
 	// tenant's head.
 	fence = "SELECT set_config('ticketmcp.tenant', $1, true) = $1 AND " +
-		"(row_security_active('audit_head') OR (SELECT count(*) FROM audit_head) <= 1)"
+		"(row_security_active('audit_head') OR ($2 AND (SELECT count(*) FROM audit_head) <= 1))"
 	bypasses = UnavailableError("this database role bypasses row-level security, which is what keeps one " +
 		"tenant's data from another; connect as a role without SUPERUSER or BYPASSRLS")
 )
@@ -113,24 +113,34 @@ func checkSchemaName(schema string) error {
 
 // State is the state store. Every call takes a connection of its own from a pool.
 type State struct {
-	pool *pgxpool.Pool
-	wait time.Duration
+	pool   *pgxpool.Pool
+	tenant string
+	wait   time.Duration
 }
 
 var _ ports.StateStore = (*State)(nil)
 
-// Open connects, and refuses a schema this server does not know or a role that row-level
-// security does not hold back. wait is how long a call waits for a connection: Wait, but
-// in a test.
+// Open opens the store of a server for one tenant: see OpenTenant.
 func Open(url, schema string, wait time.Duration) (*State, error) {
+	return OpenTenant(url, schema, domain.DefaultTenant, Connections, wait)
+}
+
+// OpenTenant connects, and refuses a schema this server does not know, a tenant that was
+// never set up in it, or a role that row-level security does not hold back. connections is
+// the most it holds at once, so that no busy tenant takes another's. wait is how long a
+// call waits for one: Wait, but in a test.
+func OpenTenant(url, schema, tenant string, connections int32, wait time.Duration) (*State, error) {
 	if err := checkSchemaName(schema); err != nil {
 		return nil, err
+	}
+	if err := domain.CheckTenantName(tenant); err != nil {
+		return nil, UnavailableError(err.Error())
 	}
 	config, err := configure(url)
 	if err != nil {
 		return nil, UnavailableError("cannot connect to PostgreSQL: " + describe(err))
 	}
-	config.MinConns, config.MaxConns = 1, maxConnections
+	config.MinConns, config.MaxConns = 1, connections
 	path := pgx.Identifier{schema}.Sanitize()
 	config.AfterConnect = func(ctx context.Context, conn *pgx.Conn) error {
 		_, err := conn.Exec(ctx, "SET search_path TO "+path+"; SET statement_timeout = '15s'")
@@ -140,7 +150,7 @@ func Open(url, schema string, wait time.Duration) (*State, error) {
 	if err != nil {
 		return nil, UnavailableError("cannot connect to PostgreSQL: " + describe(err))
 	}
-	state := &State{pool: pool, wait: wait}
+	state := &State{pool: pool, tenant: tenant, wait: wait}
 	if err := state.check(schema); err != nil {
 		pool.Close()
 		return nil, err
@@ -148,8 +158,8 @@ func Open(url, schema string, wait time.Duration) (*State, error) {
 	return state, nil
 }
 
-// check refuses to start on a schema at another version, or where row-level security would
-// not keep the other tenants' rows from this server.
+// check refuses to start on a schema at another version, for a tenant it does not have, or
+// where row-level security would not keep the other tenants' rows from this server.
 func (s *State) check(schema string) error {
 	conn, err := s.acquire()
 	if err != nil {
@@ -164,9 +174,14 @@ func (s *State) check(schema string) error {
 		return UnavailableError(fmt.Sprintf("schema '%s' is at version %d; this server needs %d. "+
 			"Run `ticket-mcp state migrate` as the schema's owner", schema, version, SchemaVersion))
 	}
-	err = s.within(pgx.TxOptions{}, func(tx) error { return nil })
+	var heads int
+	err = s.within(pgx.TxOptions{}, func(t tx) error { return t.row("SELECT count(*) FROM audit_head").Scan(&heads) })
 	if err != nil && !errors.Is(err, bypasses) {
 		return UnavailableError("cannot read the schema: " + describe(err))
+	}
+	if err == nil && heads == 0 && s.tenant != domain.DefaultTenant {
+		return UnavailableError(fmt.Sprintf("tenant '%[1]s' is not set up in this database; run "+
+			"`ticket-mcp state add-tenant %[1]s` as the schema's owner", s.tenant))
 	}
 	return err
 }
@@ -239,7 +254,7 @@ func (t tx) row(query string, args ...any) pgx.Row {
 	return t.QueryRow(context.Background(), query, args...)
 }
 
-// within runs work in one transaction that sees the default tenant's rows and no other's.
+// within runs work in one transaction that sees this store's tenant's rows and no other's.
 // Every read and write of a tenant's data goes through here. The fence is checked every
 // time, not only at startup: a tenant may be added, or the role changed, meanwhile.
 func (s *State) within(options pgx.TxOptions, work func(tx) error) error {
@@ -251,7 +266,7 @@ func (s *State) within(options pgx.TxOptions, work func(tx) error) error {
 	return pgx.BeginTxFunc(context.Background(), conn, options, func(begun pgx.Tx) error {
 		t := tx{begun}
 		var apart bool
-		if err := t.row(fence, defaultTenant).Scan(&apart); err != nil {
+		if err := t.row(fence, s.tenant, s.tenant == domain.DefaultTenant).Scan(&apart); err != nil {
 			return err
 		}
 		if !apart {
@@ -586,7 +601,7 @@ func (s *State) AppendAudit(at float64, session, user, tool, argsHash, outcome, 
 	entry := domain.AuditEntry{At: at, Session: session, User: user, Tool: tool,
 		ArgsHash: argsHash, Outcome: outcome, Detail: detail}
 	err := s.within(pgx.TxOptions{}, func(t tx) error {
-		err := t.row(headQuery+" FOR UPDATE", defaultTenant).Scan(&entry.Seq, &entry.PrevHash)
+		err := t.row(headQuery+" FOR UPDATE", s.tenant).Scan(&entry.Seq, &entry.PrevHash)
 		if errors.Is(err, pgx.ErrNoRows) {
 			return AuditIntegrityError("the audit log's head is missing")
 		}
@@ -600,7 +615,7 @@ func (s *State) AppendAudit(at float64, session, user, tool, argsHash, outcome, 
 			return err
 		}
 		_, err = t.exec("UPDATE audit_head SET seq = $1, entry_hash = $2 WHERE tenant = $3",
-			entry.Seq, entry.EntryHash, defaultTenant)
+			entry.Seq, entry.EntryHash, s.tenant)
 		return err
 	})
 	var integrity AuditIntegrityError
@@ -627,7 +642,7 @@ func (s *State) AuditSnapshot() (all []domain.AuditEntry, head *domain.AuditHead
 			return err
 		}
 		var newest domain.AuditHead
-		switch err := t.row(headQuery, defaultTenant).Scan(&newest.Seq, &newest.EntryHash); {
+		switch err := t.row(headQuery, s.tenant).Scan(&newest.Seq, &newest.EntryHash); {
 		case err == nil:
 			head = &newest
 		case !errors.Is(err, pgx.ErrNoRows):

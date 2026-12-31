@@ -798,10 +798,10 @@ PostgreSQL state, the sample tickets, ServiceNow (with one shared account, or as
 person with `SERVICENOW_AUTH=per-user`), Jira Service Management and Zendesk, the
 approval page and the operators' console (`TICKET_MCP_APPROVAL_CLIENT_ID`), approving in
 Slack (the four `SLACK_` and `TICKET_MCP_SLACK_` settings), approving by push (the three
-`TICKET_MCP_CIBA_` settings), and the commands `approve`, `mode`, `state migrate`,
-`tools`, `audit show` and `audit verify`.
+`TICKET_MCP_CIBA_` settings), several tenants, and the commands `approve`, `mode`,
+`state migrate`, `state add-tenant`, `tools`, `audit show` and `audit verify`.
 
-It does not have these yet: tenants, Cedar, tracing and signed checkpoints.
+It does not have these yet: Cedar, tracing and signed checkpoints.
 This is on purpose, one part at a time. A setting for a part it lacks stops it at startup
 with an error that names the setting. It never starts and ignores one, because that would
 leave off a protection its operator asked for. A test checks every setting the Python
@@ -822,6 +822,10 @@ In remote mode it has limits the Python server lacks:
 | Stopping (`SIGTERM`, `SIGINT`) | 30 seconds for requests under way | They are cut off, and the exit status is 2 |
 
 Stopping ends open subscriptions at once. A second signal ends the server at once.
+
+Its tenants work as described under "Several tenants", with the same settings and the same
+refusals, and both servers can serve the same tenants from one database. A tenant cannot
+have the issue tracker (`TICKET_MCP_BACKEND=tracker`), which only the Go server has.
 
 Its approval page serves the Python server's own five files, byte for byte, and answers
 the page's calls with the same statuses, headers and JSON: `evals/vectors.json` holds

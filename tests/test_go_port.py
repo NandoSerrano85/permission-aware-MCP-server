@@ -316,19 +316,3 @@ def test_both_refuse_the_same_database_problems(
         assert pair.same("state", "migrate")[0] == 2
 
     with_pair(tmp_path, body, dict(pg_settings))
-
-
-def test_go_refuses_tenants_rather_than_serving_the_default_one(tmp_path: Path) -> None:
-    """Ignoring the setting would put one tenant's changes and audit entries in another's."""
-
-    async def body(pair: Pair) -> None:
-        pair.settings["TICKET_MCP_STATE_URL"] = "postgresql://nobody@127.0.0.1:1/nothing"
-        for arguments in (("state", "add-tenant", "acme"), ("state", "add-tenant")):
-            code, words = pair.operate("go", *arguments)
-            assert (code, "does not have tenants yet" in words) == (2, True), words
-        pair.settings["TICKET_MCP_TENANT"] = "acme"
-        for arguments in (("serve",), ("mode",), ("approve", "chg_1"), ("audit", "verify")):
-            code, words = pair.operate("go", *arguments)
-            assert (code, "TICKET_MCP_TENANT is set" in words) == (2, True), words
-
-    with_pair(tmp_path, body)

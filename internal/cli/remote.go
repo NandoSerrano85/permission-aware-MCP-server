@@ -7,6 +7,7 @@ import (
 	"net"
 	"net/http"
 	"os/signal"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -33,7 +34,9 @@ func (a *App) list(name string) []string {
 	return items
 }
 
-func (a *App) remoteConfig() (remote.Config, error) {
+// remoteConfig is remote mode's settings. tenant is set when one server serves several,
+// each at its own path.
+func (a *App) remoteConfig(tenant string) (remote.Config, error) {
 	var missing []string
 	for _, name := range []string{"TICKET_MCP_PUBLIC_URL", "TICKET_MCP_ISSUER", "TICKET_MCP_JWKS_URL"} {
 		if a.Getenv(name) == "" {
@@ -44,6 +47,7 @@ func (a *App) remoteConfig() (remote.Config, error) {
 		return remote.Config{}, problem("remote mode needs %s", strings.Join(missing, ", "))
 	}
 	config := remote.Config{
+		Tenant:    tenant,
 		PublicURL: a.Getenv("TICKET_MCP_PUBLIC_URL"), Issuer: a.Getenv("TICKET_MCP_ISSUER"),
 		JWKSURL:    a.Getenv("TICKET_MCP_JWKS_URL"),
 		Algorithms: a.list("TICKET_MCP_ALGORITHMS"), AllowedOrigins: a.list("TICKET_MCP_ALLOWED_ORIGINS"),
@@ -76,116 +80,34 @@ func address(options map[string]string) (string, error) {
 }
 
 // NotYet names the parts of the Python server that this one does not have yet.
-var NotYet = []string{"tenants", "Cedar policies", "tracing", "signed audit checkpoints"}
+var NotYet = []string{"Cedar policies", "tracing", "signed audit checkpoints"}
 
 // serveHTTP serves every user whose requests carry an access token, until it is told to stop.
 func (a *App) serveHTTP(options map[string]string) error {
 	if a.Getenv("TICKET_MCP_USER") != "" {
 		return problem("TICKET_MCP_USER is not used in remote mode, where each request's token names its user; unset it")
 	}
-	if domain.Strip(a.Getenv("TICKET_MCP_TENANTS")) != "" {
-		return problem("TICKET_MCP_TENANTS is set, and the Go server does not have it yet: use the Python server")
-	}
-	if err := a.unportedServer(); err != nil {
-		return err
-	}
-	if err := a.refuseUnported(); err != nil {
-		return err
-	}
 	at, err := address(options)
 	if err != nil {
 		return err
 	}
-	config, err := a.remoteConfig()
-	if err != nil {
-		return err
+	log := slog.New(slog.NewTextHandler(a.Stderr, nil))
+	var (
+		front    front
+		closeAll func()
+		where    slog.Attr
+	)
+	if a.Getenv(tenantsVariable) != "" {
+		where = slog.String("tenants", a.Getenv(tenantsVariable))
+		front, closeAll, err = a.tenants(log)
+	} else if a, err = a.selected(); err == nil {
+		where = slog.String("public_url", a.Getenv("TICKET_MCP_PUBLIC_URL"))
+		front, closeAll, err = a.handler(log, "")
 	}
-	policy, err := a.policy()
-	if err != nil {
-		return err
-	}
-	if !policy.HasSubjects() {
-		return problem("no user in the scope file has a subject, so no token could be accepted")
-	}
-	inSlack, err := a.slackSettings()
-	if err != nil {
-		return err
-	}
-	if inSlack != nil {
-		if a.backendKind() == trackerKind {
-			return problem("Slack approvals are not for TICKET_MCP_BACKEND=tracker, whose proposals a person decides " +
-				"in the tracker's own inbox")
-		}
-		operators := false
-		for _, scope := range policy.Users {
-			operators = operators || (scope.SlackUser != "" && scope.MayApprove)
-		}
-		if !operators {
-			return problem("Slack approvals are set up but no user in the scope file has both slack_user " +
-				"and may_approve, so no press could be accepted")
-		}
-	}
-	onDevices, err := a.pushSettings()
-	if err != nil {
-		return err
-	}
-	if onDevices != nil {
-		if a.backendKind() == trackerKind {
-			return problem("push approvals are not for TICKET_MCP_BACKEND=tracker, whose proposals a person decides " +
-				"in the tracker's own inbox")
-		}
-		operators := false
-		for _, scope := range policy.Users {
-			operators = operators || scope.PushApprovals
-		}
-		if !operators {
-			return problem("push approvals are set up but no user in the scope file has push_approvals")
-		}
-		if onDevices.ClientID == config.ApprovalClientID {
-			return problem("push approvals need a client of their own, not the approval page's")
-		}
-	}
-	var users []string // the ones a token can be for
-	for name, scope := range policy.Users {
-		if scope.Subject != "" {
-			users = append(users, name)
-		}
-	}
-	base, everyone, longest, closeAll, err := a.service(policy, users)
 	if err != nil {
 		return err
 	}
 	defer closeAll()
-	if everyone != nil {
-		config.BackendFor = everyone.For
-	}
-	log := slog.New(slog.NewTextHandler(a.Stderr, nil))
-	finish := func() {}
-	if inSlack != nil {
-		// One client for both: what is posted to the channel, and what a press is answered.
-		client := slack.NewClient(inSlack.BotToken, a.SlackTransport)
-		defer client.Close()
-		notifier := slack.NewNotifier(client, inSlack.Channel, log)
-		base.Notifier, finish = notifier, notifier.Wait
-		config.Slack = &remote.Slack{Settings: *inSlack, Answers: client}
-	}
-	unfollow := func() {}
-	if onDevices != nil {
-		client, err := ciba.NewClient(*onDevices, config.Issuer, config.Resource(), a.PushTransport)
-		if err != nil {
-			return problem("push approvals: %v", err)
-		}
-		defer client.Close()
-		approvals := push.New(push.Config{
-			Settings: *onDevices, Client: client, Policy: policy, State: base.State, Issuer: config.Issuer,
-			Verify: config.IDTokens(onDevices.ClientID, base.Clock), Clock: base.Clock, Log: log,
-		})
-		base.Push, unfollow = approvals, approvals.Close
-	}
-	handler, err := remote.New(config, base, log, longest)
-	if err != nil {
-		return err
-	}
 	// Said each time it starts, so that nobody takes it for the whole server. A setting for
 	// one of these has already stopped it by now: see unportedServer.
 	log.Warn("the Go server is not the whole server yet", "lacks", strings.Join(NotYet, ", "),
@@ -197,21 +119,133 @@ func (a *App) serveHTTP(options map[string]string) error {
 	if err != nil {
 		return problem("cannot listen on %s: %v", at, err)
 	}
-	server := remote.NewServer(handler)
+	server := remote.NewServer(front)
 	server.ErrorLog = slog.NewLogLogger(log.Handler(), slog.LevelWarn)
-	log.Info("serving", "address", listener.Addr().String(), "public_url", config.PublicURL)
-	err = serveUntil(stopping, server, listener, stopWithin, func() {
+	log.Info("serving", "address", listener.Addr().String(), where)
+	return serveUntil(stopping, server, listener, stopWithin, func() {
 		stop() // a second signal ends it at once
 		log.Info("stopping once the requests under way are answered")
-		handler.Close()
+		front.Close()
 	})
+}
+
+// front is what the HTTP server serves: one Handler, or the tenants'.
+type front interface {
+	http.Handler
+	Close() // ends the open subscriptions
+}
+
+// handler is one remote server, from one set of settings: a server for one tenant, or one
+// of several, each at its own path. closeAll is for when the last request has been answered.
+func (a *App) handler(log *slog.Logger, tenant string) (handler *remote.Handler, closeAll func(), err error) {
+	var closing []func()
+	closeAll = func() {
+		for _, step := range slices.Backward(closing) {
+			step()
+		}
+	}
+	refuse := func(err error) (*remote.Handler, func(), error) {
+		closeAll()
+		return nil, nil, err
+	}
+	if err := a.settled(); err != nil {
+		return refuse(err)
+	}
+	if err := a.unportedServer(); err != nil {
+		return refuse(err)
+	}
+	config, err := a.remoteConfig(tenant)
+	if err != nil {
+		return refuse(err)
+	}
+	policy, err := a.policy()
+	if err != nil {
+		return refuse(err)
+	}
+	if !policy.HasSubjects() {
+		return refuse(problem("no user in the scope file has a subject, so no token could be accepted"))
+	}
+	inSlack, err := a.slackSettings()
+	if err != nil {
+		return refuse(err)
+	}
+	if inSlack != nil {
+		if a.backendKind() == trackerKind {
+			return refuse(problem("Slack approvals are not for TICKET_MCP_BACKEND=tracker, whose proposals a person decides " +
+				"in the tracker's own inbox"))
+		}
+		operators := false
+		for _, scope := range policy.Users {
+			operators = operators || (scope.SlackUser != "" && scope.MayApprove)
+		}
+		if !operators {
+			return refuse(problem("Slack approvals are set up but no user in the scope file has both slack_user " +
+				"and may_approve, so no press could be accepted"))
+		}
+	}
+	onDevices, err := a.pushSettings()
+	if err != nil {
+		return refuse(err)
+	}
+	if onDevices != nil {
+		if a.backendKind() == trackerKind {
+			return refuse(problem("push approvals are not for TICKET_MCP_BACKEND=tracker, whose proposals a person decides " +
+				"in the tracker's own inbox"))
+		}
+		operators := false
+		for _, scope := range policy.Users {
+			operators = operators || scope.PushApprovals
+		}
+		if !operators {
+			return refuse(problem("push approvals are set up but no user in the scope file has push_approvals"))
+		}
+		if onDevices.ClientID == config.ApprovalClientID {
+			return refuse(problem("push approvals need a client of their own, not the approval page's"))
+		}
+	}
+	var users []string // the ones a token can be for
+	for name, scope := range policy.Users {
+		if scope.Subject != "" {
+			users = append(users, name)
+		}
+	}
+	base, everyone, longest, closeService, err := a.service(policy, users)
+	if err != nil {
+		return refuse(err)
+	}
+	closing = append(closing, closeService)
+	if everyone != nil {
+		config.BackendFor = everyone.For
+	}
+	if inSlack != nil {
+		// One client for both: what is posted to the channel, and what a press is answered.
+		client := slack.NewClient(inSlack.BotToken, a.SlackTransport)
+		notifier := slack.NewNotifier(client, inSlack.Channel, log)
+		base.Notifier = notifier
+		closing = append(closing, client.Close, notifier.Wait)
+		config.Slack = &remote.Slack{Settings: *inSlack, Answers: client}
+	}
+	if onDevices != nil {
+		client, err := ciba.NewClient(*onDevices, config.Issuer, config.Resource(), a.PushTransport)
+		if err != nil {
+			return refuse(problem("push approvals: %v", err))
+		}
+		approvals := push.New(push.Config{
+			Settings: *onDevices, Client: client, Policy: policy, State: base.State, Issuer: config.Issuer,
+			Verify: config.IDTokens(onDevices.ClientID, base.Clock), Clock: base.Clock, Log: log,
+		})
+		base.Push = approvals
+		// A push that nobody has answered by then approves nothing.
+		closing = append(closing, client.Close, approvals.Close)
+	}
+	handler, err = remote.New(config, base, log, longest)
+	if err != nil {
+		return refuse(err)
+	}
 	// What Slack was still being told when the last request was answered. Each call to it
 	// ends within its own time limit.
-	handler.Finish()
-	finish()
-	// A push that nobody has answered by now approves nothing.
-	unfollow()
-	return err
+	closing = append(closing, handler.Finish)
+	return handler, closeAll, nil
 }
 
 // serveUntil serves until stopping is done. Then it calls release, which ends what would

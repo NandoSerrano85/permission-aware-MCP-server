@@ -20,6 +20,7 @@ import (
 // Handler serves the MCP endpoint, the document that names its authorization server, and
 // the approval page when a client is set up for it.
 type Handler struct {
+	prefix     string // where its paths start: "", or "/t/" and its tenant
 	verifier   verifier
 	users      *directory
 	log        *slog.Logger
@@ -56,6 +57,7 @@ func New(config Config, base service.Config, log *slog.Logger, maxMessage int) (
 		return nil, err
 	}
 	h := &Handler{
+		prefix: config.prefix(),
 		verifier: verifier{issuer: config.Issuer, audience: config.Resource(), clock: base.Clock,
 			algorithms: config.signatures(), find: NewKeys(config.JWKSURL, time.Now).Find},
 		users: &directory{base: base, backendFor: config.BackendFor, sessions: map[string]string{}},
@@ -71,7 +73,7 @@ func New(config Config, base service.Config, log *slog.Logger, maxMessage int) (
 		}
 	}
 	if config.Slack != nil {
-		if h.slack, err = newSlackActions(*config.Slack, base, log); err != nil {
+		if h.slack, err = newSlackActions(*config.Slack, config.prefix()+slackPath, base, log); err != nil {
 			return nil, err
 		}
 	}
@@ -80,6 +82,50 @@ func New(config Config, base service.Config, log *slog.Logger, maxMessage int) (
 
 // Close ends the open subscriptions. Requests under way are not cut off.
 func (h *Handler) Close() { h.posts.Close() }
+
+// Tenants serves several tenants, each through a Handler of its own under /t/<tenant>/.
+// Which one is settled by the path alone, and proven by the token: its issuer and its
+// audience must be that tenant's, so that a token for one is refused at every other.
+type Tenants struct {
+	log    *slog.Logger
+	served map[string]*Handler // by the prefix of their paths
+}
+
+// NewTenants makes the front of the tenants' Handlers.
+func NewTenants(log *slog.Logger, handlers ...*Handler) (*Tenants, error) {
+	t := &Tenants{log: log, served: map[string]*Handler{}}
+	for _, h := range handlers {
+		if h.prefix == "" {
+			return nil, unsafe("every server served together needs its tenant")
+		}
+		if t.served[h.prefix] != nil {
+			return nil, unsafe("two servers for one tenant")
+		}
+		t.served[h.prefix] = h
+	}
+	return t, nil
+}
+
+// ServeHTTP hands the request to its tenant's Handler. One for no tenant finds nothing,
+// and is logged as every request is.
+func (t *Tenants) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	path := strings.TrimPrefix(r.URL.Path, metadataPath)
+	if name, found := strings.CutPrefix(path, tenantsPath); found {
+		name, _, _ = strings.Cut(name, "/")
+		if h := t.served[tenantsPath+name]; h != nil {
+			h.ServeHTTP(w, r)
+			return
+		}
+	}
+	logged(t.log, w, r, func(w http.ResponseWriter, _ *http.Request) { plain(w, http.StatusNotFound, "Not Found") })
+}
+
+// Close ends every tenant's open subscriptions.
+func (t *Tenants) Close() {
+	for _, h := range t.served {
+		h.Close()
+	}
+}
 
 // Finish returns once Slack has been told what came of every press answered so far, or
 // could not be. Each answer ends within the Slack client's time limit.
@@ -142,7 +188,9 @@ func inLog(user string) string {
 // subscription's when it ends. No header is ever logged, since that is where the token is,
 // and no query. The path is the client's own text: it is cut short, and the log's handler
 // quotes it, so it cannot start a line of its own.
-func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) { logged(h.log, w, r, h.route) }
+
+func logged(log *slog.Logger, w http.ResponseWriter, r *http.Request, answers http.HandlerFunc) {
 	began := time.Now()
 	answer := &recorder{ResponseWriter: w}
 	defer func() {
@@ -154,19 +202,20 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if !slices.Contains(loggedMethods, method) {
 			method = "OTHER"
 		}
-		h.log.Info("request", "method", method, "path", domain.Truncate(r.URL.Path, 200), "status", status,
+		log.Info("request", "method", method, "path", domain.Truncate(r.URL.Path, 200), "status", status,
 			"user", inLog(answer.user), "ms", time.Since(began).Milliseconds(), "from", r.RemoteAddr)
 	}()
-	h.route(answer, r)
+	answers(answer, r)
 }
 
 func (h *Handler) route(w http.ResponseWriter, r *http.Request) {
+	endpoint, metadata := h.prefix+mcpPath, metadataPath+h.prefix+mcpPath
 	switch r.URL.Path {
-	case mcpPath:
+	case endpoint:
 		h.serveMCP(w, r)
-	case metadataPath + mcpPath:
+	case metadata:
 		h.serveMetadata(w, r)
-	case mcpPath + "/", metadataPath + mcpPath + "/":
+	case endpoint + "/", metadata + "/":
 		http.Redirect(w, r, strings.TrimSuffix(r.URL.Path, "/"), http.StatusTemporaryRedirect)
 	default:
 		if (h.slack == nil || !h.slack.serve(w, r)) && (h.page == nil || !h.page.serve(w, r)) {
@@ -239,7 +288,7 @@ func (h *Handler) serveMCP(w http.ResponseWriter, r *http.Request) {
 	if unmarked {
 		h.log.Warn("the token was issued to a program, and its user is not marked as a service", "user", user)
 	}
-	if answer, logged := w.(*recorder); logged {
+	if answer, noted := w.(*recorder); noted {
 		answer.user = user
 	}
 	calls := h.users.service(user, caller)

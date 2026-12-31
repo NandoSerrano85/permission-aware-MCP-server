@@ -16,6 +16,14 @@ change what tools return.
 
 ### Added
 
+- Go server: several tenants, with the Python server's settings (`TICKET_MCP_TENANTS`,
+  `TICKET_MCP_TENANT`, `TENANT_<NAME>__...`), `ticket-mcp state add-tenant`, and the same
+  refusals. Each tenant has its own path, authorization server, scope file, ticketing
+  credentials, Slack app, operating mode, rate limits and audit chain, and PostgreSQL
+  row-level security keeps their rows apart. A tenant whose ticketing system fails the
+  check at startup is left out, and the others are served. `tests/test_go_tenants.py`
+  runs both servers side by side on one database.
+
 - Go server: approving by push through your identity provider (OpenID Connect CIBA, poll
   mode), with the Python server's three settings (`TICKET_MCP_CIBA_CLIENT_ID`,
   `TICKET_MCP_CIBA_CLIENT_SECRET`, `TICKET_MCP_CIBA_SHOWS_DETAILS`) and the same refusals
@@ -69,7 +77,7 @@ change what tools return.
   themselves, with a list of every field an answer may carry.
 
 - Go server: in remote mode it logs a warning each time it starts that names the parts
-  it lacks (tenants, Cedar policies, tracing, signed audit
+  it lacks (Cedar policies, tracing, signed audit
   checkpoints). A setting for one of them still stops it at startup.
 
 - Go server: `TICKET_MCP_BACKEND=jira` and `zendesk`, with the Python server's settings
