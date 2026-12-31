@@ -751,7 +751,8 @@ entry as one string; with them off, the Table API returns no journal text.
 The hash chain shows an edited or deleted entry, but whoever owns the state could
 rewrite the whole log with fresh hashes. A signed checkpoint closes that: it records
 the newest entry's number and hash, signed with an Ed25519 key. Kept where the operator
-cannot change it, it no longer matches a log that was rewritten or cut short.
+cannot change it, it no longer matches a log that was rewritten, or cut short, up to that
+entry. It says nothing of newer entries: sign often, and keep every checkpoint.
 
 ```bash
 ticket-mcp audit keygen --private-key audit.pem --public-key audit.pub   # once
@@ -861,23 +862,35 @@ verifies what the other wrote (`tests/test_go_checkpoints.py`). Its `audit` comm
 in these ways:
 
 - It is stricter about what no server writes. An export or a checkpoint that is not UTF-8,
-  is nested deeper than 200 levels, or has half a surrogate pair or a number of an entry
-  beyond 64 bits is refused (exit status 2). So is an export with a time that is not a
+  is nested deeper than 200 levels, names a field twice, or has half a surrogate pair or a
+  number of an entry beyond 64 bits is refused (exit status 2), and so is a checkpoint file
+  of more than 64 KiB. So is an export with a time that is not a
   number with a decimal point or an exponent, or that is too large, and one with a line
   longer than 16 MiB. A signature has one spelling: the bits that its last character has to
   spare must be zero.
 - `--after-seq` and the number in `--expect-head` are read in the digits 0 to 9 only, with a
   sign for the first, up to 64 bits.
-- `audit checkpoint` does not make a state file that is missing: it says so and exits 2. An
-  empty log is signed with a warning, because its checkpoint matches every log.
+- None of them makes a state file that is missing: they say so and exit 2. An empty log is
+  signed with a warning, because its checkpoint matches every log.
 - `audit verify` names the log that each checkpoint says it is of, so that a checkpoint of
-  another log can be told from a rewritten one.
-- The signing key must be a file, not a pipe. A public key may come through a pipe.
+  another log can be told from a rewritten one. It also says which entry the newest
+  checkpoint is of, since that one cannot show that newer entries were removed.
+- An option that the action does not use is refused, such as `audit export --out FILE`.
+- The names of files are printed with characters that do not print made visible.
+- The signing key must be a file, not a pipe. A public key may come through a pipe. A key
+  is looked for in the first 64 KiB of its file, and its lines must not be indented.
+- Exit status 1 means that the log or a checkpoint is broken, and nothing else. A file that
+  cannot be read or written, or a state file that is not a database, exits 2 with a message.
 - `audit keygen` refuses to write both keys to one file.
-- An answer that could not be written whole, to a full disk for example, is an error. This
-  holds for every command but `serve`.
+- An answer that could not be written whole, to a full disk for example, is an error, for
+  every command but `serve`. What the command did stands: a mode that was set stays set.
+  `approve` stops if the change could not be shown. An output that is closed (`>&-`) is not
+  noticed.
 - Tools of the issue tracker, which the Python server lacks, map to List, Read or Update
-  in OCSF events.
+  in OCSF events. A person's decision on a proposal maps to Other.
+
+On the command line, every option is written in full, `--` alone is not understood, and
+`--help` after any command prints the whole usage.
 
 Its traces work as under [Tracing](#tracing), with nothing to install and the same setting.
 `tests/test_go_tracing.py` sends both servers the same requests over HTTP and stdio, takes a

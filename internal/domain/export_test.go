@@ -79,6 +79,8 @@ func TestAnExportIsReadAsItIsWrittenOrNotAtAll(t *testing.T) {
 		"a list":             {"[1]", "line 1 is not an audit entry"},
 		"one field":          {`{"seq":1}`, "line 1 is not an audit entry"},
 		"one more":           {with("{", `{"more":1,`), "line 1 is not an audit entry"},
+		"a name twice":       {with("{", `{"user":"x",`), "line 1 names a field twice"},
+		"a name twice, same": {with("{", `{"user":"alice",`), "line 1 names a field twice"},
 		"another name":       {with(`"tool"`, `"tule"`), "line 1 is not an audit entry"},
 		"a number as text":   {with(`"seq":1,`, `"seq":"1",`), "wrong type"},
 		"a number, true":     {with(`"seq":1,`, `"seq":true,`), "wrong type"},
@@ -123,7 +125,10 @@ func TestAFileThatFailsHalfWayIsNoExport(t *testing.T) {
 	if !errors.Is(err, io.ErrUnexpectedEOF) || errors.As(err, &ofLine) {
 		t.Error(err)
 	}
-	if _, err = ReadExport(io.MultiReader(strings.NewReader(line+"\n"), io.LimitReader(endless{}, longestLine+1))); !errors.As(err, &ofLine) ||
+	if _, err := ReadExport(io.LimitReader(endless{}, 15<<20)); err == nil || err.Error() != "line 1 is not JSON" {
+		t.Error(err) // it is read: it is only not an entry
+	}
+	if _, err = ReadExport(io.MultiReader(strings.NewReader(line+"\n"), io.LimitReader(endless{}, 17<<20))); !errors.As(err, &ofLine) ||
 		err.Error() != "line 2 is longer than an entry" {
 		t.Error(err)
 	}
@@ -164,6 +169,13 @@ func TestEveryToolOfEitherKindOfServerHasAnActivity(t *testing.T) {
 				t.Errorf("%s: %v, not %s", tool.Name, got, want)
 			}
 		}
+	}
+}
+
+func TestAPersonsDecisionIsNotAnAgentsWrite(t *testing.T) {
+	event := OCSF(AuditEntry{Tool: ProposeChange, Session: DeskSession, Outcome: "refused"}, "log", "v")
+	if got, _ := event.Get("activity_name"); got != "Other" {
+		t.Error(got)
 	}
 }
 

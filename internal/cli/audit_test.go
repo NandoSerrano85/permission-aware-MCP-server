@@ -1,15 +1,22 @@
 package cli
 
 import (
+	"crypto/ed25519"
 	"database/sql"
+	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
+	"syscall"
 	"testing"
 
+	"github.com/NandoSerrano85/permission-aware-MCP-server/internal/adapters/sqlite"
 	"github.com/NandoSerrano85/permission-aware-MCP-server/internal/checkpoints"
 	"github.com/NandoSerrano85/permission-aware-MCP-server/internal/domain"
+	"github.com/NandoSerrano85/permission-aware-MCP-server/internal/service"
 )
 
 // auditRig is a state with a log of three entries, and a key.
@@ -210,10 +217,12 @@ func (d *fullDisk) Write(data []byte) (int, error) {
 
 func TestNoCommandSucceedsWhenWhatItSaysIsLost(t *testing.T) {
 	r := newAuditRig(t)
-	for _, c := range []struct{ action, says string }{
-		{"export", "the export"}, {"checkpoint", "the checkpoint"}, {"verify", "the answer"}, {"show", "the answer"},
+	const ran = "the answer could not be written; what the command did stands"
+	for _, c := range []struct{ command, says string }{
+		{"audit export", "the export could not be written"}, {"audit checkpoint", "the checkpoint could not be written"},
+		{"audit verify", ran}, {"audit show", ran}, {"mode", ran}, {"mode normal", ran}, {"tools", ran}, {"tools --json", ran}, {"audit --help", ran},
 	} {
-		args, says := []string{"audit", c.action}, "error: "+c.says+" could not be written\n"
+		args, says := strings.Fields(c.command), "error: "+c.says+"\n"
 		whole := r.ok(args...)
 		for _, room := range []int{0, len(whole) - 1} {
 			app, _, said := tenantApp(r.env)
@@ -266,7 +275,10 @@ func TestWhatNeedsNoStateNeedsNoTenant(t *testing.T) {
 func TestALogThatIsNotThereIsNotSigned(t *testing.T) {
 	r := newAuditRig(t)
 	r.env["TICKET_MCP_STATE"] = r.at("none/typo.sqlite")
-	r.says(exitError, "error: there is no state file typo.sqlite, so there is no log to sign", "audit", "checkpoint", "--out", r.at("cp.json"))
+	r.says(exitError, "error: there is no state file typo.sqlite, so there is no audit log", "audit", "checkpoint", "--out", r.at("cp.json"))
+	for _, action := range []string{"show", "verify", "export"} {
+		r.says(exitError, "error: there is no state file typo.sqlite, so there is no audit log", "audit", action)
+	}
 	for _, name := range []string{"none", "cp.json"} {
 		if _, err := os.Stat(r.at(name)); err == nil {
 			t.Errorf("it made %s", name)
@@ -274,7 +286,7 @@ func TestALogThatIsNotThereIsNotSigned(t *testing.T) {
 	}
 	// One that is there and empty is signed, with a word about what that is worth.
 	r.env["TICKET_MCP_STATE"] = r.at("new.sqlite")
-	r.ok("audit", "show")
+	r.ok("mode") // which makes it
 	app, out, said := tenantApp(r.env)
 	if code := app.Run([]string{"audit", "checkpoint"}); code != exitOK || !strings.HasPrefix(out.String(), "{") ||
 		said.String() != "warning: the log is empty, so this checkpoint matches every log\n" {
@@ -312,7 +324,161 @@ func TestAnOptionIsNotTheValueOfAnother(t *testing.T) {
 	} {
 		r.says(exitError, "expected one argument", append([]string{"audit"}, args...)...)
 	}
-	r.says(exitOK, `"log": "--out"`, "audit", "checkpoint", "--log-name=--out") // said on purpose
+	for _, value := range []string{"--out=my file.json", "--ou=my file", "--log-name=a b"} {
+		r.says(exitError, "argument --log-name: expected one argument", "audit", "checkpoint", "--log-name", value)
+	}
+	r.says(exitOK, `"log": "--my own log"`, "audit", "checkpoint", "--log-name", "--my own log") // as Python has it
+	r.says(exitOK, `"log": "--out"`, "audit", "checkpoint", "--log-name=--out")                  // said on purpose
 	r.says(exitOK, `"log": "- x"`, "audit", "checkpoint", "--log-name", "- x")
 	r.says(exitOK, `"seq":1`, "audit", "export", "--after-seq", "-1")
+}
+
+func TestAnOptionOfAnotherActionIsRefused(t *testing.T) {
+	r := newAuditRig(t)
+	for action, options := range map[string][]string{
+		"show": {"--session"}, "verify": {"--expect-head", "--log", "--checkpoint", "--public-key"}, "export": {"--format", "--after-seq", "--log-name"},
+		"checkpoint": {"--log-name", "--out"}, "keygen": {"--private-key", "--public-key"},
+	} {
+		for _, option := range auditOptions {
+			_, said := r.run("audit", action, option, r.at("none/x"))
+			refused := "audit " + action + " does not take " + option
+			if strings.Contains(said, refused) == slices.Contains(options, option) {
+				t.Errorf("%s %s: %s", action, option, said)
+			}
+		}
+	}
+}
+
+func TestVerifySaysHowFarACheckpointGoes(t *testing.T) {
+	r := newAuditRig(t)
+	const caution = "An export alone cannot show"
+	early := r.write("early.json", r.ok("audit", "checkpoint"))
+	short := r.write("short.jsonl", r.ok("audit", "export"))
+	r.ok("mode", "paused")
+	late := r.write("late.json", r.ok("audit", "checkpoint"))
+	whole := r.write("whole.jsonl", r.ok("audit", "export"))
+	verify := func(log string, files ...string) []string {
+		args := []string{"audit", "verify", "--log", log, "--public-key", r.at("a.pub")}
+		for _, file := range files {
+			args = append(args, "--checkpoint", file)
+		}
+		return args
+	}
+	const goes = "The newest checkpoint is of entry %s. It cannot show that entries after that one were removed."
+	r.says(exitOK, strings.Replace(goes, "%s", "3", 1), verify(short, early)...) // cut after it: all that can be said
+	r.says(exitOK, strings.Replace(goes, "%s", "4", 1), verify(whole, late, early)...)
+	r.says(exitBroken, "entries were removed", verify(short, late)...)
+	if said := r.ok(verify(whole, early)...); strings.Contains(said, caution) {
+		t.Error(said)
+	}
+	// One of an empty log speaks for no entry of any log.
+	r.env["TICKET_MCP_STATE"] = r.at("new.sqlite")
+	r.ok("mode")
+	r.ok("audit", "checkpoint", "--out", r.at("none.json"))
+	r.says(exitOK, caution, verify(whole, r.at("none.json"))...)
+}
+
+func TestWhatACheckpointHoldsIsMadeVisible(t *testing.T) {
+	r := newAuditRig(t)
+	var entry struct {
+		Head string `json:"head"`
+		Key  string `json:"key"`
+	}
+	if err := json.Unmarshal([]byte(r.ok("audit", "checkpoint")), &entry); err != nil {
+		t.Fatal(err)
+	}
+	key, err := checkpoints.PrivateKey(r.at("a.pem"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Signed by hand, since no server signs such a name or time.
+	for head, code := range map[string]int{entry.Head: exitOK, domain.Genesis: exitBroken} {
+		body := domain.Object{{Key: "format", Value: "ticket-mcp-audit-checkpoint/1"}, {Key: "head", Value: head}, {Key: "key", Value: entry.Key},
+			{Key: "log", Value: "a\x1b[2Jlog"}, {Key: "made_at", Value: "a\x1b[2Jtime"}, {Key: "seq", Value: 3}}
+		signature := base64.StdEncoding.EncodeToString(ed25519.Sign(key, []byte(domain.Canonical.Encode(body))))
+		text := domain.Canonical.Encode(append(body, domain.Field{Key: "signature", Value: signature}))
+		got, said := r.run("audit", "verify", "--public-key", r.at("a.pub"), "--checkpoint", r.write("a\x1b[2Jname", text))
+		for _, seen := range []string{"name", "log", "time"} {
+			if !strings.Contains(said, `a\x1b[2J`+seen) {
+				t.Errorf("%s is not shown: %q", seen, said)
+			}
+		}
+		if got != code || strings.Contains(said, "\x1b") {
+			t.Errorf("%d %q", got, said)
+		}
+	}
+}
+
+func TestSmallThingsAboutTheAuditCommands(t *testing.T) {
+	r := newAuditRig(t)
+	defer syscall.Umask(syscall.Umask(0o022))
+	r.ok("audit", "checkpoint", "--out", r.at("cp.json"))
+	if info, err := os.Stat(r.at("cp.json")); err != nil || info.Mode().Perm() != 0o644 {
+		t.Error(info.Mode(), err) // others are to keep a copy
+	}
+	_, head, _ := strings.Cut(strings.TrimSpace(r.ok("audit", "verify")), "head 3:")
+	r.says(exitBroken, "it no longer contains entry 2 as recorded", "audit", "verify", "--expect-head", "2:"+head)
+	first, _, _ := strings.Cut(r.ok("audit", "export"), "\n")
+	for _, seq := range []string{"0", "-1", "2"} {
+		log := r.write("odd.jsonl", strings.Replace(first, `"seq":1,`, `"seq":`+seq+`,`, 1))
+		r.says(exitError, "starts at entry "+seq, "audit", "verify", "--log", log)
+	}
+	for _, args := range [][]string{{"audit", "--help"}, {"audit", "verify", "-h"}, {"approve", "chg_x", "--help"}} {
+		r.says(exitOK, "usage: ticket-mcp", args...)
+	}
+}
+
+func TestAChangeThatCouldNotBeShownIsNotApproved(t *testing.T) {
+	r := newAuditRig(t)
+	r.env["TICKET_MCP_SCOPES"] = "../../config/scopes.toml"
+	state, err := sqlite.Open(r.env["TICKET_MCP_STATE"])
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = state.Close() }()
+	note := "Rebooted the AP."
+	change := domain.Change{WorkNote: &note}
+	if err := state.AddPending(domain.PendingChange{ChangeID: "chg_x", User: "alice", TicketNumber: "INC0010001", Change: change,
+		Fingerprint: domain.Fingerprint("alice", "INC0010001", "", change, 1),
+		CreatedAt:   1_000, ExpiresAt: 1_600, Risk: "normal", ApprovalsNeeded: 1}); err != nil {
+		t.Fatal(err)
+	}
+	approve := func(room int) (int, string) {
+		app, _, said := tenantApp(r.env)
+		app.Stdout = &fullDisk{room}
+		return app.Run([]string{"approve", "--yes", "chg_x"}), said.String()
+	}
+	approvers := func() int {
+		names, err := state.Approvals("chg_x")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return len(names)
+	}
+	if code, said := approve(10); code != exitError || said != "error: the change could not be shown, so it was not approved\n" || approvers() != 0 {
+		t.Errorf("%d %q, %d approved", code, said, approvers())
+	}
+	pending, err := state.Pending("chg_x")
+	if err != nil || pending == nil {
+		t.Fatal(err)
+	}
+	// Shown, and then the token is lost: the approval stands, and it says so.
+	if code, said := approve(len(service.Describe(*pending, nil)) + 1); code != exitError || !strings.Contains(said, "what the command did stands") || approvers() != 1 {
+		t.Errorf("%d %q, %d approved", code, said, approvers())
+	}
+}
+
+func TestExitStatus1MeansBrokenAndNothingElse(t *testing.T) {
+	r := newAuditRig(t)
+	if err := os.Symlink(r.at("nowhere/x"), r.at("dangling")); err != nil {
+		t.Fatal(err)
+	}
+	r.says(exitError, "cannot be written", "audit", "checkpoint", "--out", r.at("none/cp.json"))
+	r.says(exitError, "exists", "audit", "keygen", "--private-key", r.at("dangling"), "--public-key", r.at("n.pub"))
+	r.says(exitError, "the log name must be printable text", "audit", "checkpoint", "--log-name=\n")
+	r.says(exitOK, "written to "+r.at(`a\x1b[2J`), "audit", "checkpoint", "--out", r.at("a\x1b[2J"))
+	r.env["TICKET_MCP_STATE"] = r.write("notes.txt", strings.Repeat("not a database\n", 100))
+	for _, action := range []string{"show", "verify", "export", "checkpoint"} {
+		r.says(exitError, "error: ", "audit", action)
+	}
 }

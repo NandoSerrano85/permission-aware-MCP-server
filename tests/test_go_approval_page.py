@@ -212,7 +212,8 @@ def steady(answer: Any, *changes: str, by_the_clock: bool = False) -> Any:
 
     The console counts calls by the minute and draws them by the hour or day. The two
     servers are asked a moment apart, which may be on either side of an end of one, so
-    only a test that has waited for the middle (see ``settle``) compares those counts."""
+    only a test that has waited for the middle (see ``settle``) compares those counts. The
+    others compare the sum of what is drawn, and not who has called in this minute."""
     if not isinstance(answer, dict) or "status" not in answer:
         return re.sub(r"chg_[\w-]{16}", "<change>", json.dumps(answer))
     body = answer.get("body")
@@ -240,6 +241,7 @@ def steady(answer: Any, *changes: str, by_the_clock: bool = False) -> Any:
             }
             if not by_the_clock:
                 for user in limits["users"]:
+                    assert set(user) == {"user", "calls"}
                     within(user["calls"], 1, 1000)
                 body["limits"] = body["limits"] | {"users": "<those of this minute>"}
                 for drawn in ("calls", "approvals"):

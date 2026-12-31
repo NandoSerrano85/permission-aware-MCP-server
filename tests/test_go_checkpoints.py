@@ -20,7 +20,7 @@ from typing import Any
 import pytest
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import ec, ed448, rsa
-from test_go_port import Pair, call, with_pair
+from test_go_port import Pair, call, pg_settings, settings, with_pair
 from test_go_protocol import GO
 
 from ticketmcp.domain.audit import GENESIS, chain_hash
@@ -28,14 +28,18 @@ from ticketmcp.domain.audit_export import read_lines, to_line
 
 pytestmark = pytest.mark.skipif(not GO, reason="TICKET_MCP_TEST_GO_SERVER is not set")
 
+__all__ = ["pg_settings", "settings"]  # fixtures
+
 LANGUAGES = ("go", "python")
 KEY = "TICKET_MCP_AUDIT_SIGNING_KEY"
 
 
 def same(pair: Pair, *arguments: str) -> tuple[int, str]:
-    """What both say to one command: the same, but that Go names the log a checkpoint is of."""
+    """What both say to one command: the same, but that Go names the log a checkpoint is of
+    and says which entry the newest one is of."""
     code, said = pair.operate("go", *arguments)
     unnamed = re.sub(r"(checkpoint .*?) of the log .*?(,| matches)", r"\1\2", said)
+    unnamed = re.sub(r"The newest checkpoint is of entry \d+\. .*\n", "", unnamed)
     assert (code, unnamed) == pair.operate("python", *arguments), arguments
     return code, unnamed
 
@@ -99,7 +103,7 @@ def test_a_checkpoint_signed_by_either_verifies_with_both(
         private, public = keys(pair, maker)
         assert os.stat(private).st_mode & 0o777 == 0o600
         empty = str(tmp_path / "empty.json")
-        assert made(pair, "go", "audit", "show") == ""  # which makes the state
+        assert made(pair, "go", "mode") == "normal\n"  # which makes the state
         made(pair, signer, "audit", "checkpoint", "--out", empty)
         await logged(pair)
         # The signature is deterministic, so the files are the same to the byte.
@@ -161,7 +165,6 @@ def test_both_say_the_same_of_a_log_that_was_tampered_with(tmp_path: Path) -> No
             ("not an entry", '{"seq": 1}', 2, 2),
             ("a list", "[]", 2, 2),
             ("one more field", lines[0].replace("{", '{"more":1,', 1), 2, 2),
-            ("a field twice", lines[0].replace("{", '{"tool":"x",', 1), 0, 1),
             ("a number as text", lines[0].replace('"seq":1', '"seq":"1"'), 2, 2),
             ("a number with a point", lines[0].replace('"seq":1', '"seq":1.0'), 2, 2),
             ("text as a number", lines[0].replace('"user":"alice"', '"user":7'), 2, 2),
@@ -352,13 +355,12 @@ def test_go_refuses_what_no_server_writes(tmp_path: Path) -> None:
             "a time without end": line.replace(at[1], "1e999"),
             "a time, true": line.replace(at[1], "true"),
             "half a character": line.replace("alice", "\\ud800"),
+            "a name twice": line.replace("{", '{"user":"alice",', 1),
             "too deep": line.replace('"alice"', "[" * 300 + "]" * 300),
         }.items():
             assert text != line, name
             export = write(tmp_path, "odd.jsonl", text)
-            go, python = codes("audit", "verify", "--log", export)
-            assert go == 2, name
-            assert python != 0, name
+            assert codes("audit", "verify", "--log", export)[0] == 2, name
         for name, text in {
             "a number too long": json.dumps(signed | {"seq": int(TOO_LONG)}),
             "half a character": json.dumps(signed | {"log": "\ud800"}),
@@ -380,16 +382,33 @@ def test_go_refuses_what_no_server_writes(tmp_path: Path) -> None:
 def test_go_signs_no_log_that_is_not_there(tmp_path: Path) -> None:
     async def body(pair: Pair) -> None:
         keys(pair, "go")
-        assert pair.operate("go", "audit", "show") == (0, "")
+        assert pair.operate("go", "mode") == (0, "normal\n")
         code, said = pair.operate("go", "audit", "checkpoint")
         assert code == 0
         assert said.endswith("warning: the log is empty, so this checkpoint matches every log\n")
         pair.settings["TICKET_MCP_STATE"] = str(tmp_path / "gone.sqlite")
-        said = "error: there is no state file gone.sqlite, so there is no log to sign\n"
-        assert pair.operate("go", "audit", "checkpoint") == (2, said)
+        said = "error: there is no state file gone.sqlite, so there is no audit log\n"
+        for action in ("checkpoint", "verify", "show", "export"):
+            assert pair.operate("go", "audit", action) == (2, said)
         assert not (tmp_path / "gone.sqlite").exists()
 
     with_pair(tmp_path, body)
+
+
+def test_both_sign_from_either_kind_of_state(tmp_path: Path, settings: dict[str, str]) -> None:
+    async def body(pair: Pair) -> None:
+        _, public = keys(pair, "go")
+        await logged(pair)
+        files = []
+        for language in LANGUAGES:
+            files.append(str(tmp_path / f"{language}.json"))
+            made(pair, language, "audit", "checkpoint", "--out", files[-1])
+        given = ("--checkpoint", files[0], "--checkpoint", files[1], "--public-key", public)
+        code, said = same(pair, "audit", "verify", *given)
+        assert (code, said.count("matches, signed")) == (0, 2), said
+        assert pair.same("audit", "export")[0] == 0
+
+    with_pair(tmp_path, body, settings)
 
 
 def test_both_read_the_same_key_files(tmp_path: Path) -> None:

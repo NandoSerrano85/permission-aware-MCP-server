@@ -17,6 +17,14 @@ const defaultLogName = "ticket-mcp"
 
 var (
 	auditActions = []string{"show", "verify", "export", "checkpoint", "keygen"}
+	// What each of them takes. Another's option is refused: "export --out FILE" would write no file.
+	auditTakes = map[string][]string{
+		"show":       {"--session"},
+		"verify":     {"--expect-head", "--log", "--checkpoint", "--public-key"},
+		"export":     {"--format", "--after-seq", "--log-name"},
+		"checkpoint": {"--log-name", "--out"},
+		"keygen":     {"--private-key", "--public-key"},
+	}
 	auditOptions = []string{"--session", "--expect-head", "--log", "--checkpoint", "--public-key", "--private-key",
 		"--format", "--after-seq", "--log-name", "--out"}
 )
@@ -30,6 +38,11 @@ func (a *App) audit(p parsed) error {
 	if !slices.Contains(auditActions, action) {
 		return problem("argument action: invalid choice: %s (choose from '%s')", domain.Repr(action),
 			strings.Join(auditActions, "', '"))
+	}
+	for _, option := range auditOptions {
+		if _, given := p.options[option]; given && !slices.Contains(auditTakes[action], option) {
+			return problem("audit %s does not take %s", action, option)
+		}
 	}
 	form, given := p.options["--format"]
 	if given && form != "jsonl" && form != "ocsf" {
@@ -98,6 +111,9 @@ func (a *App) audit(p parsed) error {
 }
 
 func (a *App) auditLog() ([]domain.AuditEntry, *domain.AuditHead, error) {
+	if err := a.hasState(); err != nil {
+		return nil, nil, err
+	}
 	state, err := a.openState()
 	if err != nil {
 		return nil, nil, err
@@ -156,7 +172,8 @@ func clean(file string) string {
 	return file
 }
 
-// shown is a path as the Python server prints it: with no "." in it and no doubled slash.
+// shown is a path as the Python server prints it: with no "." in it and no doubled slash. What
+// does not print is made visible.
 func shown(file string) string {
 	var parts []string
 	for _, part := range strings.Split(file, "/") {
@@ -166,9 +183,9 @@ func shown(file string) string {
 	}
 	text := strings.Join(parts, "/")
 	if strings.HasPrefix(file, "/") {
-		return "/" + text
+		return "/" + domain.Visible(text)
 	}
-	return clean(text) // one that is nothing else is "."
+	return clean(domain.Visible(text)) // one that is nothing else is "."
 }
 
 type signedAs struct {
@@ -184,13 +201,13 @@ func readCheckpoints(p parsed) ([]signedAs, error) {
 	var found []signedAs
 	for _, file := range files {
 		name := checkpoints.FileName(file)
-		data, err := os.ReadFile(clean(file))
-		if err != nil {
+		read, err := checkpoints.ReadFile(clean(file))
+		var why checkpoints.Error
+		switch {
+		case errors.As(err, &why):
+			return nil, problem("the checkpoint %s: %v", name, why)
+		case err != nil:
 			return nil, problem("the checkpoint %s cannot be read", name)
-		}
-		read, err := checkpoints.Parse(data)
-		if err != nil {
-			return nil, problem("the checkpoint %s: %v", name, err)
 		}
 		found = append(found, signedAs{name, read})
 	}
@@ -228,7 +245,9 @@ func (a *App) verify(p parsed, entries []domain.AuditEntry, head *domain.AuditHe
 		say("AUDIT LOG BROKEN: it no longer contains entry %d as recorded", expected.Seq)
 		return errBroken
 	}
+	newest := 0 // the last entry that a checkpoint speaks for
 	for _, c := range signed {
+		newest = max(newest, c.Seq)
 		if id := checkpoints.KeyID(public); c.Key != id {
 			return problem("the checkpoint %s was signed by key %s, not by %s (key %s)", c.name, domain.Visible(c.Key),
 				checkpoints.FileName(keyFile), id)
@@ -250,7 +269,10 @@ func (a *App) verify(p parsed, entries []domain.AuditEntry, head *domain.AuditHe
 	if n := len(entries); n > 0 {
 		say("head %d:%s", entries[n-1].Seq, entries[n-1].EntryHash)
 	}
-	if export && len(signed) == 0 && expected == nil {
+	switch {
+	case newest > 0:
+		say("The newest checkpoint is of entry %d. It cannot show that entries after that one were removed.", newest)
+	case export && expected == nil: // with none, or of a log that was empty then, which proves nothing of this one
 		say("An export alone cannot show that its newest entries were removed: add a checkpoint.")
 	}
 	return nil
@@ -290,9 +312,6 @@ func (a *App) checkpoint(p parsed) error {
 	if err != nil {
 		return err
 	}
-	if err := a.hasState(); err != nil {
-		return err
-	}
 	entries, head, err := a.auditLog()
 	if err != nil {
 		return err
@@ -330,7 +349,7 @@ func (a *App) checkpoint(p parsed) error {
 }
 
 // hasState refuses to go on where a state file would be made to be looked into. A log that is
-// not there has nothing to sign, and a job with a wrong path must not report success.
+// not there is not an intact one, and a job with a wrong path must not report success.
 func (a *App) hasState() error {
 	if a.Getenv("TICKET_MCP_STATE_URL") != "" || a.tenant != "" { // a tenant needs a database: openState says so
 		return nil
@@ -340,7 +359,7 @@ func (a *App) hasState() error {
 		return err
 	}
 	if _, err := os.Stat(path); errors.Is(err, os.ErrNotExist) {
-		return problem("there is no state file %s, so there is no log to sign", checkpoints.FileName(path))
+		return problem("there is no state file %s, so there is no audit log", checkpoints.FileName(path))
 	}
 	return nil
 }

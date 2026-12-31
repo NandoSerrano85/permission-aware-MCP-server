@@ -90,13 +90,24 @@ func anyLineEnd(data []byte, atEnd bool) (advance int, line []byte, err error) {
 	return at + 1, data[:at], nil
 }
 
-func readLine(line string) (entry AuditEntry, err error) {
-	if !utf8.ValidString(line) || LoneSurrogate([]byte(line)) {
-		return entry, errors.New("is not JSON")
+// DecodeRecord reads JSON that is evidence: an entry of an export, or a checkpoint. What
+// could be read in two ways is refused, such as a name that is given twice. An error goes
+// on from the name of what was read, as in "line 3 is not JSON".
+func DecodeRecord(data []byte) (any, error) {
+	if !utf8.Valid(data) || LoneSurrogate(data) {
+		return nil, errors.New("is not JSON")
 	}
-	value, err := Decode([]byte(line))
+	value, err := decodeOnce(data)
+	if err != nil && !errors.Is(err, errNamedTwice) {
+		err = errors.New("is not JSON")
+	}
+	return value, err
+}
+
+func readLine(line string) (entry AuditEntry, err error) {
+	value, err := DecodeRecord([]byte(line))
 	if err != nil {
-		return entry, errors.New("is not JSON")
+		return entry, err
 	}
 	body, ok := value.(Object)
 	if !ok || len(body) != len(textFields)+2 {
@@ -144,6 +155,9 @@ func exportedTime(value any) (float64, bool) {
 	return at, err == nil
 }
 
+// DeskSession is the session that people's decisions on proposals are logged under.
+const DeskSession = "desk"
+
 type named struct {
 	id   int
 	name string
@@ -179,7 +193,7 @@ var (
 // this server's.
 func OCSF(e AuditEntry, log, version string) Object {
 	activity, known := activities[e.Tool]
-	if !known {
+	if !known || e.Session == DeskSession { // a person's decision, logged under the tool it is about
 		activity = otherActivity
 	}
 	status := named{99, "Other"}

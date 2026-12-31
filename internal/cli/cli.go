@@ -164,7 +164,8 @@ func (a *App) Run(args []string) int {
 	}
 	err := its.run(args)
 	if err == nil && out.failed {
-		err = problem("the answer could not be written") // so that nobody relies on half of it
+		// So that nobody relies on half of it, nor takes it that nothing was done.
+		err = problem("the answer could not be written; what the command did stands")
 	}
 	var known cliError
 	switch {
@@ -215,7 +216,7 @@ func parse(args []string, flags, takesValue []string) (parsed, error) {
 			out.options[name] = ""
 		case slices.Contains(takesValue, name):
 			if !joined {
-				if i++; i >= len(args) || isOption(args[i]) {
+				if i++; i >= len(args) || isOption(args[i], slices.Concat(flags, takesValue)) {
 					return out, problem("argument %s: expected one argument", name)
 				}
 				value = args[i]
@@ -234,6 +235,9 @@ func (a *App) run(args []string) error {
 		args = []string{"serve"}
 	}
 	command, rest := args[0], args[1:]
+	if slices.Contains(rest, "--help") || slices.Contains(rest, "-h") {
+		command = "help"
+	}
 	switch command {
 	case "-h", "--help", "help":
 		fmt.Fprint(a.Stdout, usage)
@@ -301,7 +305,11 @@ var negative = regexp.MustCompile(`^-(\d+|\d*\.\d+)$`)
 
 // isOption reports whether an argument stands for an option and not for the value of the one
 // before it, as Python's parser has it. "--name=--value" is how to give such a value.
-func isOption(arg string) bool {
+func isOption(arg string, known []string) bool {
+	if name, _, _ := strings.Cut(arg, "="); strings.HasPrefix(name, "--") && len(name) > 2 &&
+		slices.ContainsFunc(known, func(option string) bool { return strings.HasPrefix(option, name) }) {
+		return true // whatever follows, spaces too: "--out=my file"
+	}
 	return len(arg) > 1 && arg[0] == '-' && !strings.Contains(arg, " ") && !negative.MatchString(arg)
 }
 
@@ -950,7 +958,9 @@ func (a *App) approve(changeID string, yes bool) error {
 	if err != nil {
 		return err
 	}
-	fmt.Fprintln(a.Stdout, service.Describe(*pending, approvers))
+	if _, err := fmt.Fprintln(a.Stdout, service.Describe(*pending, approvers)); err != nil {
+		return problem("the change could not be shown, so it was not approved")
+	}
 	if err := service.ShowTo(state, *pending, operator, "terminal", a.Clock()); err != nil {
 		return err
 	}
