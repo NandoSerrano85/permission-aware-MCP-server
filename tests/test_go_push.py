@@ -360,17 +360,15 @@ def test_on_go_a_no_is_not_lost_when_someone_else_approves_first(
     """The README lists this among what differs, so there is no Python server here."""
     [server] = serve(languages=("go",))
     provider = server.provider
-    provider.interval = 4
     change = server.preview(MOVE)["change_id"]
-    server.wait(lambda: provider.polls == 1)
-    # Before the next poll carol says no and frank, who has not heard, approves on the page.
-    provider.say(CAROL, "access_denied")
     fingerprint = server.page(change)["body"]["fingerprint"]
     done = server.page(change, method="POST", body=json.dumps({"fingerprint": fingerprint}))
-    assert provider.polls == 1, "too slow to test this"
     assert server.page(change)["body"]["status"] == "approved"
+    # Carol's phone still asks, for as long as nothing is committed, and then she says no.
+    asked = provider.polls
+    server.wait(lambda: provider.polls >= asked + 3)
+    provider.say(CAROL, "access_denied")
     server.wait_logged("refused")
-    assert provider.polls == 2
     assert server.page(change)["body"]["status"] == "rejected"
     said = server.commit(change, approval_token=done["body"]["token"])
     assert "an operator rejected this change on their device" in said
