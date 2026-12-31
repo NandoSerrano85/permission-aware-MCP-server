@@ -432,12 +432,16 @@ approving.
 
 **A push cannot easily be used to wear an operator down.** At most two a minute go to an
 operator and three a minute out for one requester. A rejection closes the change, and no
-push goes out for that requester for ten minutes. These limits are kept in the state
-store, so they outlive a restart and hold for every server process that uses the same
-store: across machines, that means PostgreSQL. One limit is each process's own: an
-operator has one unanswered push at a time from it, so with several replicas, or after a
-restart, they can have more than one waiting. An ignored push changes nothing: the change
-still waits for the page, the terminal or Slack.
+push goes out for that requester for ten minutes. The server hears a "no" only when it
+next asks the provider, at the interval the provider sets (often 5 seconds), so one given
+near the end of a push can go unheard: in the last interval with the Go server, and up to
+one interval more with the Python server. The limits are kept in the state store, so they
+outlive a restart and hold for every server process that uses the same store: across
+machines, that means PostgreSQL. The ten minutes stop pushes and nothing else: that
+requester's agent can still preview, and the page, the terminal and Slack still approve.
+One limit is each process's own: an operator has one unanswered push at a time from it, so
+with several replicas, or after a restart, they can have more than one waiting. An ignored
+push changes nothing: the change still waits for the page, the terminal or Slack.
 
 An approval counts only with an ID token, signed by the issuer for the push client,
 naming the operator who was asked. Like Slack's, push approvals count in the
@@ -857,9 +861,10 @@ Approving by push works as [above](#approving-by-push), with the same three sett
 same words on the phone and the same answers to the agent: `evals/vectors.json` holds 177
 cases of what the Python server asked an identity provider, how long it waited between
 questions, what it made of the answers and what it wrote to the audit log. The Go tests
-replay them, and `tests/test_go_push.py` runs both servers side by side, each with a
-stand-in identity provider on the same machine. **No test asks a real identity provider,
-and neither server has been used with one**: `docs/PUSH_SANDBOX_CHECKLIST.md` is the list
+replay them, all but five exactly (those that a "no" on the phone changes, below), and
+`tests/test_go_push.py` runs both servers side by side, each with a stand-in
+identity provider on the same machine. **No test asks a real identity provider, and
+neither server has been used with one**: `docs/PUSH_SANDBOX_CHECKLIST.md` is the list
 to run with a test provider first. What differs in the Go server:
 
 - Asking the identity provider one thing may take 10 seconds in all, and an answer may be
@@ -868,8 +873,31 @@ to run with a test provider first. What differs in the Go server:
 - An interval between questions longer than 300 seconds is waited for only that long,
   which is as long as any push lasts.
 - `true` in place of a number of seconds is not a number, and the usual one is used.
-- A rejection is carried out as far as it can be. If the state store fails at one step,
-  such as the pause in pushes, the others, such as closing the change, still happen.
+- A rejection is carried out as far as it can be. If the state store fails at one step, such
+  as closing the change, that step is tried up to five times, a second later and then twice
+  as long each time, and the others still happen. Nothing is tried again once the answer is
+  30 seconds old, or 5 while the server is stopping. The audit log says so if the change
+  could not be closed, or was committed first, or if pushes could not be paused. An approval
+  on the phone, and what the audit log says of how a push ended, are tried again likewise,
+  so a line can be there twice.
+- If the change is approved some other way while the phone still asks, the server goes on
+  asking for the phone's answer. A "no" closes the change for as long as it is not
+  committed, and pauses pushes. Once it is committed the server asks one more time, and a
+  "no" then only pauses pushes. This holds for the operator who gave that approval too, so
+  to be rid of a prompt that is no longer needed, let it run out. Until then, or until the
+  change is committed, no other push goes to that phone. The audit log says that the "no"
+  overrules the approval.
+- A "no" that the server reads up to three seconds before the push runs out is a rejection.
+  Read later, it is not: some providers, Auth0 among them, use the same answer for a request
+  that ran out. Setting the machine's clock back while a push waits does not move that line.
+  Setting it forward can end a push early, which the audit log calls `push-expired`.
+- An ID token that comes for a change already approved some other way is still checked, and
+  one for the wrong person is in the audit log.
+- A commit that comes just as an operator says no is told that the change was rejected, and
+  not that it is being committed.
+- A question to the provider that fails is in the log, also when the next one succeeds. A
+  state store that cannot be read is read again until the push runs out, and does not count
+  as a fault of the provider's.
 - An ID token made more than 30 seconds before the operator was asked is refused, and so is
   one whose `azp` names another client.
 - What goes to `localhost` goes to a loopback address or is not sent, and never through a

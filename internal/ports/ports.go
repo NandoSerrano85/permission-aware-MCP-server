@@ -108,6 +108,9 @@ type StateStore interface {
 	Approve(changeID, fingerprint, tokenHash string, tokenExpiresAt float64, approvedBy string) (bool, error)
 	// MarkUsed claims the change for one commit; false if it was already used.
 	MarkUsed(changeID string, at float64) (bool, error)
+	// CloseWith claims the change as MarkUsed does and keeps its outcome, in one step, so that
+	// nothing finds it claimed and cannot tell why.
+	CloseWith(changeID, outcome string, at float64) (bool, error)
 	// RecordOutcome keeps what a claimed change's commit returned, once.
 	RecordOutcome(changeID, outcome string) (bool, error)
 	// AddApproval records one operator's approval of the change that has this fingerprint,

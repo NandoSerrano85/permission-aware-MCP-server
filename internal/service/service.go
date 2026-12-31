@@ -721,8 +721,7 @@ func (s *Service) CommitChange(changeID, approvalToken string) (domain.Object, e
 	}
 	// Say that an operator rejected this user's change.
 	if pending != nil && pending.User == s.User && domain.WasRejected(pending.Outcome) {
-		return nil, s.deny(tool, arguments, "refused: "+domain.Rejected,
-			pending.ChangeID+" was rejected by an operator", "refused")
+		return nil, s.denyRejected(arguments, changeID)
 	}
 	if domain.IsRepeat(pending, s.User, approvalToken) {
 		return s.repeat(arguments, *pending)
@@ -754,10 +753,20 @@ func (s *Service) CommitChange(changeID, approvalToken string) (domain.Object, e
 		return nil, err
 	}
 	if !claimed {
+		// It may be an operator's rejection that came first, and no commit.
+		if closed, err := s.State.Pending(changeID); err == nil && closed != nil && domain.WasRejected(closed.Outcome) {
+			return nil, s.denyRejected(arguments, changeID)
+		}
 		return nil, s.deny(tool, arguments, "refused: "+inFlight,
 			"change was already claimed by another commit (lost a race)", "refused")
 	}
 	return s.write(arguments, *pending, ticket)
+}
+
+// denyRejected refuses to commit a change that an operator rejected.
+func (s *Service) denyRejected(arguments domain.Object, changeID string) error {
+	return s.deny(domain.WriteTool, arguments, "refused: "+domain.Rejected,
+		changeID+" was rejected by an operator", "refused")
 }
 
 // whyNotReleased is what to tell a commit without a token about the user's own open change,

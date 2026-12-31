@@ -10,6 +10,9 @@ change what tools return.
 - Go server: what is sent to `localhost` over plain HTTP goes to a loopback address or is
   not sent, whatever the name resolves to, and never through a proxy named in the
   environment, however the name is spelled.
+- Go server: a "no" on the phone also counts when someone else has approved the change, as
+  long as it is not committed yet, and when the push is about to run out. It is not lost
+  when the state store fails for a moment.
 
 ### Added
 

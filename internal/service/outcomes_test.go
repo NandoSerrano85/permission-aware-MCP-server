@@ -215,7 +215,12 @@ func TestARepeatNeedsTheTokenAndTheUser(t *testing.T) {
 // losing is a store in which another commit claims the change first.
 type losing struct{ *sqlite.State }
 
-func (losing) MarkUsed(string, float64) (bool, error) { return false, nil }
+func (s losing) MarkUsed(changeID string, at float64) (bool, error) {
+	if claimed, err := s.State.MarkUsed(changeID, at); err != nil || !claimed {
+		return false, err
+	}
+	return s.State.MarkUsed(changeID, at)
+}
 
 func TestACommitInFlightWritesNothingMore(t *testing.T) {
 	w := newWorld(t)
@@ -238,6 +243,28 @@ func TestACommitInFlightWritesNothingMore(t *testing.T) {
 	refused(t, err, "already being committed")
 	if !strings.Contains(w.last().Detail, "lost a race") || len(w.fake.Notes("INC0010001")) != 0 {
 		t.Fatal(w.last())
+	}
+}
+
+// overruled is a store in which an operator's rejection closes a change just before a commit
+// would claim it.
+type overruled struct{ *sqlite.State }
+
+func (s overruled) MarkUsed(changeID string, at float64) (bool, error) {
+	if closed, err := s.CloseWith(changeID, domain.KeptRefusal(domain.Rejected), at); err != nil || !closed {
+		return false, err
+	}
+	return s.State.MarkUsed(changeID, at)
+}
+
+func TestACommitThatLosesToARejectionIsToldSo(t *testing.T) {
+	w := newWorld(t)
+	changeID, token := w.approved(nil)
+	_, err := w.serviceWith(service.Config{User: "alice", State: overruled{w.state}}).CommitChange(changeID, token)
+	refused(t, err, domain.Rejected)
+	if e := w.last(); e.Outcome != "refused" || !strings.HasSuffix(e.Detail, "was rejected by an operator") ||
+		len(w.fake.Notes("INC0010001")) != 0 {
+		t.Fatal(e)
 	}
 }
 

@@ -55,6 +55,8 @@ Run it in a tenant or realm made for testing, with users made for testing.
 | Reject on the phone | The change is closed, and a commit says an operator rejected it. No push goes out for that requester for ten minutes |
 | Ignore a push until it runs out | The audit log says `push-expired`, not `refused`. The change can still be approved on the page |
 | Approve on the page while the phone is still asking, then approve on the phone | The page's token is the one that works. The phone's answer changes nothing |
+| Go server only: approve on the page while the phone is still asking, do not commit, wait a minute, then reject on the phone | Within one interval the change is closed, and a commit with the page's token says an operator rejected it. The audit log says the "no" overrules the approval |
+| Go server only: reject on the phone in the last half minute before the push runs out | The audit log says `refused`, not `push-expired`. In the very last interval it may say `push-expired`: the server does not ask again |
 | Stop the server while a phone is asking, start it, then approve on the phone | Nothing is approved. The change still waits for the page |
 
 ## 4. Showing the whole change
@@ -71,13 +73,21 @@ Only if the operators' app displays `authorization_details`. Register the type
 ## 5. What only a real provider can tell
 
 - [ ] What it answers when an operator **ignores** a request until it runs out:
-      `expired_token`, or `access_denied`. The server takes an `access_denied` that it
-      reads within one interval of the deadline as an ignored request. If the provider
-      sends it earlier, an ignored push would pause pushes for ten minutes.
+      `expired_token`, or `access_denied`, which Auth0's reference gives for both. The Go
+      server takes an `access_denied` for a rejection until three seconds before the time to
+      answer is over (the `expires_in` the provider named, or the time asked for if that is
+      less), and for an ignored request after that. The Python server draws the line one
+      interval earlier. If the provider sends it before its own time is over, an ignored
+      push closes the change and pauses pushes for ten minutes.
+- [ ] What it answers when the operator **approves** and the provider's own sign-in policy
+      then refuses, if it has such policies. An `access_denied` counts as the operator's
+      "no": the audit log says that they rejected the change, and in the Go server it
+      overrules an approval given elsewhere.
 - [ ] The `interval` and `expires_in` it answers with, and whether it ever says
       `slow_down`. The server learns of an answer only when it next asks, so a rejection
       takes effect up to one interval after it is given. A few seconds is what to want: if
-      it is a minute or more, do not rely on rejections by push.
+      it is a minute or more, do not rely on rejections by push. One given after the
+      last time the server asks is not heard at all.
 - [ ] Whether the ID token's `aud` is the push client's id, its `sub` the user's subject,
       and its algorithm the one the server accepts; and, for the Go server, whether its
       `iat` is no earlier than the push and its `azp`, if it has one, the push client's id.

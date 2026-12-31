@@ -54,6 +54,16 @@ const (
 	afterRejectionSeconds = 600
 	failuresBeforeGivenUp = 3
 	slowDownBy            = 5
+	// A provider may end a request this many seconds early: it may keep time in whole seconds,
+	// and the machine that ends a request may not agree about the time with the one that took it.
+	margin = 3
+	// What an answer does to the store is tried this often, a second after the first fault and
+	// then twice as long each time, but nothing is tried again once the answer is this many
+	// seconds old, or this many while the server is stopping. The store may take ten seconds
+	// to fail once.
+	storeTries      = 5
+	storeSeconds    = 30
+	stoppingSeconds = 5
 )
 
 // The characters every provider accepts in a binding message (Auth0 is the strictest).
@@ -114,6 +124,7 @@ type request struct {
 	shown             domain.PendingChange
 	started           ciba.Started
 	asked, deadline   float64
+	begun             time.Time // asked, on the clock that nobody can set
 }
 
 // Approvals sends pushes, follows each to its answer and records the approvals.
@@ -127,6 +138,7 @@ type Approvals struct {
 	closed bool
 
 	// What a test puts something else in place of.
+	now     func() time.Time // only for the time between two of them, which nobody can set
 	spawn   func(func())
 	wait    func(seconds float64) (stopping bool)
 	shuffle func(names []string)
@@ -135,6 +147,7 @@ type Approvals struct {
 // New makes Approvals. Close it before the state is closed.
 func New(config Config) *Approvals {
 	p := &Approvals{Config: config, stopping: make(chan struct{}), asked: map[string]bool{}}
+	p.now = time.Now
 	p.spawn = func(follow func()) { go follow() }
 	p.wait = p.waitFor
 	p.shuffle = func(names []string) {
@@ -282,7 +295,7 @@ func (p *Approvals) withinLimits(operator, requester string, now float64) (bool,
 
 func (p *Approvals) start(operator string, pending domain.PendingChange, binding string, details []any,
 	lifetime int) (bool, error) {
-	now := p.Clock()
+	now, begun := p.Clock(), p.now()
 	if within, err := p.withinLimits(operator, pending.User, now); err != nil || !within {
 		return false, err
 	}
@@ -301,7 +314,7 @@ func (p *Approvals) start(operator string, pending domain.PendingChange, binding
 		return false, err
 	}
 	made := request{operator: operator, subject: scope.Subject, shown: pending, started: started,
-		asked: now, deadline: now + min(float64(lifetime), started.ExpiresIn)}
+		asked: now, deadline: now + min(float64(lifetime), started.ExpiresIn), begun: begun}
 	p.spawn(func() { p.follow(made) })
 	return true, nil
 }
@@ -320,87 +333,185 @@ func (p *Approvals) follow(r request) {
 	}
 }
 
-// poll asks for the answer until there is one, or the time for it is over, or the change is
-// decided some other way.
+// at is the time for a push's deadline. The server's clock may be set back while the push
+// waits, which must not give it longer than the provider does. The other clock may stand
+// still while the machine sleeps. The later of the two is right in both cases. If the
+// server's clock is set forward, the push ends early, and approves and rejects nothing.
+func (p *Approvals) at(r request) float64 {
+	return max(p.Clock(), r.asked+p.now().Sub(r.begun).Seconds())
+}
+
+// poll asks for the answer until there is one, or the time for it is over. A change that was
+// approved some other way can still be rejected here until it is committed, and one that was
+// committed is asked about only until it is known whether the answer was already no.
 func (p *Approvals) poll(r request) error {
 	changeID := r.shown.ChangeID
 	interval, failures := r.started.Interval, 0
+	end := func(outcome, detail string) error { return p.record(p.now(), r, outcome, detail) }
 	// No push lasts longer than maxLifetime, so no longer wait could end in a poll.
 	for !p.wait(min(interval, maxLifetime)) {
+		over := p.at(r) >= r.deadline
 		pending, err := p.State.Pending(changeID)
 		if err != nil {
-			return err
+			if over {
+				return errors.Join(err, end("push-failed", "given up: the state store cannot be read"))
+			}
+			p.Log.Warn("a pushed change could not be read, and will be again", "change", changeID, "reason", err)
+			continue
 		}
-		if pending == nil || pending.UsedAt != nil || pending.TokenHash != nil {
-			return nil // decided some other way
+		if pending == nil || domain.WasRejected(pending.Outcome) {
+			p.Log.Info("a push was let go: its change was rejected, or is no longer kept", "change", changeID)
+			return nil
 		}
-		if p.Clock() >= r.deadline {
-			return p.audit(r.operator, changeID, "push-expired", "not answered in time")
+		if over {
+			return end("push-expired", "not answered in time")
 		}
 		answer, err := p.Client.Poll(r.started.RequestID)
 		if err != nil {
 			failures++
 			if ciba.IsTransient(err) && failures < failuresBeforeGivenUp {
+				p.Log.Warn("a push could not be asked after, and will be again", "change", changeID, "reason", err)
 				continue
 			}
 			p.Log.Warn("push given up", "change", changeID, "reason", err)
-			return p.audit(r.operator, changeID, "push-failed", "given up: "+err.Error())
+			return end("push-failed", "given up: "+err.Error())
 		}
 		failures = 0
 		switch answer.Status {
 		case ciba.SlowDown:
 			interval += slowDownBy
 		case ciba.Expired:
-			return p.audit(r.operator, changeID, "push-expired", "not answered in time")
+			return end("push-expired", "not answered in time")
 		case ciba.Rejected:
-			// Some servers say the same for an ignored request as it runs out.
-			if p.Clock() >= r.deadline-interval {
-				return p.audit(r.operator, changeID, "push-expired", "not answered")
+			// The provider's time to answer began no earlier than this server's, so a no that
+			// is back before it can have ended is not about its end. CIBA then means that the
+			// person refused. Later, some providers say the same when nobody answered.
+			if p.at(r) < r.deadline-margin {
+				return p.reject(r)
 			}
-			return p.reject(r)
+			return end("push-expired", "not answered")
 		case ciba.Approved:
-			return p.approve(r, answer.IDToken)
+			return p.approve(r, answer.IDToken, pending.UsedAt != nil || pending.TokenHash != nil)
+		default:
+			if pending.UsedAt != nil {
+				p.Log.Info("a push was let go: its change is committed", "change", changeID)
+				return nil
+			}
 		}
 	}
 	return nil
 }
 
-func (p *Approvals) approve(r request, idToken string) error {
-	changeID := r.shown.ChangeID
+// approve records a yes. One that comes when the change is already decided records nothing,
+// but whoever gave it is still checked: a token for someone else must not go unseen.
+func (p *Approvals) approve(r request, idToken string, decided bool) error {
+	began, changeID := p.now(), r.shown.ChangeID
 	subject, err := p.Verify(idToken, r.asked)
+	if err == nil && subject != r.subject {
+		err = errors.New("it is for someone other than the person asked")
+	}
 	if err != nil {
 		p.Log.Warn("an ID token was refused", "change", changeID, "reason", err)
-	}
-	if err != nil || subject != r.subject {
-		return p.audit(r.operator, changeID, "refused",
+		return p.record(began, r, "refused",
 			"the ID token is not valid, or is for someone other than the person asked")
 	}
-	err = service.ReleaseAsShown(p.State, changeID, r.operator, r.shown.Fingerprint, p.Policy.Limits, p.Clock,
-		session, p.ReleaseToken(changeID))
-	var refused service.ApprovalError
-	if errors.As(err, &refused) || errors.Is(err, service.ErrUnknownChange) {
-		p.Log.Info("push approval not recorded", "change", changeID, "reason", err)
+	if decided {
+		p.Log.Info("push approval not needed: the change was already decided", "change", changeID)
 		return nil
 	}
-	return err
+	// Trying again approves no more than the first try would have: everything is checked anew,
+	// and an operator approves a change once. A fault halfway can still lose the approval.
+	var final, fault error
+	unsaved := p.persist(began, func() error {
+		err := service.ReleaseAsShown(p.State, changeID, r.operator, r.shown.Fingerprint, p.Policy.Limits, p.Clock,
+			session, p.ReleaseToken(changeID))
+		var refused service.ApprovalError
+		if errors.As(err, &refused) || errors.Is(err, service.ErrUnknownChange) {
+			final = err
+			return nil
+		}
+		if err != nil {
+			fault = err
+		}
+		return err
+	})
+	if final == nil {
+		return unsaved
+	}
+	p.Log.Info("push approval not recorded", "change", changeID, "reason", final)
+	return fault
 }
 
-// reject closes the change and pauses pushes for whoever proposed it. Each step is taken
-// whatever became of the one before, as a rejection must not be lost to a passing fault.
-func (p *Approvals) reject(r request) error {
-	now, changeID, requester := p.Clock(), r.shown.ChangeID, r.shown.User
-	// A rejection is a look that did not end in approval, for the rubber-stamp count.
-	failed := service.ShowTo(p.State, r.shown, r.operator, session, now)
-	failed = errors.Join(failed, p.State.Hold("push:"+requester, now+afterRejectionSeconds))
-	claimed, err := p.State.MarkUsed(changeID, now)
-	failed = errors.Join(failed, err)
-	if claimed {
-		_, err = p.State.RecordOutcome(changeID, domain.KeptRefusal(domain.Rejected))
-		failed = errors.Join(failed, err)
+// persist does something to the store, again if it fails, and returns the last fault. began
+// is when the answer that asks for it came. When the server is stopping it does not wait in
+// between. What the store did without saying so is done again: the audit log can then hold
+// the same line twice, which is better than not at all.
+func (p *Approvals) persist(began time.Time, step func() error) error {
+	for try, wait := 1, 1.0; ; try, wait = try+1, wait*2 {
+		err := step()
+		if err == nil || try == storeTries {
+			return err
+		}
+		limit := storeSeconds * time.Second
+		if p.wait(wait) {
+			limit = stoppingSeconds * time.Second
+		}
+		if p.now().Sub(began) >= limit {
+			return err
+		}
 	}
-	return errors.Join(failed, p.audit(r.operator, changeID, "refused",
-		fmt.Sprintf("rejected on their device; no pushes for '%s' for %d minutes", domain.Visible(requester),
-			afterRejectionSeconds/60)))
+}
+
+// record writes how a push ended to the audit log.
+func (p *Approvals) record(began time.Time, r request, outcome, detail string) error {
+	return p.persist(began, func() error { return p.audit(r.operator, r.shown.ChangeID, outcome, detail) })
+}
+
+// reject closes the change and pauses pushes for whoever proposed it. Closing comes first:
+// until then an approval given elsewhere can be committed. Each step is tried again if it
+// fails, and taken whatever became of the one before, as a rejection must not be lost to a
+// passing fault.
+func (p *Approvals) reject(r request) error {
+	began, now, changeID, requester := p.now(), p.Clock(), r.shown.ChangeID, r.shown.User
+	claimed, faults := false, 0
+	unclosed := p.persist(began, func() (err error) {
+		if claimed, err = p.State.CloseWith(changeID, domain.KeptRefusal(domain.Rejected), now); err != nil {
+			faults++
+		}
+		return err
+	})
+	var closed *domain.PendingChange
+	var unread error
+	if claimed || (unclosed == nil && faults > 0) {
+		// Nobody can approve it any more, so this is what the no found.
+		unread = p.persist(began, func() (err error) {
+			closed, err = p.State.Pending(changeID)
+			return err
+		})
+	}
+	if closed != nil && closed.UsedAt != nil && *closed.UsedAt == now && domain.WasRejected(closed.Outcome) {
+		claimed = true // also by a try that the store said had failed
+	}
+	unpaused := p.persist(began, func() error { return p.State.Hold("push:"+requester, now+afterRejectionSeconds) })
+	// For the rubber-stamp count, a look that did not end in approval. If this operator had
+	// approved the change some other way, that approval stays on the count.
+	unshown := p.persist(began, func() error { return service.ShowTo(p.State, r.shown, r.operator, session, now) })
+	what := "rejected on their device"
+	switch {
+	case unclosed != nil:
+		what += ", but the change could not be closed"
+	case !claimed && unread != nil:
+		what += ", but whether that closed the change is not known"
+	case !claimed:
+		what += " after the change was committed or closed"
+	case closed != nil && closed.TokenHash != nil && (closed.TokenExpiresAt == nil || now < *closed.TokenExpiresAt):
+		what += ", which overrules the approval the change had"
+	}
+	pause := fmt.Sprintf("no pushes for '%s' for %d minutes", domain.Visible(requester), afterRejectionSeconds/60)
+	if unpaused != nil {
+		pause = fmt.Sprintf("pushes for '%s' could not be paused", domain.Visible(requester))
+	}
+	return errors.Join(unclosed, unread, unpaused, unshown, p.record(began, r, "refused", what+"; "+pause))
 }
 
 func (p *Approvals) audit(operator, changeID, outcome, detail string) error {
