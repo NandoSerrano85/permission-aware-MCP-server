@@ -718,17 +718,18 @@ func TestANoIsTakenAfterTheChangeWasDecidedElsewhere(t *testing.T) {
 		waited           []float64
 		rejected, paused bool
 		failed           int
+		again            int // faults it was asked past, each of them logged
 	}{
-		{"a no", false, [][]any{code(no)}, []float64{5, 5}, true, true, 0},
-		{"a no, too late to stop the commit", true, [][]any{code(no)}, []float64{5, 5}, false, true, 0},
-		{"no answer yet", false, [][]any{code(pending)}, []float64{5, 5}, false, false, 0},
-		{"a yes", false, [][]any{approvedBy("carol")}, []float64{5, 5}, false, false, 0},
-		{"a yes that proves nothing", false, [][]any{approvedBy("dana")}, []float64{5, 5}, false, false, 0},
-		{"it ran out", false, [][]any{code("expired_token")}, []float64{5, 5}, false, false, 0},
-		{"a fault, then a no", false, [][]any{unwell, code(no)}, []float64{5, 5, 5}, true, true, 0},
-		{"asked too soon, then a no", false, [][]any{code("slow_down"), code(no)}, []float64{5, 5, 10}, true, true, 0},
-		{"nothing but faults", false, [][]any{unwell, unwell, unwell}, []float64{5, 5, 5, 5}, false, false, 1},
-		{"a refusal", false, [][]any{code("invalid_grant")}, []float64{5, 5}, false, false, 1},
+		{"a no", false, [][]any{code(no)}, []float64{5, 5}, true, true, 0, 0},
+		{"a no, too late to stop the commit", true, [][]any{code(no)}, []float64{5, 5}, false, true, 0, 0},
+		{"no answer yet", false, [][]any{code(pending)}, []float64{5, 5}, false, false, 0, 0},
+		{"a yes", false, [][]any{approvedBy("carol")}, []float64{5, 5}, false, false, 0, 0},
+		{"a yes that proves nothing", false, [][]any{approvedBy("dana")}, []float64{5, 5}, false, false, 0, 0},
+		{"it ran out", false, [][]any{code("expired_token")}, []float64{5, 5}, false, false, 0, 0},
+		{"a fault, then a no", false, [][]any{unwell, code(no)}, []float64{5, 5, 5}, true, true, 0, 1},
+		{"asked too soon, then a no", false, [][]any{code("slow_down"), code(no)}, []float64{5, 5, 10}, true, true, 0, 0},
+		{"nothing but faults", false, [][]any{unwell, unwell, unwell}, []float64{5, 5, 5, 5}, false, false, 1, 2},
+		{"a refusal", false, [][]any{code("invalid_grant")}, []float64{5, 5}, false, false, 1, 0},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			w := newWorld(t, "carol", false)
@@ -762,6 +763,12 @@ func TestANoIsTakenAfterTheChangeWasDecidedElsewhere(t *testing.T) {
 			}
 			if late := strings.Contains(strings.Join(w.audit("refused"), ""), "device after the change was committed or closed;"); late != c.commit {
 				t.Errorf("audited %q", w.audit("refused"))
+			}
+			if says := strings.Contains(strings.Join(w.audit("refused"), ""), "device, which overrules the approval the change had;"); says != c.rejected {
+				t.Errorf("audited %q", w.audit("refused"))
+			}
+			if again := strings.Count(w.log.String(), "will be again"); again != c.again {
+				t.Errorf("%d faults logged, want %d: %s", again, c.again, w.log)
 			}
 			if len(w.audit("push-failed")) != c.failed || len(w.audit("push-expired")) != 0 {
 				t.Errorf("audited %q and %q", w.audit("push-failed"), w.audit("push-expired"))
@@ -881,6 +888,102 @@ func TestTheTimeToAnswerRunsFromBeforeTheProviderIsAsked(t *testing.T) {
 	}
 }
 
+// Set back while a push waits, the server's clock would leave time on a push that the
+// provider has ended, and its access_denied for one nobody answered would count.
+func TestAClockThatIsSetGivesAPushNoMoreTime(t *testing.T) {
+	for _, c := range []struct {
+		name     string
+		set      float64 // seconds, at the second poll
+		first    int     // polls that find no answer
+		sleeps   bool    // the machine, so that the other clock stands still
+		polls    int
+		rejected bool
+		takes    float64 // seconds the no takes to come
+	}{
+		{"not set", 0, 58, false, 59, true, 0},
+		{"back, and a no in time", -200, 58, false, 59, true, 0},
+		{"back, and a no that is back too late", -200, 58, false, 59, false, 4},
+		{"back, and nothing until the provider ended it", -200, 59, false, 59, false, 0},
+		{"back by an hour", -3600, 59, false, 59, false, 0},
+		{"forward", 200, 59, false, 19, false, 0},
+		{"the machine sleeps", 0, 59, true, 59, false, 0},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			w := newWorld(t, "carol", false)
+			ticks, advance := 70.0, w.wait
+			w.ticks = func() float64 { return ticks }
+			w.wait = func(seconds float64) bool {
+				if !c.sleeps {
+					ticks += seconds
+				}
+				return advance(seconds)
+			}
+			p := w.proposed("chg_1", "alice")
+			w.side.answers = [][]any{begun("req-1", "")}
+			for range c.first {
+				w.side.answers = append(w.side.answers, code("authorization_pending"))
+			}
+			w.side.answers = append(w.side.answers, code("access_denied"))
+			if w.Send(p) != 1 {
+				t.Fatal("not sent")
+			}
+			w.side.before = func(poll int) {
+				if poll == 1 {
+					w.now += c.set
+				}
+				if poll == c.first {
+					w.now += c.takes
+					ticks += c.takes
+				}
+			}
+			w.followNext()
+			if after := w.pending("chg_1"); domain.WasRejected(after.Outcome) != c.rejected || w.side.polls != c.polls ||
+				(len(w.audit("push-expired")) == 1) == c.rejected {
+				t.Errorf("rejected %v after %d polls, %q", domain.WasRejected(after.Outcome), w.side.polls, w.audit("push-expired"))
+			}
+		})
+	}
+	// The one that is not a test's own goes on by itself.
+	p := New(Config{})
+	if before := p.ticks(); before < 0 || !(func() bool { time.Sleep(2 * time.Millisecond); return p.ticks() > before })() {
+		t.Error("the clock that nobody can set stands still")
+	}
+}
+
+// A push the provider gives no time for ends at once, and is written down once.
+func TestAPushWithNoTimeToAnswerIsNotAskedAfter(t *testing.T) {
+	for _, lifetime := range []string{"0", "-1", "5"} {
+		w := newWorld(t, "carol", false)
+		p := w.proposed("chg_1", "alice")
+		w.side.answers = [][]any{said(200, `{"auth_req_id":"r","expires_in":`+lifetime+`,"interval":5}`)}
+		if w.Send(p) != 1 {
+			t.Fatal("not sent")
+		}
+		w.followNext()
+		if w.side.polls != 0 || len(w.audit("push-expired")) != 1 || len(w.audit("refused")) != 0 || len(w.asked) != 0 {
+			t.Errorf("%s seconds: %d polls, %q, %q", lifetime, w.side.polls, w.audit("push-expired"), w.audit("refused"))
+		}
+	}
+}
+
+// Asking once more ends with the push, however often the provider says to slow down, and
+// each time is asked later than the one before.
+func TestAskingOnceMoreEndsWithThePush(t *testing.T) {
+	w := newWorld(t, "carol", false)
+	p := w.proposed("chg_1", "alice")
+	w.side.empty = func() [][]any { return [][]any{code("slow_down")} }
+	w.side.answers = [][]any{begun("req-1", "")}
+	if w.Send(p) != 1 {
+		t.Fatal("not sent")
+	}
+	must(w.state.Approve("chg_1", p.Fingerprint, "hash", w.now+300, "dana"))
+	w.followNext()
+	same(t, "waited", w.waited, []float64{5, 10, 15, 20, 25, 30, 35, 40, 45, 50, 55})
+	if w.side.polls != 10 || len(must(w.state.AuditEntries(""))) != 1 || len(w.asked) != 0 {
+		t.Errorf("%d polls, %d audit entries, %d marked", w.side.polls, len(must(w.state.AuditEntries(""))), len(w.asked))
+	}
+}
+
 // If the store will not close the change, an approval given elsewhere still stands. The audit
 // log then does not say that the no took effect.
 func TestARejectionThatCouldNotCloseTheChangeSaysSo(t *testing.T) {
@@ -968,7 +1071,7 @@ func TestTheLimitsAndThePauseOutliveAProcessAndAreSharedByAll(t *testing.T) {
 	w.wait(5)
 	first := another()
 	first.wait = w.wait
-	if err := first.reject(request{operator: "carol", shown: w.pending("chg_no")}); err != nil {
+	if err := first.reject(request{operator: "carol", shown: w.pending("chg_no")}, false); err != nil {
 		t.Fatal(err)
 	}
 	asked := len(w.side.sent)

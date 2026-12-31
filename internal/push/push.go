@@ -116,6 +116,7 @@ type request struct {
 	shown             domain.PendingChange
 	started           ciba.Started
 	asked, deadline   float64
+	begun             float64 // asked, on the clock that nobody can set
 }
 
 // Approvals sends pushes, follows each to its answer and records the approvals.
@@ -129,6 +130,7 @@ type Approvals struct {
 	closed bool
 
 	// What a test puts something else in place of.
+	ticks   func() float64 // seconds on a clock that nobody can set
 	spawn   func(func())
 	wait    func(seconds float64) (stopping bool)
 	shuffle func(names []string)
@@ -137,6 +139,8 @@ type Approvals struct {
 // New makes Approvals. Close it before the state is closed.
 func New(config Config) *Approvals {
 	p := &Approvals{Config: config, stopping: make(chan struct{}), asked: map[string]bool{}}
+	started := time.Now()
+	p.ticks = func() float64 { return time.Since(started).Seconds() }
 	p.spawn = func(follow func()) { go follow() }
 	p.wait = p.waitFor
 	p.shuffle = func(names []string) {
@@ -284,7 +288,7 @@ func (p *Approvals) withinLimits(operator, requester string, now float64) (bool,
 
 func (p *Approvals) start(operator string, pending domain.PendingChange, binding string, details []any,
 	lifetime int) (bool, error) {
-	now := p.Clock()
+	now, begun := p.Clock(), p.ticks()
 	if within, err := p.withinLimits(operator, pending.User, now); err != nil || !within {
 		return false, err
 	}
@@ -303,7 +307,7 @@ func (p *Approvals) start(operator string, pending domain.PendingChange, binding
 		return false, err
 	}
 	made := request{operator: operator, subject: scope.Subject, shown: pending, started: started,
-		asked: now, deadline: now + min(float64(lifetime), started.ExpiresIn)}
+		asked: now, deadline: now + min(float64(lifetime), started.ExpiresIn), begun: begun}
 	p.spawn(func() { p.follow(made) })
 	return true, nil
 }
@@ -320,6 +324,13 @@ func (p *Approvals) follow(r request) {
 	if err := p.poll(r); err != nil {
 		p.Log.Error("following a push failed", "change", r.shown.ChangeID, "reason", err)
 	}
+}
+
+// at is the time for a push's deadline. The server's clock may be set back while the push
+// waits, which must not give it longer than the provider does. The other clock may stand
+// still while the machine sleeps. The later of the two is right in both cases.
+func (p *Approvals) at(r request) float64 {
+	return max(p.Clock(), r.asked+p.ticks()-r.begun)
 }
 
 // poll asks for the answer until there is one, or the time for it is over. Once the change is
@@ -339,7 +350,7 @@ func (p *Approvals) poll(r request) error {
 		// Whoever completed the approval elsewhere does not outvote a no given here before
 		// this server came to ask for it.
 		decided := pending.UsedAt != nil || pending.TokenHash != nil
-		if p.Clock() >= r.deadline {
+		if p.at(r) >= r.deadline {
 			if decided {
 				return nil
 			}
@@ -349,6 +360,7 @@ func (p *Approvals) poll(r request) error {
 		if err != nil {
 			failures++
 			if ciba.IsTransient(err) && failures < failuresBeforeGivenUp {
+				p.Log.Warn("a push could not be asked after, and will be again", "change", changeID, "reason", err)
 				continue
 			}
 			p.Log.Warn("push given up", "change", changeID, "reason", err)
@@ -358,8 +370,8 @@ func (p *Approvals) poll(r request) error {
 		// The provider's time to answer began no earlier than this server's, so a no that is
 		// back before it can have ended is the operator's own. After that, some providers say
 		// the same for a request that nobody answered.
-		if answer.Status == ciba.Rejected && p.Clock() < r.deadline-wholeSecond {
-			return p.reject(r)
+		if answer.Status == ciba.Rejected && p.at(r) < r.deadline-wholeSecond {
+			return p.reject(r, decided)
 		}
 		if decided && answer.Status != ciba.SlowDown {
 			return nil
@@ -400,7 +412,8 @@ func (p *Approvals) approve(r request, idToken string) error {
 
 // reject closes the change and pauses pushes for whoever proposed it. Each step is taken
 // whatever became of the one before, as a rejection must not be lost to a passing fault.
-func (p *Approvals) reject(r request) error {
+// approved says that the change was known to be approved elsewhere when the device was asked.
+func (p *Approvals) reject(r request, approved bool) error {
 	now, changeID, requester := p.Clock(), r.shown.ChangeID, r.shown.User
 	// A rejection is a look that did not end in approval, for the rubber-stamp count.
 	failed := service.ShowTo(p.State, r.shown, r.operator, session, now)
@@ -413,6 +426,8 @@ func (p *Approvals) reject(r request) error {
 	}
 	what := "rejected on their device"
 	switch {
+	case claimed && approved:
+		what += ", which overrules the approval the change had"
 	case err != nil && !claimed:
 		what += ", but the change could not be closed"
 	case !claimed:

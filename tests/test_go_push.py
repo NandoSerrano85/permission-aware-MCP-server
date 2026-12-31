@@ -375,6 +375,7 @@ def test_on_go_a_no_is_not_lost_when_someone_else_approves_first(
     said = server.commit(change, approval_token=done["body"]["token"])
     assert "an operator rejected this change on their device" in said
     assert "push_sent" not in server.preview(MOVE)  # paused
+    assert "which overrules the approval the change had" in str(server.remote.rows())
     assert [row[3] for row in server.remote.rows()] == [
         "previewed",
         "push-sent",

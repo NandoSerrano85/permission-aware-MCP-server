@@ -436,7 +436,9 @@ push goes out for that requester for ten minutes. The server hears a "no" only w
 next asks the provider, at the interval the provider sets (often 5 seconds), so one given
 in the last few seconds of a push can go unheard. The limits are kept in the state store,
 so they outlive a restart and hold for every server process that uses the same
-store: across machines, that means PostgreSQL. One limit is each process's own: an
+store: across machines, that means PostgreSQL. The ten minutes stop pushes and nothing
+else: that requester's agent can still preview, and the page, the terminal and Slack still
+approve. One limit is each process's own: an
 operator has one unanswered push at a time from it, so with several replicas, or after a
 restart, they can have more than one waiting. An ignored push changes nothing: the change
 still waits for the page, the terminal or Slack.
@@ -878,10 +880,12 @@ to run with a test provider first. What differs in the Go server:
   the phone's answer once more, and again only if the provider fails or says to slow down.
   A "no" given by then closes the change, unless it has been committed, and pauses pushes.
   This holds for the operator who gave that approval too, so to be rid of a prompt that is
-  no longer needed, let it run out.
+  no longer needed, let it run out. The audit log says that the "no" overrules the
+  approval.
 - A "no" that the server reads up to a second before the push runs out is a rejection. Read
   later, it is not: some providers, Auth0 among them, use the same answer for a request
-  that ran out.
+  that ran out. Setting the machine's clock back while a push waits does not move that line.
+- Each question to the provider that fails is in the log, also when the next one succeeds.
 - An ID token made more than 30 seconds before the operator was asked is refused, and so is
   one whose `azp` names another client.
 - What goes to `localhost` goes to a loopback address or is not sent, and never through a
