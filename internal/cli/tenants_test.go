@@ -6,6 +6,7 @@ import (
 	"io"
 	"io/fs"
 	"log/slog"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -96,6 +97,10 @@ func TestATenantSetupThatWouldNotHoldIsRefused(t *testing.T) {
 			"set TICKET_MCP_SCOPES for each tenant"},
 		{map[string]string{"TICKET_MCP_TENANT": "acme", "TICKET_MCP_BACKEND": "tracker"}, []string{"approvals"},
 			"set TICKET_MCP_BACKEND for each tenant"},
+		{nil, []string{"mode", "paused"}, "TICKET_MCP_TENANTS is set, so set TICKET_MCP_TENANT to the tenant this is for: globex,acme"},
+		{nil, []string{"audit", "verify"}, "set TICKET_MCP_TENANT to the tenant this is for"},
+		{nil, []string{"approve", "chg_1"}, "set TICKET_MCP_TENANT to the tenant this is for"},
+		{nil, []string{"approvals"}, "set TICKET_MCP_TENANT to the tenant this is for"},
 		{nil, []string{"state", "add-tenant"}, "use: ticket-mcp state add-tenant NAME"},
 		{nil, []string{"state", "add-tenant", "acme", "--grant-to", "r"}, "use: ticket-mcp state add-tenant NAME"},
 		{nil, []string{"state", "add-tenant", "No_Good"}, "a tenant name is up to"},
@@ -118,6 +123,9 @@ func TestATenantsSettingsAreReadFromNowhereElse(t *testing.T) {
 	acme, globex := app.forTenant("acme"), app.forTenant("globex")
 	if acme.settled() != nil || globex.settled() != nil {
 		t.Fatal(acme.settled(), globex.settled())
+	}
+	if acme.connections != 5 {
+		t.Errorf("it may hold %d connections, and the README says 5", acme.connections)
 	}
 	for _, c := range []struct {
 		of         *App
@@ -238,17 +246,13 @@ func (unwell) RoundTrip(*http.Request) (*http.Response, error) {
 }
 
 func TestOneTenantsTicketingSystemDoesNotKeepTheOthersDown(t *testing.T) {
-	systems := map[string]map[string]string{
-		"could not check the scope file against Zendesk: ": {"TICKET_MCP_BACKEND": "zendesk",
-			"ZENDESK_URL": "https://example.zendesk.com", "ZENDESK_OAUTH_TOKEN": "synthetic"},
-		"the scope file does not fit Jira:\n": {"TICKET_MCP_BACKEND": "jira",
-			"JIRA_SITE_URL": "https://example.atlassian.net", "JIRA_EMAIL": "a@example.test", "JIRA_API_TOKEN": "synthetic"},
-	}
-	env := twoTenants(t, nil)
-	onDatabase(t, env, "acme", "globex")
+	inJira := map[string]string{"TICKET_MCP_BACKEND": "jira", "JIRA_SITE_URL": "https://example.atlassian.net",
+		"JIRA_EMAIL": "a@example.test", "JIRA_API_TOKEN": "synthetic"}
+	base := twoTenants(t, nil)
+	onDatabase(t, base, "acme", "globex")
 	// A scope file that names no state, for Zendesk to have nothing to say to it.
-	stateless := env["TENANT_GLOBEX__TICKET_MCP_SCOPES"] + ".stateless"
-	scopes, err := os.ReadFile(env["TENANT_GLOBEX__TICKET_MCP_SCOPES"])
+	stateless := base["TENANT_GLOBEX__TICKET_MCP_SCOPES"] + ".stateless"
+	scopes, err := os.ReadFile(base["TENANT_GLOBEX__TICKET_MCP_SCOPES"])
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -256,20 +260,27 @@ func TestOneTenantsTicketingSystemDoesNotKeepTheOthersDown(t *testing.T) {
 	if err := os.WriteFile(stateless, scopes, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	systems["could not check the scope file against Zendesk: "]["TICKET_MCP_SCOPES"] = stateless
-	give := func(prefix string, settings map[string]string) *App {
-		for name, value := range settings {
-			env[prefix+name] = value
+	give := func(settings map[string]string, tenants ...string) *App {
+		env := maps.Clone(base)
+		for _, tenant := range tenants {
+			for name, value := range settings {
+				env["TENANT_"+tenant+"__"+name] = value
+			}
 		}
 		app, _, _ := tenantApp(env)
 		app.Transport = unwell{}
 		return app
 	}
-	for says, settings := range systems {
-		app := give("TENANT_GLOBEX__", settings)
-		said := &strings.Builder{}
-		app.Stderr = said
-		front, closeAll, err := app.tenants(slog.New(slog.DiscardHandler))
+	for _, c := range []struct {
+		says     string
+		settings map[string]string
+	}{
+		{"could not check the scope file against Zendesk: ", map[string]string{"TICKET_MCP_BACKEND": "zendesk",
+			"ZENDESK_URL": "https://example.zendesk.com", "ZENDESK_OAUTH_TOKEN": "synthetic", "TICKET_MCP_SCOPES": stateless}},
+		{`the scope file does not fit Jira:\n`, inJira},
+	} {
+		said := &lines{}
+		front, closeAll, err := give(c.settings, "GLOBEX").tenants(slog.New(slog.NewTextHandler(said, nil)))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -282,15 +293,39 @@ func TestOneTenantsTicketingSystemDoesNotKeepTheOthersDown(t *testing.T) {
 			}
 		}
 		closeAll()
-		if !strings.HasPrefix(said.String(), "tenant globex is NOT being served: "+says) {
-			t.Errorf("it said %q, not %q", said, says)
+		if first, _, _ := strings.Cut(said.String(), "\n"); !strings.Contains(first, `level=ERROR msg="tenant globex is NOT being served: `+c.says) ||
+			!strings.Contains(first, ` tenant=globex until="the server is started again"`) {
+			t.Errorf("it said %q, not %q", first, c.says)
+		}
+		if names := front.Names(); !slices.Equal(names, []string{"acme"}) {
+			t.Errorf("%v are served", names)
 		}
 	}
-	app, said := give("TENANT_ACME__", systems["the scope file does not fit Jira:\n"]), &strings.Builder{}
+	app, said := give(inJira, "ACME", "GLOBEX"), &strings.Builder{}
 	app.Stderr = said
 	if code := app.Run([]string{"serve", "--http"}); code != exitError || !strings.Contains(said.String(), "error: no tenant could be served") {
 		t.Errorf("with none to serve: %d %s", code, said)
 	}
+}
+
+// A tenant cannot be a tracker, so nothing may mark its state store as a tracker's: the
+// server would refuse the store from then on, and with it every tenant.
+func TestACommandForATenantSetUpAsATrackerLeavesItsStoreAsItWas(t *testing.T) {
+	env := twoTenants(t, map[string]string{"TENANT_ACME__TICKET_MCP_BACKEND": "tracker", "TICKET_MCP_TENANT": "acme", "LOGNAME": "operator"})
+	onDatabase(t, env, "acme", "globex")
+	for _, command := range [][]string{{"mode"}, {"audit", "verify"}, {"audit", "show"}} {
+		app, _, said := tenantApp(env)
+		if code := app.Run(command); code != exitOK {
+			t.Errorf("%v: %d %s", command, code, said)
+		}
+	}
+	env["TENANT_ACME__TICKET_MCP_BACKEND"], env["TICKET_MCP_TENANT"] = "fake", ""
+	app, _, _ := tenantApp(env)
+	_, closeAll, err := app.tenants(slog.New(slog.DiscardHandler))
+	if err != nil {
+		t.Fatal(err)
+	}
+	closeAll()
 }
 
 func TestCommandsActOnTheSelectedTenantOnly(t *testing.T) {

@@ -188,6 +188,8 @@ does not exist, or a state or priority in the file is one no such project or acc
 A risk rule for a misspelled state would otherwise never match. It also refuses to start
 when the system cannot be asked, so an outage there delays a restart. With several
 tenants, only the one whose system fails the check is left out, with a message saying so.
+It stays out, and its paths answer `404`, until the server is started again: watch the log
+for "is NOT being served", since the process itself keeps running.
 A change made in Jira or Zendesk while the server runs is not noticed until the next
 start.
 
@@ -486,12 +488,18 @@ ticket-mcp serve --http --host 0.0.0.0 --port 8000
   server process or holds the schema owner's password: the server names the tenant.
 - Commands act on one tenant at a time, with that tenant's settings:
   `TICKET_MCP_TENANT=acme ticket-mcp approve chg_...`, and the same for `mode`,
-  `reviews` and `audit`.
+  `reviews` and `audit`. Where `TICKET_MCP_TENANTS` is set, a command that names no tenant
+  is refused. There is no command that pauses every tenant at once: run `mode paused` for
+  each.
 - State from before tenants is the tenant `default`; list it in `TICKET_MCP_TENANTS` to
   keep serving it.
 - The tenants share one process and, in a browser, one origin. Each has its own database
   connections and rate limits, but they share threads and memory. Where that is too close,
   run a server per tenant.
+- A server may hold up to 5 database connections for each tenant. Set PostgreSQL's
+  `max_connections` above 5 × tenants × servers, with room for the commands: the default
+  of 100 is used up by 20 busy tenants, or by 10 on two servers. A call that finds no
+  connection waits 10 seconds and fails.
 
 ### Who the ticket's history names
 
@@ -826,6 +834,16 @@ Stopping ends open subscriptions at once. A second signal ends the server at onc
 Its tenants work as described under "Several tenants", with the same settings and the same
 refusals, and both servers can serve the same tenants from one database. A tenant cannot
 have the issue tracker (`TICKET_MCP_BACKEND=tracker`), which only the Go server has.
+It differs in these ways:
+
+- It sets the tenants up at the same time, so that one slow ticketing system does not add
+  to another's wait, and closes them at the same time.
+- A tenant that is left out is logged as an error with its name in `tenant`, and the line
+  that says what is served names only the tenants that are.
+- `/t/acme` is `404`, not a redirect to `/t/acme/`. So are `/t/acme/mcp//`, the metadata
+  path with `//` at its end, and `/t/acme/.well-known/oauth-protected-resource/t/acme/mcp`.
+- When `state add-tenant` is run by a role that may not, the error gives PostgreSQL's code
+  without the name that the Python driver adds to it.
 
 Its exports and checkpoints are the Python server's, byte for byte, and each server
 verifies what the other wrote (`tests/test_go_checkpoints.py`). It is stricter about a file
@@ -995,7 +1013,8 @@ second, one second and two, or after as long as the site says if that is longer.
 30 seconds in all at most. It does not ask again when the site took the whole time allowed
 to answer, or when asking again would not help: an account that is refused, a redirect, an
 answer in the wrong shape. Then it stops with the same words as the Python server, which
-asks once. Under a supervisor that restarts it, set a delay between restarts. After
+asks once. With several tenants, each is given this time at once, and one that fails is
+left out instead. Under a supervisor that restarts it, set a delay between restarts. After
 startup no call is ever made twice on a failure, so that no change is written twice.
 
 They differ from the Python server in these ways:

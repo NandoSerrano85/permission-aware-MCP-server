@@ -11,6 +11,7 @@ import re
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 import pytest
 from conftest import ROOT
@@ -173,6 +174,19 @@ def test_every_path_answers_alike_and_only_with_its_own_tenants_token(
     }
 
 
+def test_a_redirect_keeps_the_query(servers: dict[str, Remote]) -> None:
+    for path in ("/t/acme/mcp", "/.well-known/oauth-protected-resource/t/acme/mcp"):
+        for server in servers.values():
+            connection = server.connect()
+            try:
+                connection.request("GET", f"{path}/?a=b&c=%2F", headers={"Host": HOST[1]})
+                response = connection.getresponse()
+                to = urlsplit(response.getheader("Location") or "")
+            finally:
+                connection.close()
+            assert (response.status, to.path, to.query) == (307, path, "a=b&c=%2F")
+
+
 @pytest.mark.parametrize(("proposed", "approved"), [("go", "python"), ("python", "go")])
 def test_a_change_passes_between_the_servers_and_never_between_the_tenants(
     servers: dict[str, Remote], database: Database, proposed: str, approved: str
@@ -222,6 +236,12 @@ def test_commands_for_one_tenant_say_and_do_the_same(
 
     acme = {"TICKET_MCP_TENANT": "acme"}
     assert same(acme, "mode") == (0, "normal\n")
+    # In the server's own environment, a command must say which of its tenants it is for.
+    every = {"TICKET_MCP_TENANTS": ",".join(TENANTS)}
+    assert same({**every, **acme}, "mode") == (0, "normal\n")
+    for command in (("mode", "paused"), ("mode",), ("audit", "verify"), ("approve", "chg_1")):
+        code, words = same(every, *command)
+        assert (code, words.endswith("the tenant this is for: acme,globex\n")) == (2, True), words
     go, python = servers["go"], servers["python"]
     before = dict(go.env)
     go.env.update({"TICKET_MCP_TENANTS": "", **acme})

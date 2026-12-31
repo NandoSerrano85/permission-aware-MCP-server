@@ -518,9 +518,15 @@ def test_one_tenant_cannot_read_approve_or_commit_anothers_change(
 def test_commands_act_on_the_selected_tenant_only(
     environment: None, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    monkeypatch.delenv("TICKET_MCP_TENANTS")
+    # In the server's own environment, a command must say which of its tenants it is for.
+    for command in (["mode", "paused"], ["mode"], ["audit", "verify"], ["approve", "chg_1"]):
+        assert main(command) == 2
+        assert "set TICKET_MCP_TENANT to the tenant this is for: acme,globex" in (
+            capsys.readouterr().err
+        )
     monkeypatch.setenv("TICKET_MCP_TENANT", "acme")
     assert main(["mode", "paused"]) == 0
+    monkeypatch.delenv("TICKET_MCP_TENANTS")
     assert main(["audit", "verify"]) == 0
     assert "1 entries" in capsys.readouterr().out
     assert main(["reviews"]) == 0

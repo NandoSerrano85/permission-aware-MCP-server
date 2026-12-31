@@ -37,10 +37,11 @@ func (a *App) forTenant(name string) *App {
 	if err != nil {
 		values, err = nil, cliError(err.Error())
 	} else if values["TICKET_MCP_BACKEND"] == trackerKind {
-		err = problem("tenant '%s' cannot have TICKET_MCP_BACKEND=%s: run a server for that alone", name, trackerKind)
+		// Its settings go too: a command that opened its state as a tracker's would mark it so.
+		values, err = nil, problem("tenant '%s' cannot have TICKET_MCP_BACKEND=%s: run a server for that alone", name, trackerKind)
 	}
 	its := *a
-	its.tenant, its.unsettled = name, err
+	its.tenant, its.unsettled, its.connections = name, err, tenantConnections
 	its.LookupEnv = func(key string) (string, bool) {
 		if slices.Contains(domain.PerTenant, key) {
 			value, set := values[key]
@@ -57,10 +58,16 @@ func (a *App) forTenant(name string) *App {
 	return &its
 }
 
-// selected is this run for the tenant TICKET_MCP_TENANT names, if it names one.
+// selected is this run for the tenant TICKET_MCP_TENANT names, if it names one. Where the
+// server has several, a command that names none is refused: it would act on a tenant that
+// nobody may be serving, and say that writes are paused when they are not.
 func (a *App) selected() (*App, error) {
 	name := a.Getenv(tenantVariable)
 	if name == "" {
+		if names := a.Getenv(tenantsVariable); names != "" {
+			return nil, problem("%s is set, so set %s to the tenant this is for: %s", tenantsVariable, tenantVariable,
+				domain.Visible(names))
+		}
 		return a, nil
 	}
 	if err := domain.CheckTenantName(name); err != nil {
@@ -87,24 +94,47 @@ func (a *App) tenants(log *slog.Logger) (_ *remote.Tenants, closeAll func(), err
 	}
 	// Every tenant's settings are read first, so that a mistake in the last one is found
 	// before anything is opened for the first.
-	var apps []*App
+	var (
+		apps     []*App
+		settings []*remoteSettings
+	)
 	for _, name := range names {
 		its := a.forTenant(name)
 		if err := its.settled(); err != nil {
 			return nil, nil, err
 		}
-		its.connections = tenantConnections
 		apps = append(apps, its)
 	}
-	var (
-		handlers []*remote.Handler
-		closers  []func()
-	)
+	for _, its := range apps {
+		s, err := its.remoteSettings(its.tenant)
+		if err != nil {
+			return nil, nil, problem("tenant %s: %v", its.tenant, err)
+		}
+		settings = append(settings, s)
+	}
+	// All at once, so that one whose ticketing system is slow to answer does not hold up
+	// the others for longer than it takes itself.
+	type opened struct {
+		handler *remote.Handler
+		closer  func()
+		err     error
+	}
+	servers := make([]opened, len(apps))
+	var opening sync.WaitGroup
+	for i, its := range apps {
+		opening.Go(func() {
+			s := &servers[i]
+			s.handler, s.closer, s.err = its.handler(log.With("tenant", its.tenant), settings[i])
+		})
+	}
+	opening.Wait()
 	closeEvery := func() {
 		// All at once: a push that was just answered may take a while to be written down.
 		var closing sync.WaitGroup
-		for _, closer := range closers {
-			closing.Go(closer)
+		for _, s := range servers {
+			if s.err == nil {
+				closing.Go(s.closer)
+			}
 		}
 		closing.Wait()
 	}
@@ -113,17 +143,18 @@ func (a *App) tenants(log *slog.Logger) (_ *remote.Tenants, closeAll func(), err
 			closeEvery()
 		}
 	}()
-	for _, its := range apps {
-		handler, closer, err := its.handler(log.With("tenant", its.tenant), its.tenant)
+	var handlers []*remote.Handler
+	for i, its := range apps {
 		var site siteError
-		switch {
+		switch err := servers[i].err; {
 		case errors.As(err, &site):
 			// One tenant's ticketing system must not keep the others down.
-			fmt.Fprintf(a.Stderr, "tenant %s is NOT being served: %v\n", its.tenant, err)
+			log.Error(fmt.Sprintf("tenant %s is NOT being served: %v", its.tenant, err), "tenant", its.tenant,
+				"until", "the server is started again")
 		case err != nil:
 			return nil, nil, problem("tenant %s: %v", its.tenant, err)
 		default:
-			handlers, closers = append(handlers, handler), append(closers, closer)
+			handlers = append(handlers, servers[i].handler)
 		}
 	}
 	if handlers == nil {
