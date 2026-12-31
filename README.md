@@ -1065,7 +1065,10 @@ unchecked. On approval the server has the tracker write the change. The agent is
 given a token: the tracker writes a risky change only when the request carries the token
 of a person named as an approver, and checks it itself. A proposal is void once a field it
 touches changes, expires after 72 hours, is decided one at a time, and cannot be rejected
-without a note. [The threat model](docs/THREAT_MODEL.md) has a section for these rules.
+without a note. A person is shown, and can decide, only proposals in projects they can open;
+any other is answered as one that does not exist. The tracker says which those are, so this
+needs a tracker that has roles and project access. [The threat model](docs/THREAT_MODEL.md)
+has a section for these rules.
 
 | Setting | What it is |
 |---|---|

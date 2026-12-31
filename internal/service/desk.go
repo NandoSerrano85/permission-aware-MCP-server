@@ -75,8 +75,8 @@ type Waiting struct {
 	Unfinished string `json:"unfinished,omitempty"`
 }
 
-// Inbox is the proposals waiting in one workspace. MayDecide says whether the person
-// asking is one of its approvers; anyone in the workspace may look.
+// Inbox is the proposals waiting in one workspace, in the projects the person asking can
+// open. MayDecide says whether they are one of its approvers; anyone there may look.
 type Inbox struct {
 	MayDecide bool      `json:"may_decide"`
 	Proposals []Waiting `json:"proposals"`
@@ -95,6 +95,24 @@ func (d *Desk) person(token, workspace string) (ports.Team, error) {
 		return team, refusal("forbidden", "", "Only people can look at what agents proposed.")
 	}
 	return team, nil
+}
+
+// opens reports whether a person can open every project a proposal touches: the one it
+// makes an issue in, the issue's, and the blocker's. A proposal holds titles and text of
+// those issues, so one that touches any other project is not theirs to see, let alone to
+// decide. The tracker says which projects those are, on every request.
+func opens(team ports.Team, p domain.Proposal) bool {
+	touched := 0
+	for _, project := range []string{p.Project, ports.ProjectOf(p.Issue), ports.ProjectOf(p.Blocker)} {
+		if project == "" {
+			continue
+		}
+		if !team.Opens(project) {
+			return false
+		}
+		touched++
+	}
+	return touched > 0
 }
 
 func approves(team ports.Team) bool { return team.Me.Kind == "person" && team.Me.Approver }
@@ -206,7 +224,9 @@ func (d *Desk) Waiting(token, workspace string) (Inbox, error) {
 	inbox := Inbox{MayDecide: approves(team), Proposals: []Waiting{}}
 	for _, pending := range open {
 		p, is := domain.DecodeProposal(pending.Change.WorkNote)
-		if !is || p.Workspace != team.Workspace.Slug {
+		// One they cannot open is passed over whole: not listed, not closed as void, and
+		// not counted.
+		if !is || p.Workspace != team.Workspace.Slug || !opens(team, p) {
 			continue
 		}
 		half := ""
@@ -279,7 +299,8 @@ func (d *Desk) close(pending domain.PendingChange, who string, verdict domain.Ve
 	return err
 }
 
-// find is a proposal of this workspace, whatever its standing.
+// find is a proposal of this workspace in projects the person can open, whatever its
+// standing. Any other is answered as one that does not exist.
 func (d *Desk) find(team ports.Team, id string) (domain.PendingChange, domain.Proposal, error) {
 	var none domain.PendingChange
 	missing := refusal("not_found", "", "No proposal has that id. It may have expired.")
@@ -294,7 +315,7 @@ func (d *Desk) find(team ports.Team, id string) (domain.PendingChange, domain.Pr
 		return none, domain.Proposal{}, missing
 	}
 	p, is := domain.DecodeProposal(pending.Change.WorkNote)
-	if !is || p.Workspace != team.Workspace.Slug {
+	if !is || p.Workspace != team.Workspace.Slug || !opens(team, p) {
 		return none, domain.Proposal{}, missing
 	}
 	// The stored text is what was proposed, or nothing is decided.

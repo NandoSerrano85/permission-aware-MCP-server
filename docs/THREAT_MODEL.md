@@ -230,6 +230,24 @@ rejects it through the approval API; on approval the server has the tracker writ
 | D | An agent misled into proposing buries the approvers | At most 20 of one agent's proposals wait at once. The count is made again after a proposal is stored, and a call that finds the agent over the limit withdraws its own, so calls that arrive together cannot pass it (C35) |
 | E | An agent ticks an acceptance criterion by proposing it | Proposed criteria keep "done" only where the same text is already done (C35) |
 
+*Projects a person cannot open.* In a workspace each person and each agent opens every
+project or only some. The tracker decides which, and enforces it on its own data. This
+server keeps data of its own that says something about an issue: the stored proposals,
+with titles, descriptions and an agent's reason.
+
+| | Threat | Answer |
+|---|---|---|
+| I | Somebody who opens one project reads titles and text of another in the list of proposals | Each request asks the tracker which projects the person can open. A proposal is listed only if they open every project it touches: the one it makes an issue in, the issue's, and the blocker's. One that is passed over is neither counted nor mentioned (C37) |
+| E | An approver decides a proposal in a project they cannot open, by its id | It is answered as an id that does not exist, in the same words, whether it waits, was decided or is void. The tracker checks the same again when it writes, so this server failing to does not write it (C37; the second check is proven in the tracker's repository) |
+| I | Text in an issue has an agent propose a link between a hidden issue and an open one, so that somebody who opens only the second reads the hidden title | Such a proposal touches both projects, so only somebody who opens both sees it (C37) |
+| T | Looking at the list closes a proposal as void, in a project the person looking cannot open | It is passed over before it is compared with its issue (C37) |
+| E | An agent proposes in a project it cannot open, or hands an issue to somebody who cannot open it | The tracker answers an agent about its own projects only, so the issue is not found. An assignee is matched only among people who can work in the issue's project (C37) |
+
+What remains: whoever could open a project when they looked keeps what they read. A name is
+no secret either: everybody in a workspace is named to everybody else in it. The agent's own
+free text can still repeat, in a proposal about an open project, something the agent read in
+another one it can open. Give an agent the projects its work needs, and no more.
+
 *Server → tracker.*
 
 | | Threat | Answer |
@@ -273,7 +291,7 @@ each attack is written again:
 
 New for the tracker, with no ticket-server case behind them: the automatic tier (C34), the
 agent's reason misdescribing a change, a rejection's note read back as data, and ticking a
-criterion by proposing it (C35).
+criterion by proposing it (C35), and reaching from one project into another (C37).
 
 Not tested with a model. The eval suite's agent-level run, where a model reads the planted
 text and its calls are scored, has no tracker version: these tests stand in for the agent

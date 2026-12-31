@@ -1,6 +1,9 @@
 package ports
 
 import (
+	"slices"
+	"strings"
+
 	"github.com/NandoSerrano85/permission-aware-MCP-server/internal/domain"
 )
 
@@ -21,6 +24,17 @@ type Member struct {
 	Name     string `json:"name"`
 	Kind     string `json:"kind"` // "person" or "agent"
 	Approver bool   `json:"approver"`
+	Role     string `json:"role"` // viewer, member, approver or owner; "" for an agent
+	// Ended is somebody whose access was ended. History still names them.
+	Ended bool `json:"ended"`
+	// Projects are the ones both this member and whoever asked can open, by key. There are
+	// none once access has ended.
+	Projects []string `json:"projects"`
+}
+
+// MayHold reports whether an issue in a project can be this member's to do.
+func (m Member) MayHold(project string) bool {
+	return m.Role != "viewer" && slices.Contains(m.Projects, project)
 }
 
 // Project is one project of a workspace.
@@ -29,7 +43,8 @@ type Project struct {
 	Name string `json:"name"`
 }
 
-// Team is a workspace as one of its members sees it.
+// Team is a workspace as one of its members sees it. Projects are only those they can
+// open: the tracker names no other to them.
 type Team struct {
 	Workspace struct {
 		Slug string `json:"slug"`
@@ -38,6 +53,17 @@ type Team struct {
 	Me       Member    `json:"me"`
 	Members  []Member  `json:"members"`
 	Projects []Project `json:"projects"`
+}
+
+// Opens reports whether Me can open a project.
+func (t Team) Opens(project string) bool {
+	return slices.ContainsFunc(t.Projects, func(p Project) bool { return p.Key == project })
+}
+
+// ProjectOf is the project of an issue, from its key.
+func ProjectOf(issue string) string {
+	project, _, _ := strings.Cut(issue, "-")
+	return project
 }
 
 // IssueRow is an issue in a list.
@@ -49,7 +75,9 @@ type IssueRow struct {
 	AssigneeID *string  `json:"assignee_id"`
 	BlockedBy  []string `json:"blocked_by"`
 	ClaimedBy  *string  `json:"claimed_by"`
-	Waiting    bool     `json:"waiting"`
+	// HiddenBlockers counts open issues this one waits on that whoever asked cannot open.
+	HiddenBlockers int  `json:"hidden_blockers"`
+	Waiting        bool `json:"waiting"`
 }
 
 // Blocker is an issue another waits on.

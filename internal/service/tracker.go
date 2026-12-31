@@ -117,6 +117,7 @@ func issueRow(row ports.IssueRow, who names) domain.Object {
 		{Key: "held_by_agent", Value: who.of(row.ClaimedBy)},
 		{Key: "waiting_on_a_person", Value: row.Waiting},
 		{Key: "blocked_by", Value: blocked},
+		{Key: "blocked_by_issues_you_cannot_open", Value: row.HiddenBlockers},
 	}
 }
 
@@ -412,7 +413,7 @@ func (s *Service) build(in Proposed, team ports.Team) (domain.Proposal, error) {
 		if p.Project, err = domain.ProjectKey(project); err != nil {
 			return p, err
 		}
-		if !slices.ContainsFunc(team.Projects, func(known ports.Project) bool { return known.Key == p.Project }) {
+		if !team.Opens(p.Project) {
 			return p, domain.InvalidInput("no project has that key")
 		}
 		title, err := need(in.Kind, "title", in.Title)
@@ -482,7 +483,7 @@ func (s *Service) build(in Proposed, team ports.Team) (domain.Proposal, error) {
 			return p, err
 		}
 		if in.Assign != nil {
-			id, err := member(team, *in.Assign)
+			id, err := member(team, ports.ProjectOf(p.Issue), *in.Assign)
 			if err != nil {
 				return p, err
 			}
@@ -529,21 +530,22 @@ func (s *Service) build(in Proposed, team ports.Team) (domain.Proposal, error) {
 	return p, nil
 }
 
-// member finds who an agent means by a name. "nobody" is nobody.
-func member(team ports.Team, name string) (id string, err error) {
+// member finds who an agent means by a name, among those who can hold an issue in this
+// project. "nobody" is nobody.
+func member(team ports.Team, project, name string) (id string, err error) {
 	name = domain.Strip(name)
 	if domain.Fold(name) == "nobody" {
 		return "", nil
 	}
 	found := 0
 	for _, m := range team.Members {
-		if domain.Fold(m.Name) == domain.Fold(name) {
+		if domain.Fold(m.Name) == domain.Fold(name) && m.MayHold(project) {
 			id = m.ID
 			found++
 		}
 	}
 	if found != 1 {
-		return "", domain.InvalidInput("assignee must be the name of one member of the workspace, or nobody")
+		return "", domain.InvalidInput("assignee must be the name of one member who can work on issues in this project, or nobody")
 	}
 	return id, nil
 }

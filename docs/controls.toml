@@ -730,3 +730,18 @@ evidence = [
   "internal/adapters/zentik/zentik_test.go::TestTheSecretAndTheAddressAreCheckedBeforeAnythingIsSent",
   "internal/cli/tracker_test.go::TestATrackerServerDoesNotStartOnATicketServersDefaults",
 ]
+
+[[control]]
+id = "C37"
+threat = "Tracker: a person reads or decides a proposal in a project they cannot open, or an agent reaches into one."
+control = "A proposal is listed, compared with its issue and decided only for somebody who can open every project it touches, which the tracker is asked on every request; any other is answered as one that does not exist. An issue can be proposed only for somebody who can work in its project."
+owasp_mcp = ["MCP02", "MCP10"]
+owasp_asi = ["ASI03"]
+cosai = ["T2"]
+evidence = [
+  "internal/service/projects_test.go::TestAPersonIsShownOnlyProposalsInProjectsTheyCanOpen",
+  "internal/service/projects_test.go::TestAProposalInAProjectAPersonCannotOpenIsNotThere",
+  "internal/service/projects_test.go::TestLookingLeavesProposalsInOtherProjectsAlone",
+  "internal/service/projects_test.go::TestAnAgentReachesNoProjectItCannotOpen",
+  "internal/service/projects_test.go::TestAnAssigneeIsSomebodyWhoCanWorkThere",
+]

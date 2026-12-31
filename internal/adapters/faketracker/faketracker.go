@@ -24,6 +24,7 @@ type Tracker struct {
 	projects []ports.Project
 	issues   map[string]*ports.Issue
 	order    []string
+	limited  map[string][]string  // member id: the projects they can open, if not all
 	applied  map[string][2]string // proposal id: the issue written, who approved
 	// Applies counts changes written by Apply; Writes counts every write.
 	Applies, Writes int
@@ -36,26 +37,62 @@ var _ ports.Tracker = (*Tracker)(nil)
 // New makes a workspace with one project, CHK.
 func New(slug string) *Tracker {
 	return &Tracker{Slug: slug, subjects: map[string]string{}, issues: map[string]*ports.Issue{},
-		applied: map[string][2]string{}, projects: []ports.Project{{Key: "CHK", Name: "Checkout"}}}
+		limited: map[string][]string{}, applied: map[string][2]string{}, projects: []ports.Project{{Key: "CHK", Name: "Checkout"}}}
 }
 
 // AddMember adds a person (signIn is their token) or an agent (signIn is its subject).
 func (t *Tracker) AddMember(name, kind, signIn string, approver bool) string {
 	id := fmt.Sprintf("m-%d", len(t.members)+1)
-	t.members = append(t.members, ports.Member{ID: id, Name: name, Kind: kind, Approver: approver})
+	role := ""
+	if kind == "person" {
+		role = map[bool]string{true: "approver", false: "member"}[approver]
+	}
+	t.members = append(t.members, ports.Member{ID: id, Name: name, Kind: kind, Approver: approver, Role: role})
 	t.subjects[kind+":"+signIn] = id
 	return id
 }
 
-// AddIssue adds an issue and returns its key.
-func (t *Tracker) AddIssue(title, status, description string) string {
+// AddProject adds a project, which everybody not limited can open.
+func (t *Tracker) AddProject(key, name string) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	return t.add(title, status, description).Key
+	t.projects = append(t.projects, ports.Project{Key: key, Name: name})
 }
 
-func (t *Tracker) add(title, status, description string) *ports.Issue {
-	key := fmt.Sprintf("CHK-%d", len(t.order)+1)
+// Limit is an owner's change to somebody's access: from now on they can open only these
+// projects.
+func (t *Tracker) Limit(id string, projects ...string) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.limited[id] = append([]string{}, projects...)
+}
+
+// Change alters a member as an owner would.
+func (t *Tracker) Change(id string, change func(*ports.Member)) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	change(&t.members[slices.IndexFunc(t.members, func(m ports.Member) bool { return m.ID == id })])
+}
+
+func (t *Tracker) opens(id, issue string) bool {
+	projects, limited := t.limited[id]
+	return !limited || slices.Contains(projects, ports.ProjectOf(issue))
+}
+
+// AddIssue adds an issue to CHK and returns its key.
+func (t *Tracker) AddIssue(title, status, description string) string {
+	return t.AddIssueIn("CHK", title, status, description)
+}
+
+// AddIssueIn adds an issue to a project and returns its key.
+func (t *Tracker) AddIssueIn(project, title, status, description string) string {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.add(project, title, status, description).Key
+}
+
+func (t *Tracker) add(project, title, status, description string) *ports.Issue {
+	key := fmt.Sprintf("%s-%d", project, len(t.order)+1)
 	issue := &ports.Issue{IssueRow: ports.IssueRow{Key: key, Title: title, Status: status, BlockedBy: []string{}},
 		Description: description, Criteria: []domain.Criterion{}}
 	t.issues[key], t.order = issue, append(t.order, key)
@@ -89,17 +126,35 @@ func (t *Tracker) member(kind, signIn string) (ports.Member, error) {
 		return ports.Member{}, ports.BackendError(t.FailWith)
 	}
 	id, known := t.subjects[kind+":"+signIn]
+	at := slices.IndexFunc(t.members, func(m ports.Member) bool { return m.ID == id })
+	if known && t.members[at].Ended {
+		return ports.Member{}, refuse("not_found", "", "No workspace has that address, or you are not in it.")
+	}
 	if !known {
 		if kind == "person" {
 			return ports.Member{}, refuse("unauthenticated", "", "Sign in first.")
 		}
 		return ports.Member{}, refuse("not_found", "", "No agent has that sign-in.")
 	}
-	return t.members[slices.IndexFunc(t.members, func(m ports.Member) bool { return m.ID == id })], nil
+	return t.members[at], nil
 }
 
 func (t *Tracker) team(me ports.Member) ports.Team {
-	team := ports.Team{Me: me, Members: slices.Clone(t.members), Projects: slices.Clone(t.projects)}
+	team := ports.Team{Me: me, Projects: []ports.Project{}}
+	for _, p := range t.projects {
+		if t.opens(me.ID, p.Key) {
+			team.Projects = append(team.Projects, p)
+		}
+	}
+	for _, m := range t.members {
+		m.Projects = []string{}
+		for _, p := range team.Projects {
+			if !m.Ended && t.opens(m.ID, p.Key) {
+				m.Projects = append(m.Projects, p.Key)
+			}
+		}
+		team.Members = append(team.Members, m)
+	}
 	team.Workspace.Slug, team.Workspace.Name = t.Slug, "Team"
 	return team
 }
@@ -133,12 +188,13 @@ func (t *Tracker) open(issue *ports.Issue) bool {
 func (t *Tracker) rows(agent string, limit int, keep func(*ports.Issue) bool) ([]ports.IssueRow, error) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	if _, err := t.member("agent", agent); err != nil {
+	me, err := t.member("agent", agent)
+	if err != nil {
 		return nil, err
 	}
 	out := []ports.IssueRow{}
 	for _, key := range t.order {
-		if issue := t.issues[key]; keep(issue) && len(out) < limit {
+		if issue := t.issues[key]; t.opens(me.ID, key) && keep(issue) && len(out) < limit {
 			out = append(out, issue.IssueRow)
 		}
 	}
@@ -164,7 +220,7 @@ func (t *Tracker) on(agent, key string, held bool, do func(me ports.Member, issu
 		return ports.Issue{}, err
 	}
 	issue, found := t.issues[key]
-	if !found {
+	if !found || !t.opens(me.ID, key) {
 		return ports.Issue{}, refuse("not_found", "", "No issue has that key.")
 	}
 	if held && (issue.ClaimedBy == nil || *issue.ClaimedBy != me.ID) {
@@ -246,7 +302,8 @@ func (t *Tracker) Apply(agent, approver string, change ports.Approved) (ports.Is
 	if _, down := err.(ports.BackendError); down {
 		return ports.Issue{}, err
 	}
-	if err != nil || by.Kind != "person" || !by.Approver {
+	if err != nil || by.Kind != "person" || !by.Approver ||
+		!t.opens(by.ID, change.Project+change.Issue) || change.Blocker != "" && !t.opens(by.ID, change.Blocker) {
 		return ports.Issue{}, refuse("forbidden", "", "A change like this needs the approval of a person named as an approver.")
 	}
 	if was, applied := t.applied[change.ProposalID]; applied {
@@ -255,7 +312,7 @@ func (t *Tracker) Apply(agent, approver string, change ports.Approved) (ports.Is
 	}
 	var issue *ports.Issue
 	if change.Kind == domain.ProposeCreate {
-		issue = t.add(text(change.Set.Title), "backlog", text(change.Set.Description))
+		issue = t.add(change.Project, text(change.Set.Title), "backlog", text(change.Set.Description))
 		if change.Set.Criteria != nil {
 			issue.Criteria = *change.Set.Criteria
 		}
