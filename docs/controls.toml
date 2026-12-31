@@ -474,6 +474,7 @@ evidence = [
   "internal/checkpoints/checkpoints_test.go::TestASigningKeyOthersCanReadIsRefused",
   "tests/test_go_checkpoints.py::test_a_checkpoint_signed_by_either_verifies_with_both",
   "tests/test_go_checkpoints.py::test_both_say_the_same_of_a_log_that_was_tampered_with",
+  "tests/test_go_tenants.py::test_each_tenants_log_is_exported_and_signed_alike",
 ]
 
 [[control]]

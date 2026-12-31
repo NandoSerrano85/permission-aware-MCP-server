@@ -78,9 +78,9 @@ func TestALogRewrittenFromTheStartFailsItsCheckpoint(t *testing.T) {
 	r := newAuditRig(t)
 	r.says(exitOK, "checkpoint of entry 3 written to "+r.at("cp.json"), "audit", "checkpoint", "--out", r.at("cp.json"))
 	with := []string{"--checkpoint", r.at("cp.json"), "--public-key", r.at("a.pub")}
-	r.says(exitOK, "checkpoint cp.json: entry 3 matches", append([]string{"audit", "verify"}, with...)...)
+	r.says(exitOK, "checkpoint cp.json: entry 3 of the log ticket-mcp matches, signed ", append([]string{"audit", "verify"}, with...)...)
 
-	entries, err := domain.ReadExport([]byte(r.ok("audit", "export")))
+	entries, err := domain.ReadExport(strings.NewReader(r.ok("audit", "export")))
 	if err != nil || len(entries) != 3 {
 		t.Fatal(len(entries), err)
 	}
@@ -196,4 +196,123 @@ func TestAuditArgumentsAreChecked(t *testing.T) {
 	} {
 		r.says(exitError, c.says, append([]string{"audit"}, c.args...)...)
 	}
+}
+
+// fullDisk takes so many bytes and no more.
+type fullDisk struct{ left int }
+
+func (d *fullDisk) Write(data []byte) (int, error) {
+	if d.left -= len(data); d.left < 0 {
+		return 0, errors.New("no space left on device")
+	}
+	return len(data), nil
+}
+
+func TestNoCommandSucceedsWhenWhatItSaysIsLost(t *testing.T) {
+	r := newAuditRig(t)
+	for _, c := range []struct{ action, says string }{
+		{"export", "the export"}, {"checkpoint", "the checkpoint"}, {"verify", "the answer"}, {"show", "the answer"},
+	} {
+		args, says := []string{"audit", c.action}, "error: "+c.says+" could not be written\n"
+		whole := r.ok(args...)
+		for _, room := range []int{0, len(whole) - 1} {
+			app, _, said := tenantApp(r.env)
+			app.Stdout = &fullDisk{room}
+			if code := app.Run(args); code != exitError || said.String() != says {
+				t.Errorf("%v with room for %d: %d %q", args, room, code, said)
+			}
+		}
+		app, _, said := tenantApp(r.env)
+		app.Stdout = &fullDisk{len(whole)}
+		if code := app.Run(args); code != exitOK {
+			t.Errorf("%v with room for all: %d %q", args, code, said)
+		}
+	}
+	// What was found still decides, when that is worse.
+	r.sql("UPDATE audit SET detail = 'nothing to see' WHERE seq = 2")
+	app, _, _ := tenantApp(r.env)
+	app.Stdout = &fullDisk{}
+	if code := app.Run([]string{"audit", "verify"}); code != exitBroken {
+		t.Errorf("a broken log: %d", code)
+	}
+}
+
+func TestAHeadRecordedEarlierIsLookedForInTheLiveLog(t *testing.T) {
+	r := newAuditRig(t)
+	_, head, _ := strings.Cut(r.ok("audit", "verify"), "head ")
+	head = strings.TrimSpace(head)
+	r.says(exitOK, "audit log intact: 3 entries", "audit", "verify", "--expect-head", head)
+	// Whoever owns the state rewrites the log and its head together. Its chain is whole.
+	r.sql("DELETE FROM audit WHERE seq = 3")
+	r.sql("UPDATE audit_head SET seq = 2, entry_hash = (SELECT entry_hash FROM audit WHERE seq = 2)")
+	r.says(exitOK, "audit log intact: 2 entries", "audit", "verify")
+	r.says(exitBroken, "AUDIT LOG BROKEN: it no longer contains entry 3 as recorded", "audit", "verify", "--expect-head", head)
+}
+
+func TestWhatNeedsNoStateNeedsNoTenant(t *testing.T) {
+	r := newAuditRig(t)
+	export, signed := r.write("log.jsonl", r.ok("audit", "export")), r.write("cp.json", r.ok("audit", "checkpoint"))
+	r.env[tenantsVariable] = "acme,globex"
+	delete(r.env, "TICKET_MCP_STATE")
+	r.says(exitOK, "audit log intact: 3 entries", "audit", "verify", "--log", export, "--checkpoint", signed, "--public-key", r.at("a.pub"))
+	r.says(exitOK, "Sign with: ", "audit", "keygen", "--private-key", r.at("b.pem"), "--public-key", r.at("b.pub"))
+	for _, action := range []string{"show", "verify", "export", "checkpoint"} {
+		r.says(exitError, "set TICKET_MCP_TENANT to the tenant this is for", "audit", action)
+	}
+	delete(r.env, checkpoints.KeySetting) // which is said first, being everyone's
+	r.says(exitError, checkpoints.KeySetting+" must name the checkpoint signing key file", "audit", "checkpoint")
+}
+
+func TestALogThatIsNotThereIsNotSigned(t *testing.T) {
+	r := newAuditRig(t)
+	r.env["TICKET_MCP_STATE"] = r.at("none/typo.sqlite")
+	r.says(exitError, "error: there is no state file typo.sqlite, so there is no log to sign", "audit", "checkpoint", "--out", r.at("cp.json"))
+	for _, name := range []string{"none", "cp.json"} {
+		if _, err := os.Stat(r.at(name)); err == nil {
+			t.Errorf("it made %s", name)
+		}
+	}
+	// One that is there and empty is signed, with a word about what that is worth.
+	r.env["TICKET_MCP_STATE"] = r.at("new.sqlite")
+	r.ok("audit", "show")
+	app, out, said := tenantApp(r.env)
+	if code := app.Run([]string{"audit", "checkpoint"}); code != exitOK || !strings.HasPrefix(out.String(), "{") ||
+		said.String() != "warning: the log is empty, so this checkpoint matches every log\n" {
+		t.Errorf("%d %q %q", code, out, said)
+	}
+}
+
+func TestACheckpointOfAnotherLogSaysWhichItIsOf(t *testing.T) {
+	r := newAuditRig(t)
+	signed := r.write("cp.json", r.ok("audit", "checkpoint", "--log-name", "ticket-mcp/acme"))
+	r.sql("DELETE FROM audit")
+	r.sql("UPDATE audit_head SET seq = 0, entry_hash = '" + domain.Genesis + "'")
+	r.says(exitBroken, "AUDIT LOG BROKEN: checkpoint cp.json of the log ticket-mcp/acme, made ", "audit", "verify",
+		"--checkpoint", signed, "--public-key", r.at("a.pub"))
+}
+
+func TestAPathIsShownAsItWasGiven(t *testing.T) {
+	for given, want := range map[string]string{
+		"a.pem": "a.pem", "./a.pem": "a.pem", "keys//a.pem": "keys/a.pem", "keys/./a.pem": "keys/a.pem", "keys/": "keys",
+		// Where "link" is a link, "link/../a.pem" is not "a.pem".
+		"link/../a.pem": "link/../a.pem", "../a.pem": "../a.pem", "/x/../a.pem": "/x/../a.pem", "/x//a.pem": "/x/a.pem",
+		"": ".", ".": ".", "/": "/",
+	} {
+		if got := shown(given); got != want {
+			t.Errorf("%q: %q, not %q", given, got, want)
+		}
+	}
+}
+
+func TestAnOptionIsNotTheValueOfAnother(t *testing.T) {
+	r := newAuditRig(t)
+	for _, args := range [][]string{
+		{"checkpoint", "--log-name", "--out"}, {"checkpoint", "--out", "--log-name", "x"}, {"export", "--log-name", "-x"},
+		{"checkpoint", "--log-name"},
+	} {
+		r.says(exitError, "expected one argument", append([]string{"audit"}, args...)...)
+	}
+	r.says(exitOK, `"log": "--out"`, "audit", "checkpoint", "--log-name=--out") // said on purpose
+	r.says(exitOK, `"log": "- x"`, "audit", "checkpoint", "--log-name", "- x")
+	r.says(exitOK, `"seq":1`, "audit", "export", "--after-seq", "-1")
 }

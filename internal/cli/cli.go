@@ -17,6 +17,7 @@ import (
 	"os/signal"
 	"os/user"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -154,7 +155,15 @@ This is the Go port, which is not complete. Settings come from TICKET_MCP_* envi
 
 // Run runs one command and returns its exit code.
 func (a *App) Run(args []string) int {
-	err := a.run(args)
+	out := &answers{Writer: a.Stdout}
+	its := *a
+	if len(args) > 0 && args[0] != "serve" { // which speaks a protocol there, and looks after it
+		its.Stdout = out
+	}
+	err := its.run(args)
+	if err == nil && out.failed {
+		err = problem("the answer could not be written") // so that nobody relies on half of it
+	}
 	var known cliError
 	switch {
 	case err == nil:
@@ -167,6 +176,19 @@ func (a *App) Run(args []string) int {
 	}
 	fmt.Fprintf(a.Stderr, "error: %v\n", err)
 	return exitError
+}
+
+// answers is where a command writes what it has to say. It remembers whether any of it was
+// lost: to a full disk, say.
+type answers struct {
+	io.Writer
+	failed bool
+}
+
+func (w *answers) Write(data []byte) (int, error) {
+	n, err := w.Writer.Write(data)
+	w.failed = w.failed || err != nil
+	return n, err
 }
 
 // parsed is a command's arguments: what stands alone, and the options given.
@@ -191,7 +213,7 @@ func parse(args []string, flags, takesValue []string) (parsed, error) {
 			out.options[name] = ""
 		case slices.Contains(takesValue, name):
 			if !joined {
-				if i++; i >= len(args) {
+				if i++; i >= len(args) || isOption(args[i]) {
 					return out, problem("argument %s: expected one argument", name)
 				}
 				value = args[i]
@@ -266,6 +288,14 @@ func (a *App) run(args []string) error {
 		return a.audit(p)
 	}
 	return problem("unknown command %s; this build has serve, approve, mode, state, tools, approvals and audit", domain.Repr(command))
+}
+
+var negative = regexp.MustCompile(`^-(\d+|\d*\.\d+)$`)
+
+// isOption reports whether an argument stands for an option and not for the value of the one
+// before it, as Python's parser has it. "--name=--value" is how to give such a value.
+func isOption(arg string) bool {
+	return len(arg) > 1 && arg[0] == '-' && !strings.Contains(arg, " ") && !negative.MatchString(arg)
 }
 
 func (a *App) arguments(args []string, positional int, flags, takesValue []string) (parsed, error) {

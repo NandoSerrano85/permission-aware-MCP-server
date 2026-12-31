@@ -4,7 +4,6 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"path"
 	"slices"
 	"strconv"
 	"strings"
@@ -54,12 +53,12 @@ func (a *App) audit(p parsed) error {
 		}
 		return a.verify(p, entries, nil, true)
 	}
+	if action == "checkpoint" {
+		return a.checkpoint(p)
+	}
 	a, err := a.selected()
 	if err != nil {
 		return err
-	}
-	if action == "checkpoint" {
-		return a.checkpoint(p)
 	}
 	entries, head, err := a.auditLog()
 	if err != nil {
@@ -128,13 +127,19 @@ func (a *App) logName(p parsed) (string, error) {
 // readExport reads a whole log back from its JSON lines.
 func readExport(file string) ([]domain.AuditEntry, error) {
 	name := checkpoints.FileName(file)
-	data, err := os.ReadFile(clean(file))
+	unreadable := problem("the export %s cannot be read", name)
+	export, err := os.Open(clean(file))
 	if err != nil {
-		return nil, problem("the export %s cannot be read", name)
+		return nil, unreadable
 	}
-	entries, err := domain.ReadExport(data)
-	if err != nil {
-		return nil, problem("the export %s: %v", name, err)
+	defer func() { _ = export.Close() }()
+	entries, err := domain.ReadExport(export)
+	var line domain.LineError
+	switch {
+	case errors.As(err, &line):
+		return nil, problem("the export %s: %v", name, line)
+	case err != nil:
+		return nil, unreadable
 	}
 	if len(entries) > 0 && entries[0].Seq != 1 {
 		return nil, problem("the export %s starts at entry %d; verifying needs the whole log, so export it "+
@@ -163,7 +168,7 @@ func shown(file string) string {
 	if strings.HasPrefix(file, "/") {
 		return "/" + text
 	}
-	return path.Join(clean(text)) // one that is nothing else is "."
+	return clean(text) // one that is nothing else is "."
 }
 
 type signedAs struct {
@@ -233,10 +238,13 @@ func (a *App) verify(p parsed, entries []domain.AuditEntry, head *domain.AuditHe
 			return errBroken
 		}
 		if why := c.AgainstLog(entries); why != "" {
-			say("AUDIT LOG BROKEN: checkpoint %s, made %s: %s", c.name, domain.Visible(c.MadeAt), why)
+			// Which log it says it is of: one of another log is a mix-up, not an attack.
+			say("AUDIT LOG BROKEN: checkpoint %s of the log %s, made %s: %s", c.name, domain.Visible(c.Log),
+				domain.Visible(c.MadeAt), why)
 			return errBroken
 		}
-		say("checkpoint %s: entry %d matches, signed %s by key %s", c.name, c.Seq, domain.Visible(c.MadeAt), c.Key)
+		say("checkpoint %s: entry %d of the log %s matches, signed %s by key %s", c.name, c.Seq, domain.Visible(c.Log),
+			domain.Visible(c.MadeAt), c.Key)
 	}
 	say("audit log intact: %d entries, hash chain verified", len(entries))
 	if n := len(entries); n > 0 {
@@ -278,6 +286,13 @@ func (a *App) checkpoint(p parsed) error {
 			return problem(never, checkpoints.FileName(out))
 		}
 	}
+	a, err = a.selected()
+	if err != nil {
+		return err
+	}
+	if err := a.hasState(); err != nil {
+		return err
+	}
 	entries, head, err := a.auditLog()
 	if err != nil {
 		return err
@@ -294,9 +309,15 @@ func (a *App) checkpoint(p parsed) error {
 	if err != nil {
 		return err
 	}
+	if signed.Seq == 0 {
+		fmt.Fprintln(a.Stderr, "warning: the log is empty, so this checkpoint matches every log")
+	}
 	if !toFile {
 		_, err = fmt.Fprint(a.Stdout, signed.JSON())
-		return err
+		if err != nil {
+			return problem("the checkpoint could not be written")
+		}
+		return nil
 	}
 	switch err := checkpoints.WriteNew(out, []byte(signed.JSON()), 0o666); {
 	case errors.Is(err, os.ErrExist):
@@ -305,6 +326,22 @@ func (a *App) checkpoint(p parsed) error {
 		return problem("%s cannot be written", checkpoints.FileName(out))
 	}
 	fmt.Fprintf(a.Stdout, "checkpoint of entry %d written to %s\n", signed.Seq, shown(out))
+	return nil
+}
+
+// hasState refuses to go on where a state file would be made to be looked into. A log that is
+// not there has nothing to sign, and a job with a wrong path must not report success.
+func (a *App) hasState() error {
+	if a.Getenv("TICKET_MCP_STATE_URL") != "" || a.tenant != "" { // a tenant needs a database: openState says so
+		return nil
+	}
+	path, err := a.statePath()
+	if err != nil {
+		return err
+	}
+	if _, err := os.Stat(path); errors.Is(err, os.ErrNotExist) {
+		return problem("there is no state file %s, so there is no log to sign", checkpoints.FileName(path))
+	}
 	return nil
 }
 

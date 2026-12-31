@@ -4,6 +4,7 @@ package domain
 // accepts, for any input. "go test" runs the seeds; "go test -fuzz" searches.
 
 import (
+	"slices"
 	"strings"
 	"testing"
 	"unicode"
@@ -131,6 +132,27 @@ func FuzzCanonicalJSONReadsBack(f *testing.F) {
 		}
 		if LoneSurrogate([]byte(written)) {
 			t.Fatalf("%q read as a lone surrogate", written)
+		}
+	})
+}
+
+func FuzzAnExportIsReadBackAsItIsWritten(f *testing.F) {
+	seed(f)
+	line := ExportLine(AuditEntry{Seq: 1, At: 1.5, Session: "s", User: "u", Tool: "t", Detail: "said \"x\""})
+	f.Add(line + "\r" + line)
+	f.Add(strings.Replace(line, "1.5", "1e999", 1))
+	f.Fuzz(func(t *testing.T, text string) {
+		entries, err := ReadExport(strings.NewReader(text))
+		if err != nil {
+			return
+		}
+		var again strings.Builder
+		for _, e := range entries {
+			again.WriteString(ExportLine(e) + "\n")
+		}
+		same, err := ReadExport(strings.NewReader(again.String()))
+		if err != nil || !slices.Equal(same, entries) {
+			t.Fatalf("%q is read as %+v and then as %+v, %v", text, entries, same, err)
 		}
 	})
 }

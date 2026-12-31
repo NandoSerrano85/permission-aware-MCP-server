@@ -342,3 +342,49 @@ def test_both_give_a_tenant_the_same_settings_of_its_own() -> None:
         tenant_names(" , ")
     with pytest.raises(TenantConfigError):
         tenant_environment({"SERVICENOW_USER": "x"}, "acme")
+
+
+def test_each_tenants_log_is_exported_and_signed_alike(
+    servers: dict[str, Remote], tmp_path: Path
+) -> None:
+    """From PostgreSQL, and under the tenant's own name: one tenant's checkpoint is not of
+    another's log, and both servers say so."""
+    pair = list(servers.values())
+    private, public = str(tmp_path / "a.pem"), str(tmp_path / "a.pub")
+    # With several tenants and none selected: a key is nobody's in particular.
+    made = pair[0].run("audit", "keygen", "--private-key", private, "--public-key", public)
+    assert made[0] == 0, made
+    for tenant in TENANTS:
+        call(pair[0], tenant, _bearer(tenant, f"{tenant}-alice", f"{WRITE}"), DRY_RUN)
+    files: dict[str, tuple[str, str]] = {}
+    for tenant in TENANTS:
+        said = {}
+        for server in pair:
+            server.env |= {"TICKET_MCP_TENANT": tenant, "TICKET_MCP_AUDIT_SIGNING_KEY": private}
+            said[server.language] = [
+                server.run("audit", "export"),
+                server.run("audit", "export", "--format", "ocsf"),
+                server.run("audit", "checkpoint"),
+            ]
+        # A checkpoint holds the second it was made in.
+        for answers in said.values():
+            code, text = answers[2]
+            whole = json.loads(text)
+            assert (code, whole["log"]) == (0, f"ticket-mcp/{tenant}")
+            answers[2] = (code, whole["seq"], whole["head"], whole["key"])
+        assert said["go"] == said["python"]
+        code, export = said["go"][0]
+        assert (code, len(export.splitlines()) >= 1) == (0, True), export
+        log, signed = tmp_path / f"{tenant}.jsonl", tmp_path / f"{tenant}.json"
+        log.write_text(export)
+        signed.write_text(text)
+        files[tenant] = (str(log), str(signed))
+    one, two = TENANTS[:2]
+    for server in pair:
+        for name in ("TICKET_MCP_TENANT", "TICKET_MCP_AUDIT_SIGNING_KEY"):
+            del server.env[name]
+        given = ("audit", "verify", "--public-key", public, "--log", files[one][0], "--checkpoint")
+        assert server.run(*given, files[one][1])[0] == 0
+        code, answer = server.run(*given, files[two][1])
+        assert code == 1, answer
+        assert "AUDIT LOG BROKEN" in answer
