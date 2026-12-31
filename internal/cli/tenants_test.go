@@ -85,6 +85,14 @@ func TestATenantSetupThatWouldNotHoldIsRefused(t *testing.T) {
 		{map[string]string{"TENANT_GLOBEX__TICKET_MCP_CEDAR_POLICIES": "p.cedar"}, serve, "tenant globex: TICKET_MCP_CEDAR_POLICIES is set"},
 		{map[string]string{"TENANT_ACME__TICKET_MCP_BACKEND": "tracker"}, serve, "tenant 'acme' cannot have TICKET_MCP_BACKEND=tracker"},
 		{map[string]string{"TICKET_MCP_USER": "alice"}, serve, "TICKET_MCP_USER is not used in remote mode"},
+		// Of the last tenant and of every kind, and all found before anything is opened.
+		{map[string]string{"TENANT_ACME__TICKET_MCP_TOOLS": "serch_tickets"}, serve, "error: tenant acme: TICKET_MCP_TOOLS"},
+		{map[string]string{"TENANT_ACME__TICKET_MCP_READ_ONLY": "maybe"}, serve, "error: tenant acme: TICKET_MCP_READ_ONLY"},
+		{map[string]string{"TENANT_ACME__TICKET_MCP_BACKEND": "remedy"}, serve, "error: tenant acme: TICKET_MCP_BACKEND must be"},
+		{map[string]string{"TENANT_ACME__TICKET_MCP_BACKEND": "servicenow"}, serve, "error: tenant acme: "},
+		{map[string]string{"TENANT_ACME__TICKET_MCP_BACKEND": "jira"}, serve, "error: tenant acme: "},
+		{map[string]string{"TENANT_ACME__TICKET_MCP_BACKEND": "zendesk"}, serve, "error: tenant acme: "},
+		{map[string]string{"TICKET_MCP_MAX_MESSAGE_BYTES": "few"}, serve, "error: TICKET_MCP_MAX_MESSAGE_BYTES"},
 		{map[string]string{"TICKET_MCP_TENANT": "acme", "TICKET_MCP_STATE_URL": ""}, []string{"mode"}, "tenants need PostgreSQL state"},
 		{map[string]string{"TICKET_MCP_TENANT": "Bad Name"}, []string{"mode"}, "TICKET_MCP_TENANT: a tenant name is"},
 		{map[string]string{"TICKET_MCP_TENANT": "Bad Name"}, []string{"audit", "verify"}, "TICKET_MCP_TENANT: a tenant name is"},
@@ -108,7 +116,9 @@ func TestATenantSetupThatWouldNotHoldIsRefused(t *testing.T) {
 	} {
 		env := twoTenants(t, c.change)
 		app, _, said := tenantApp(env)
-		if code := app.Run(c.command); code != exitError || !strings.Contains(said.String(), c.says) {
+		app.Transport = never{t}
+		if code := app.Run(c.command); code != exitError || !strings.Contains(said.String(), c.says) ||
+			strings.Contains(said.String(), "PostgreSQL: ") {
 			t.Errorf("%v %v: %d %s", c.change, c.command, code, said)
 		}
 	}
@@ -123,9 +133,6 @@ func TestATenantsSettingsAreReadFromNowhereElse(t *testing.T) {
 	acme, globex := app.forTenant("acme"), app.forTenant("globex")
 	if acme.settled() != nil || globex.settled() != nil {
 		t.Fatal(acme.settled(), globex.settled())
-	}
-	if acme.connections != 5 {
-		t.Errorf("it may hold %d connections, and the README says 5", acme.connections)
 	}
 	for _, c := range []struct {
 		of         *App
@@ -236,7 +243,29 @@ func onDatabase(t *testing.T, env map[string]string, tenants ...string) {
 	if strings.Contains(url, "?") {
 		separator = "&"
 	}
-	env["TICKET_MCP_STATE_URL"], env["TICKET_MCP_STATE_SCHEMA"] = url+separator+"options=-c%20role%3D"+role, schema
+	// Named after the schema, so that the server's own connections can be counted.
+	env["TICKET_MCP_STATE_URL"] = url + separator + "options=-c%20role%3D" + role + "&application_name=" + schema
+	env["TICKET_MCP_STATE_SCHEMA"] = schema
+}
+
+// connections is how many the server of env holds.
+func connections(t *testing.T, env map[string]string) (count int) {
+	t.Helper()
+	conn, err := pgx.Connect(context.Background(), os.Getenv("TICKET_MCP_TEST_POSTGRES_URL"))
+	if err == nil {
+		defer func() { _ = conn.Close(context.Background()) }()
+		err = conn.QueryRow(context.Background(), "SELECT count(*) FROM pg_stat_activity WHERE application_name = $1",
+			env["TICKET_MCP_STATE_SCHEMA"]).Scan(&count)
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	return count
+}
+
+func noneLeft(t *testing.T, env map[string]string) {
+	t.Helper()
+	eventually(t, "every connection is closed", func() bool { return connections(t, env) == 0 })
 }
 
 type unwell struct{}
@@ -293,6 +322,7 @@ func TestOneTenantsTicketingSystemDoesNotKeepTheOthersDown(t *testing.T) {
 			}
 		}
 		closeAll()
+		noneLeft(t, base) // of the tenant that was left out either
 		if first, _, _ := strings.Cut(said.String(), "\n"); !strings.Contains(first, `level=ERROR msg="tenant globex is NOT being served: `+c.says) ||
 			!strings.Contains(first, ` tenant=globex until="the server is started again"`) {
 			t.Errorf("it said %q, not %q", first, c.says)
@@ -328,6 +358,25 @@ func TestACommandForATenantSetUpAsATrackerLeavesItsStoreAsItWas(t *testing.T) {
 	closeAll()
 }
 
+// A mode is set where it was asked for, and an operator who names a tenant that a server
+// with these settings does not serve is told so.
+func TestSettingAModeSaysWhereAndWhetherItIsServed(t *testing.T) {
+	env := twoTenants(t, map[string]string{"LOGNAME": "operator"})
+	onDatabase(t, env, "acme", "globex")
+	for _, c := range []struct{ listed, note string }{
+		{"globex,acme", ""}, {"", ""},
+		{"globex", "note: tenant acme is not in TICKET_MCP_TENANTS, so a server with these settings does not serve it\n"},
+	} {
+		env["TICKET_MCP_TENANTS"], env["TICKET_MCP_TENANT"] = c.listed, "acme"
+		for _, command := range [][]string{{"mode", "paused"}, {"mode", "normal"}} {
+			app, out, said := tenantApp(env)
+			if code := app.Run(command); code != exitOK || !strings.HasPrefix(out.String(), "mode of tenant acme: ") || said.String() != c.note {
+				t.Errorf("%q: %d %q %q", c.listed, code, out, said)
+			}
+		}
+	}
+}
+
 func TestCommandsActOnTheSelectedTenantOnly(t *testing.T) {
 	env := twoTenants(t, map[string]string{"TICKET_MCP_TENANTS": "", "LOGNAME": "operator"})
 	onDatabase(t, env, "acme", "globex")
@@ -337,7 +386,7 @@ func TestCommandsActOnTheSelectedTenantOnly(t *testing.T) {
 		code    int
 		says    string
 	}{
-		{"acme", []string{"mode", "paused"}, exitOK, "mode: normal -> paused"},
+		{"acme", []string{"mode", "paused"}, exitOK, "mode of tenant acme: normal -> paused. Takes effect on the next call."},
 		{"acme", []string{"audit", "verify"}, exitOK, "1 entries"},
 		{"globex", []string{"mode"}, exitOK, "normal\n"},
 		{"globex", []string{"audit", "verify"}, exitOK, "0 entries"},

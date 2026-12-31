@@ -3,6 +3,7 @@ package cli
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
 	"net"
 	"net/http"
@@ -144,7 +145,7 @@ type front interface {
 type remoteSettings struct {
 	config    remote.Config
 	policy    *domain.ScopePolicy
-	users     []string // the ones a token can be for
+	wired     *wiring
 	inSlack   *slack.Settings
 	onDevices *ciba.Settings
 }
@@ -206,13 +207,17 @@ func (a *App) remoteSettings(tenant string) (*remoteSettings, error) {
 			return nil, problem("push approvals need a client of their own, not the approval page's")
 		}
 	}
-	var users []string
+	var users []string // the ones a token can be for
 	for name, scope := range policy.Users {
 		if scope.Subject != "" {
 			users = append(users, name)
 		}
 	}
-	return &remoteSettings{config, policy, users, inSlack, onDevices}, nil
+	wired, err := a.wire(policy, users)
+	if err != nil {
+		return nil, err
+	}
+	return &remoteSettings{config, policy, wired, inSlack, onDevices}, nil
 }
 
 // handler is one remote server, from one set of settings: a server for one tenant, or one
@@ -234,13 +239,14 @@ func (a *App) handler(log *slog.Logger, s *remoteSettings) (handler *remote.Hand
 		closeAll()
 		return nil, nil, err
 	}
-	base, everyone, longest, closeService, err := a.service(s.policy, s.users)
+	closeService, err := a.open(s.wired)
 	if err != nil {
 		return refuse(err)
 	}
+	base := s.wired.config
 	closing = append(closing, part{"ticketing and state", closeService})
-	if everyone != nil {
-		config.BackendFor = everyone.For
+	if s.wired.everyone != nil {
+		config.BackendFor = s.wired.everyone.For
 	}
 	if s.inSlack != nil {
 		// One client for both: what is posted to the channel, and what a press is answered.
@@ -251,9 +257,9 @@ func (a *App) handler(log *slog.Logger, s *remoteSettings) (handler *remote.Hand
 		config.Slack = &remote.Slack{Settings: *s.inSlack, Answers: client}
 	}
 	if s.onDevices != nil {
-		client, err := ciba.NewClient(*s.onDevices, config.Issuer, config.Resource(), a.PushTransport)
+		client, err := a.pushClient(*s.onDevices, config)
 		if err != nil {
-			return refuse(problem("push approvals: %v", err))
+			return refuse(err)
 		}
 		approvals := push.New(push.Config{
 			Settings: *s.onDevices, Client: client, Policy: s.policy, State: base.State, Issuer: config.Issuer,
@@ -263,7 +269,7 @@ func (a *App) handler(log *slog.Logger, s *remoteSettings) (handler *remote.Hand
 		// A push that nobody has answered by then approves nothing.
 		closing = append(closing, part{"push client", client.Close}, part{"pushes", approvals.Close})
 	}
-	handler, err = remote.New(config, base, log, longest)
+	handler, err = remote.New(config, base, log, s.wired.longest)
 	if err != nil {
 		return refuse(err)
 	}
@@ -271,6 +277,23 @@ func (a *App) handler(log *slog.Logger, s *remoteSettings) (handler *remote.Hand
 	// ends within its own time limit.
 	closing = append(closing, part{"Slack answers", handler.Finish})
 	return handler, closeAll, nil
+}
+
+// pushClient asks the identity provider where pushes go. One that cannot be reached, or is
+// in trouble itself, is asked again after a wait, as a ticketing system is.
+func (a *App) pushClient(settings ciba.Settings, config remote.Config) (*ciba.Client, error) {
+	for try := 0; ; try++ {
+		client, err := ciba.NewClient(settings, config.Issuer, config.Resource(), a.PushTransport)
+		switch {
+		case err == nil:
+			return client, nil
+		case !ciba.IsTransient(err):
+			return nil, problem("push approvals: %v", err)
+		// One that took the whole time allowed to answer has been waited for already.
+		case try == len(startupWaits) || strings.HasSuffix(err.Error(), "Timeout") || !a.pause(startupWaits[try]):
+			return nil, siteError(fmt.Sprintf("push approvals: %v", err))
+		}
+	}
 }
 
 // serveUntil serves until stopping is done. Then it calls release, which ends what would

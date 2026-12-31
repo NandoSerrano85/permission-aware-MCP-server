@@ -291,7 +291,7 @@ func TestNoFailureOfTheRealHTTPStackNamesTheSiteOrTheAccount(t *testing.T) {
 				// At startup, where the words go to the terminal.
 				app := &App{Getenv: func(name string) string { return account.env[name] }, Transport: failure.transport(),
 					Wait: func(time.Duration) bool { return false }}
-				_, err := app.sharedAccount(account.kind, policyFor(account.group))
+				_, err := checkedAccount(app, account.kind, policyFor(account.group))
 				hidesItsCause(t, "at startup", err, failure.says)
 
 				// And in each call made for a user, where they go to an answer and the audit log.

@@ -57,7 +57,7 @@ func TestTheScopeFileIsCheckedAgainstTheSiteAsThePythonServerChecksIt(t *testing
 			// passing trouble is in TestAtStartupASiteInPassingTroubleIsAskedAgain.
 			app := &App{Getenv: func(name string) string { return c.Env[name] }, Transport: system,
 				Wait: func(time.Duration) bool { return false }}
-			backend, err := app.sharedAccount(c.Backend, policy)
+			backend, err := checkedAccount(app, c.Backend, policy)
 			asked := []string{}
 			for _, request := range system.Sent() {
 				asked = append(asked, request.Method+" "+request.To+request.Path)
@@ -572,7 +572,7 @@ func TestAtStartupASiteInPassingTroubleIsAskedAgain(t *testing.T) {
 					pauses = append(pauses, pause)
 					return true
 				}}
-			backend, err := app.sharedAccount(c.kind, policy)
+			backend, err := checkedAccount(app, c.kind, policy)
 			started = true
 			if fmt.Sprint(pauses) != fmt.Sprint(c.pauses) {
 				t.Errorf("it waited %v, not %v", pauses, c.pauses)
@@ -631,7 +631,20 @@ func TestAtStartupASiteInPassingTroubleIsAskedAgain(t *testing.T) {
 		t.Fatal(err)
 	}
 	app := &App{Getenv: func(name string) string { return jiraEnv[name] }, Transport: site, Wait: func(time.Duration) bool { return false }}
-	if _, err := app.sharedAccount("jira", policy); err == nil || len(site.asked) != 1 {
+	if _, err := checkedAccount(app, "jira", policy); err == nil || len(site.asked) != 1 {
 		t.Fatalf("%v, after %q", err, site.asked)
 	}
+}
+
+// checkedAccount is the connection to Jira or Zendesk once the site has been asked about the
+// scope file, as at startup.
+func checkedAccount(app *App, kind string, policy *domain.ScopePolicy) (ports.TicketBackend, error) {
+	backend, check, err := app.sharedAccount(kind, policy)
+	if err == nil {
+		err = check()
+	}
+	if err != nil {
+		return nil, err
+	}
+	return backend, nil
 }

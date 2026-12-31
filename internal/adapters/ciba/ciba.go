@@ -154,7 +154,9 @@ func (c *Client) discover(issuer string) (domain.Object, error) {
 	status, body, err := c.do(request)
 	switch {
 	case err != nil: // whose text may hold the address
-		return nil, failed("discovery failed: %s", httpcall.Kind(err))
+		return nil, &Error{message: "discovery failed: " + httpcall.Kind(err), Transient: true}
+	case status == http.StatusTooManyRequests || status > 499:
+		return nil, &Error{message: "discovery failed: HTTPStatusError", Transient: true}
 	case status < 200 || status > 299:
 		return nil, failed("discovery failed: HTTPStatusError")
 	case !utf8.Valid(body):
