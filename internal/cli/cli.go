@@ -131,9 +131,17 @@ const usage = `usage: ticket-mcp {serve,approve,mode,state,tools,approvals,audit
   approvals                      with TICKET_MCP_BACKEND=tracker: serve the API people decide proposals through
         [--host HOST]            address to listen on (127.0.0.1)
         [--port PORT]            port to listen on (8001)
-  audit {show,verify}            show or verify the audit log
+  audit {show,verify,export,checkpoint,keygen}   the audit log, and proof that nobody rewrote it
         [--session NAME]         show: one session only
         [--expect-head SEQ:HASH] verify: also require this head, recorded earlier
+        [--log FILE]             verify: a JSON-lines export, not the state
+        [--checkpoint FILE]      verify: a signed checkpoint the log must still match (repeatable)
+        [--public-key FILE]      verify: the checkpoints' key; keygen: where to write it
+        [--private-key FILE]     keygen: where to write it
+        [--format {jsonl,ocsf}]  export: the form (jsonl)
+        [--after-seq N]          export: only entries after entry N
+        [--log-name NAME]        checkpoint and export: the log's name
+        [--out FILE]             checkpoint: write it to this new file
 
 With PostgreSQL state, serve --http serves every tenant that TICKET_MCP_TENANTS names, each
 under /t/NAME/ and with its own settings behind its prefix, such as TENANT_ACME__TICKET_MCP_SCOPES.
@@ -162,12 +170,13 @@ func (a *App) Run(args []string) int {
 // parsed is a command's arguments: what stands alone, and the options given.
 type parsed struct {
 	positional []string
-	options    map[string]string
+	options    map[string]string   // the last value given of each
+	every      map[string][]string // every value given of each, in order
 }
 
 // parse reads arguments, in any order. takesValue names the options that need one.
 func parse(args []string, flags, takesValue []string) (parsed, error) {
-	out := parsed{options: map[string]string{}}
+	out := parsed{options: map[string]string{}, every: map[string][]string{}}
 	for i := 0; i < len(args); i++ {
 		arg := args[i]
 		if !strings.HasPrefix(arg, "--") {
@@ -186,6 +195,7 @@ func parse(args []string, flags, takesValue []string) (parsed, error) {
 				value = args[i]
 			}
 			out.options[name] = value
+			out.every[name] = append(out.every[name], value)
 		default:
 			return out, problem("unrecognized arguments: %s", arg)
 		}
@@ -247,7 +257,7 @@ func (a *App) run(args []string) error {
 		}
 		return a.approvals(p.options)
 	case "audit":
-		p, err := a.arguments(rest, 1, nil, []string{"--session", "--expect-head"})
+		p, err := a.arguments(rest, 1, nil, auditOptions)
 		if err != nil {
 			return err
 		}
@@ -1006,67 +1016,4 @@ func formatEntry(e domain.AuditEntry) string {
 	return fmt.Sprintf("%3d  %s  %-12s  %-8s  %-16s  %-10s  args %s  %s", e.Seq, when,
 		domain.Visible(e.Session), domain.Visible(e.User), e.Tool, e.Outcome,
 		domain.Truncate(e.ArgsHash, 10), domain.Visible(e.Detail))
-}
-
-func (a *App) audit(p parsed) error {
-	if len(p.positional) != 1 || (p.positional[0] != "show" && p.positional[0] != "verify") {
-		return problem("audit needs show or verify; this build does not export or sign the log yet")
-	}
-	expected, err := expectedHead(p.options)
-	if err != nil {
-		return err
-	}
-	if a, err = a.selected(); err != nil {
-		return err
-	}
-	state, err := a.openState()
-	if err != nil {
-		return err
-	}
-	defer func() { _ = state.Close() }()
-	entries, head, err := state.AuditSnapshot()
-	if err != nil {
-		return err
-	}
-	if p.positional[0] == "show" {
-		session, one := p.options["--session"]
-		for _, e := range entries {
-			if !one || e.Session == session {
-				fmt.Fprintln(a.Stdout, formatEntry(e))
-			}
-		}
-		return nil
-	}
-	if head == nil {
-		// A state file always records its head, so a missing one was removed.
-		head = &domain.AuditHead{Seq: -1}
-	}
-	if seq, broken := domain.FirstProblem(entries, head); broken {
-		fmt.Fprintf(a.Stdout, "AUDIT LOG BROKEN at entry %d: it was edited, removed or reordered\n", seq)
-		return errBroken
-	}
-	if expected != nil && !slices.ContainsFunc(entries, func(e domain.AuditEntry) bool {
-		return e.Seq == expected.Seq && e.EntryHash == expected.EntryHash
-	}) {
-		fmt.Fprintf(a.Stdout, "AUDIT LOG BROKEN: it no longer contains entry %d as recorded\n", expected.Seq)
-		return errBroken
-	}
-	fmt.Fprintf(a.Stdout, "audit log intact: %d entries, hash chain verified\n", len(entries))
-	if n := len(entries); n > 0 {
-		fmt.Fprintf(a.Stdout, "head %d:%s\n", entries[n-1].Seq, entries[n-1].EntryHash)
-	}
-	return nil
-}
-
-func expectedHead(options map[string]string) (*domain.AuditHead, error) {
-	text, given := options["--expect-head"]
-	if !given || text == "" {
-		return nil, nil
-	}
-	seq, hash, _ := strings.Cut(text, ":")
-	n, err := strconv.Atoi(seq)
-	if err != nil || n < 1 || hash == "" || strings.HasPrefix(seq, "+") {
-		return nil, problem("--expect-head must look like 12:<hash>, as printed by audit verify")
-	}
-	return &domain.AuditHead{Seq: n, EntryHash: hash}, nil
 }

@@ -16,6 +16,14 @@ change what tools return.
 
 ### Added
 
+- Go server: `ticket-mcp audit keygen`, `checkpoint` and `export` (JSON lines or OCSF), and
+  `audit verify` with `--log`, `--checkpoint` and `--public-key`, with the Python server's
+  settings (`TICKET_MCP_AUDIT_SIGNING_KEY`, `TICKET_MCP_AUDIT_LOG_NAME`). The files are the
+  same to the byte, and each server verifies what the other wrote:
+  `tests/test_go_checkpoints.py` runs both on whole, rewritten, shortened and damaged logs,
+  altered checkpoints and wrong keys. `evals/vectors.json` holds recorded checkpoints and
+  exports, which the Go tests replay.
+
 - Go server: several tenants, with the Python server's settings (`TICKET_MCP_TENANTS`,
   `TICKET_MCP_TENANT`, `TENANT_<NAME>__...`), `ticket-mcp state add-tenant`, and the same
   refusals. Each tenant has its own path, authorization server, scope file, ticketing
@@ -77,8 +85,7 @@ change what tools return.
   themselves, with a list of every field an answer may carry.
 
 - Go server: in remote mode it logs a warning each time it starts that names the parts
-  it lacks (Cedar policies, tracing, signed audit
-  checkpoints). A setting for one of them still stops it at startup.
+  it lacks (Cedar policies and tracing). A setting for one of them still stops it at startup.
 
 - Go server: `TICKET_MCP_BACKEND=jira` and `zendesk`, with the Python server's settings
   (`JIRA_SITE_URL`, `JIRA_EMAIL`, `JIRA_API_TOKEN`, `JIRA_CLOUD_ID`, `JIRA_TRANSITIONS`;

@@ -799,9 +799,9 @@ person with `SERVICENOW_AUTH=per-user`), Jira Service Management and Zendesk, th
 approval page and the operators' console (`TICKET_MCP_APPROVAL_CLIENT_ID`), approving in
 Slack (the four `SLACK_` and `TICKET_MCP_SLACK_` settings), approving by push (the three
 `TICKET_MCP_CIBA_` settings), several tenants, and the commands `approve`, `mode`,
-`state migrate`, `state add-tenant`, `tools`, `audit show` and `audit verify`.
+`state migrate`, `state add-tenant`, `tools` and `audit`, with signed checkpoints and exports.
 
-It does not have these yet: Cedar, tracing and signed checkpoints.
+It does not have these yet: Cedar and tracing.
 This is on purpose, one part at a time. A setting for a part it lacks stops it at startup
 with an error that names the setting. It never starts and ignores one, because that would
 leave off a protection its operator asked for. A test checks every setting the Python
@@ -826,6 +826,12 @@ Stopping ends open subscriptions at once. A second signal ends the server at onc
 Its tenants work as described under "Several tenants", with the same settings and the same
 refusals, and both servers can serve the same tenants from one database. A tenant cannot
 have the issue tracker (`TICKET_MCP_BACKEND=tracker`), which only the Go server has.
+
+Its exports and checkpoints are the Python server's, byte for byte, and each server
+verifies what the other wrote (`tests/test_go_checkpoints.py`). It is stricter about a file
+that no server writes: an export with a time that has no decimal point, or a file that is
+not UTF-8, is refused with its line. `audit keygen` also refuses to write both keys to one
+file.
 
 Its approval page serves the Python server's own five files, byte for byte, and answers
 the page's calls with the same statuses, headers and JSON: `evals/vectors.json` holds

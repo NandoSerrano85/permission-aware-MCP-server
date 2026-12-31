@@ -468,6 +468,12 @@ evidence = [
   "tests/test_checkpoints.py::test_a_checkpoint_can_be_checked_without_this_package",
   "tests/test_checkpoints.py::test_a_broken_log_is_never_signed",
   "tests/test_checkpoints.py::test_each_entry_is_an_ocsf_api_activity_event",
+  "internal/cli/audit_test.go::TestALogRewrittenFromTheStartFailsItsCheckpoint",
+  "internal/cli/audit_test.go::TestABrokenLogIsNeverSigned",
+  "internal/checkpoints/checkpoints_test.go::TestAnyChangeToACheckpointIsCaught",
+  "internal/checkpoints/checkpoints_test.go::TestASigningKeyOthersCanReadIsRefused",
+  "tests/test_go_checkpoints.py::test_a_checkpoint_signed_by_either_verifies_with_both",
+  "tests/test_go_checkpoints.py::test_both_say_the_same_of_a_log_that_was_tampered_with",
 ]
 
 [[control]]

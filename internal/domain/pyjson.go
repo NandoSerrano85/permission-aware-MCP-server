@@ -51,7 +51,8 @@ func (o Object) Set(key string, value any) Object {
 type Format struct {
 	ASCII    bool // escape every character outside printable ASCII, as Python does by default
 	SortKeys bool
-	Indent   int // spaces per level; 0 writes compactly, with no spaces at all
+	Indent   int  // spaces per level; 0 writes on one line
+	Spaced   bool // on one line, a space after each comma and colon, as Python does by default
 }
 
 var (
@@ -115,7 +116,7 @@ func (f Format) write(out *strings.Builder, value any, depth int) {
 			f.next(out, i, depth+1)
 			f.writeString(out, field.Key)
 			out.WriteByte(':')
-			if f.Indent > 0 {
+			if f.Indent > 0 || f.Spaced {
 				out.WriteByte(' ')
 			}
 			f.write(out, field.Value, depth+1)
@@ -131,6 +132,9 @@ func (f Format) open(out *strings.Builder, bracket byte, _ int) { out.WriteByte(
 func (f Format) next(out *strings.Builder, index, depth int) {
 	if index > 0 {
 		out.WriteByte(',')
+		if f.Spaced {
+			out.WriteByte(' ')
+		}
 	}
 	if f.Indent > 0 {
 		out.WriteByte('\n')

@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"io"
+	"io/fs"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
@@ -17,6 +18,7 @@ import (
 	"github.com/jackc/pgx/v5"
 
 	"github.com/NandoSerrano85/permission-aware-MCP-server/internal/adapters/postgres"
+	"github.com/NandoSerrano85/permission-aware-MCP-server/internal/checkpoints"
 	"github.com/NandoSerrano85/permission-aware-MCP-server/internal/domain"
 )
 
@@ -146,12 +148,19 @@ var serverWide = map[string]string{
 	"TICKET_MCP_STATE_URL": "one database, which keeps them apart", "TICKET_MCP_STATE_OWNER_URL": "the same",
 	"TICKET_MCP_STATE_SCHEMA": "the same", "TICKET_MCP_TRACING": "one process, one tracer",
 	"TICKET_MCP_MAX_MESSAGE_BYTES": "a limit of the process", "TICKET_MCP_TRACKER_URL": "a tracker server has no tenants",
+	checkpoints.KeySetting:      "a file of whoever signs, not a tenant's",
 	"TICKET_MCP_TRACKER_SECRET": "the same", "TICKET_MCP_TRACKER_SECRET_FILE": "the same",
 }
 
 func TestEverySettingIsATenantsOwnOrTheWholeServersForAReason(t *testing.T) {
 	setting := regexp.MustCompile(`"((?:TICKET_MCP|SLACK|OTEL|SERVICENOW|JIRA|ZENDESK)_[A-Z0-9_]+)"`)
-	files, err := filepath.Glob("*.go")
+	var files []string
+	err := filepath.WalkDir("..", func(path string, _ fs.DirEntry, err error) error {
+		if strings.HasSuffix(path, ".go") && !strings.Contains(path, "testserver") && !strings.HasSuffix(path, "domain/tenants.go") {
+			files = append(files, path)
+		}
+		return err
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
