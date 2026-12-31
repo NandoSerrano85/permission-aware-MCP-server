@@ -7,6 +7,7 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"net/url"
 	"os"
 	"slices"
 	"strings"
@@ -120,6 +121,16 @@ func (t *Tenants) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	logged(t.log, w, r, func(w http.ResponseWriter, _ *http.Request) { plain(w, http.StatusNotFound, "Not Found") })
 }
 
+// Names are the tenants served, in the order of their names.
+func (t *Tenants) Names() []string {
+	var names []string
+	for prefix := range t.served {
+		names = append(names, strings.TrimPrefix(prefix, tenantsPath))
+	}
+	slices.Sort(names)
+	return names
+}
+
 // Close ends every tenant's open subscriptions.
 func (t *Tenants) Close() {
 	for _, h := range t.served {
@@ -216,7 +227,8 @@ func (h *Handler) route(w http.ResponseWriter, r *http.Request) {
 	case metadata:
 		h.serveMetadata(w, r)
 	case endpoint + "/", metadata + "/":
-		http.Redirect(w, r, strings.TrimSuffix(r.URL.Path, "/"), http.StatusTemporaryRedirect)
+		to := url.URL{Path: strings.TrimSuffix(r.URL.Path, "/"), RawQuery: r.URL.RawQuery}
+		http.Redirect(w, r, to.String(), http.StatusTemporaryRedirect)
 	default:
 		if (h.slack == nil || !h.slack.serve(w, r)) && (h.page == nil || !h.page.serve(w, r)) {
 			plain(w, http.StatusNotFound, "Not Found")

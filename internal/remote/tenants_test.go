@@ -6,7 +6,9 @@ package remote_test
 
 import (
 	"encoding/json"
+	"io"
 	"log/slog"
+	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
@@ -213,6 +215,54 @@ func TestServersServedTogetherEachNeedATenantOfTheirOwn(t *testing.T) {
 	}
 	if _, err := remote.NewTenants(log, acme.handler, globex.handler, acme.handler); err == nil {
 		t.Error("a tenant was served twice")
+	}
+}
+
+func TestARedirectKeepsTheQuery(t *testing.T) {
+	acme, _, _ := tenantsRig(t, nil)
+	for _, path := range []string{"/t/acme/mcp", "/.well-known/oauth-protected-resource/t/acme/mcp"} {
+		answer := httptest.NewRecorder()
+		acme.Server.Config.Handler.ServeHTTP(answer, httptest.NewRequest("GET", path+"/?a=b&c=%2F", nil))
+		equal(t, answer.Code, 307)
+		equal(t, answer.Header().Get("Location"), path+"?a=b&c=%2F")
+	}
+}
+
+// A subscription never ends by itself, so one that Close missed would hold up stopping.
+func TestStoppingEndsEveryTenantsSubscriptions(t *testing.T) {
+	acme, _, _ := tenantsRig(t, nil)
+	tenants := acme.Server.Config.Handler.(*remote.Tenants)
+	for range 20 { // kept in a map, which is in no order
+		equal(t, strings.Join(tenants.Names(), ","), "acme,globex")
+	}
+	body := `{"jsonrpc":"2.0","id":"s","method":"subscriptions/listen","params":{"notifications":{"toolsListChanged":true},` +
+		`"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}}}`
+	ended := make(chan string, 2)
+	for _, name := range tenants.Names() {
+		request := must(http.NewRequest("POST", acme.Server.URL+"/t/"+name+"/mcp", strings.NewReader(body)))
+		for header, value := range map[string]string{"Content-Type": "application/json", "Accept": "application/json, text/event-stream",
+			"Mcp-Protocol-Version": "2026-07-28", "Mcp-Method": "subscriptions/listen",
+			"Authorization": "Bearer " + tokenAt(name, alice, "tickets:read", nil)} {
+			request.Header.Set(header, value)
+		}
+		response := must(http.DefaultClient.Do(request))
+		defer func() { _ = response.Body.Close() }()
+		equal(t, response.Header.Get("Content-Type"), "text/event-stream")
+		_ = must(response.Body.Read(make([]byte, 1024)))
+		go func() { _, _ = io.Copy(io.Discard, response.Body); ended <- name }()
+	}
+	select {
+	case name := <-ended:
+		t.Fatalf("%s's was cut", name)
+	case <-time.After(200 * time.Millisecond):
+	}
+	tenants.Close()
+	for range 2 {
+		select {
+		case <-ended:
+		case <-time.After(5 * time.Second):
+			t.Fatal("a subscription outlived the server")
+		}
 	}
 }
 
