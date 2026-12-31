@@ -119,13 +119,13 @@ func TestThePagesSettingsAreTheOnesRead(t *testing.T) {
 		"TICKET_MCP_JWKS_URL": "https://idp.example.test/keys", "TICKET_MCP_ALLOWED_ORIGINS": "https://app.example.test",
 	}
 	app := &App{Getenv: func(name string) string { return env[name] }}
-	config, err := app.remoteConfig()
+	config, err := app.remoteConfig("")
 	if err != nil || config.ApprovalClientID != "" || config.ApprovalConnectOrigins != nil {
 		t.Fatalf("with neither set: %+v, %v", config, err)
 	}
 	env["TICKET_MCP_APPROVAL_CLIENT_ID"] = "approval-page"
 	env["TICKET_MCP_APPROVAL_CONNECT_ORIGINS"] = " https://tokens.example.test ,https://a.example.test,, "
-	config, err = app.remoteConfig()
+	config, err = app.remoteConfig("")
 	if err != nil || config.ApprovalClientID != "approval-page" || !slices.Equal(config.ApprovalConnectOrigins,
 		[]string{"https://tokens.example.test", "https://a.example.test"}) {
 		t.Fatalf("with both set: %+v, %v", config, err)
@@ -135,7 +135,7 @@ func TestThePagesSettingsAreTheOnesRead(t *testing.T) {
 	}
 	// And what is unsafe in them ends the command as any other setting does.
 	env["TICKET_MCP_APPROVAL_CONNECT_ORIGINS"] = "http://tokens.example.test"
-	_, err = app.remoteConfig()
+	_, err = app.remoteConfig("")
 	var refused cliError
 	if !errors.As(err, &refused) || !strings.Contains(err.Error(), "approval page origin 'http://tokens.example.test' must be https") {
 		t.Fatalf("%v", err)

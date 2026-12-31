@@ -386,7 +386,7 @@ func formOf(payload any) string {
 func (r *slackRig) signedAt(body, secret string, sentAt time.Time) reply {
 	r.Helper()
 	stamp := fmt.Sprint(sentAt.Unix())
-	got := r.send("POST", slackActions, body, map[string]string{
+	got := r.send("POST", r.prefix+slackActions, body, map[string]string{
 		"Content-Type": "application/x-www-form-urlencoded", "X-Slack-Request-Timestamp": stamp,
 		"X-Slack-Signature": slackSignature(secret, stamp, []byte(body)),
 	})
@@ -590,7 +590,7 @@ func TestACopyOfARealPressApprovesNothingMoreAndIsLogged(t *testing.T) {
 			together.Add(1)
 			go func() {
 				defer together.Done()
-				if got := r.send("POST", slackActions, body, header); got.status != 200 {
+				if got := r.send("POST", r.prefix+slackActions, body, header); got.status != 200 {
 					t.Errorf("answered %d %s", got.status, got.body)
 				}
 			}()
@@ -659,7 +659,7 @@ func TestTwoOperatorsPressingAtTheSameMomentAreBothRecorded(t *testing.T) {
 				defer together.Done()
 				body := formOf(pressOf(member, value))
 				stamp := fmt.Sprint(time.Now().Unix())
-				got := r.send("POST", slackActions, body, map[string]string{
+				got := r.send("POST", r.prefix+slackActions, body, map[string]string{
 					"Content-Type": "application/x-www-form-urlencoded", "X-Slack-Request-Timestamp": stamp,
 					"X-Slack-Signature": slackSignature(slackSigning, stamp, []byte(body))})
 				if got.status != 200 {
@@ -860,7 +860,7 @@ func TestNothingIsReadOfARequestThatIsNotSlacks(t *testing.T) {
 	// With the store gone, anything that looked into it would fail.
 	equal(t, r.signedAt(body, "guessed", time.Now()).status, 401)
 	equal(t, r.signedAt("payload=%7B", "guessed", time.Now()).status, 401)
-	equal(t, r.send("POST", slackActions, body, nil).status, 401)
+	equal(t, r.send("POST", r.prefix+slackActions, body, nil).status, 401)
 	// Too long is refused by its length alone, signed or not, however it is sent.
 	long := "payload=" + strings.Repeat("x", 70_000)
 	equal(t, r.send("POST", slackActions, long, nil).status, 413)
@@ -1013,7 +1013,7 @@ func TestASignedRequestOfAnotherShapeIsRefusedAndLogged(t *testing.T) {
 		{"X-Slack-Request-Timestamp": stamp[1:], "X-Slack-Signature": "v0=\u00e9"},
 		{"X-Slack-Request-Timestamp": stamp[1:], "X-Slack-Signature": strings.ToUpper(slackSignature(slackSigning, stamp[1:], []byte(body)))},
 	} {
-		equal(t, r.send("POST", slackActions, body, header).status, 401)
+		equal(t, r.send("POST", r.prefix+slackActions, body, header).status, 401)
 	}
 	r.handler.Finish()
 	equal(t, len(must(r.state.Approvals(change))), 0)

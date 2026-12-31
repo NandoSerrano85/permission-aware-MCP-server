@@ -491,7 +491,7 @@ evidence = [
 [[control]]
 id = "C29"
 threat = "On a server shared by several customers, one mistake lets one customer's user or operator read, approve or change what belongs to another, or a missing setting leaves a tenant running on another's credentials or rules."
-control = "Each tenant is its own resource at /t/<tenant>/, with its own authorization server, audience, scope file, ticketing credentials, policy engine, approval page and state, so a token for one tenant is refused at the others. Every stored row carries its tenant and keys begin with it; PostgreSQL row-level security, forced on the tables' owner too, returns and accepts only the tenant named in the transaction, and none when none is named. The server refuses to serve tenants with a role that bypasses row-level security, which it checks in every transaction, or a tenant that was never added. A setting for tenants that is left unprefixed is refused, and a tenant must name its own scope file and backend. Each tenant has its own audit hash chain and checkpoint log name."
+control = "Each tenant is its own resource at /t/<tenant>/, with its own authorization server, audience, scope file, ticketing credentials, policy engine, approval page and state, so a token for one tenant is refused at the others. Every stored row carries its tenant and keys begin with it; PostgreSQL row-level security, forced on the tables' owner too, returns and accepts only the tenant named in the transaction, and none when none is named. The server refuses to serve tenants with a role that bypasses row-level security, which it checks in every transaction, or a tenant that was never added. A setting for tenants that is left unprefixed is refused, and a tenant must name its own scope file and backend. Each tenant has its own audit hash chain and checkpoint log name. In the environment of a server with several tenants, an operator's command that names none is refused. The Go server has no policy engine and no checkpoints yet."
 owasp_mcp = ["MCP02", "MCP07", "MCP10"]
 owasp_asi = ["ASI03"]
 cosai = ["T2"]
@@ -504,6 +504,21 @@ evidence = [
   "tests/test_tenancy.py::test_a_token_opens_its_own_tenant_only",
   "tests/test_tenancy.py::test_one_tenant_cannot_read_approve_or_commit_anothers_change",
   "tests/test_tenancy.py::test_a_setting_left_unprefixed_is_refused_not_shared",
+  "internal/adapters/tenants_test.go::TestNothingOneTenantKeepsIsSeenOrChangedByAnother",
+  "internal/adapters/tenants_test.go::TestRowLevelSecurityHoldsForAQueryThatForgetsTheTenant",
+  "internal/adapters/tenants_test.go::TestEveryTableOfTenantDataHasForcedRowLevelSecurity",
+  "internal/adapters/tenants_test.go::TestATenantThatWasNeverAddedIsRefused",
+  "internal/adapters/tenants_test.go::TestARoleAboveRowLevelSecurityCannotServeTenants",
+  "internal/adapters/postgres_test.go::TestATenantAddedWhileTheServerRunsIsKeptApart",
+  "internal/remote/tenants_test.go::TestATokenOpensItsOwnTenantOnly",
+  "internal/remote/tenants_test.go::TestOneTenantCannotReadApproveOrCommitAnothersChange",
+  "internal/remote/tenants_test.go::TestNothingAnswersOutsideATenant",
+  "internal/cli/tenants_test.go::TestATenantSetupThatWouldNotHoldIsRefused",
+  "internal/cli/tenants_test.go::TestEverySettingIsATenantsOwnOrTheWholeServersForAReason",
+  "internal/cli/tenants_test.go::TestACommandForATenantSetUpAsATrackerLeavesItsStoreAsItWas",
+  "internal/cli/tenants_serve_test.go::TestEachTenantsSlackAndProviderHearOnlyOfItsOwnChanges",
+  "tests/test_go_tenants.py::test_every_path_answers_alike_and_only_with_its_own_tenants_token",
+  "tests/test_go_tenants.py::test_a_change_passes_between_the_servers_and_never_between_the_tenants",
 ]
 
 [[control]]
@@ -639,6 +654,7 @@ evidence = [
   "tests/test_jira.py::test_several_transitions_to_one_status_need_one_to_be_named",
   "tests/test_jira.py::test_a_transition_needing_fields_still_counts_as_a_choice",
   "tests/test_tenancy.py::test_one_tenants_ticketing_system_does_not_keep_the_others_down",
+  "internal/cli/tenants_test.go::TestOneTenantsTicketingSystemDoesNotKeepTheOthersDown",
   "tests/test_jira.py::test_a_state_the_user_may_not_set_is_refused_without_asking_jira",
   "tests/test_zendesk.py::test_a_group_zendesk_does_not_have_stops_the_server",
   "tests/test_zendesk.py::test_no_token_is_a_backend_error_that_names_no_secret",

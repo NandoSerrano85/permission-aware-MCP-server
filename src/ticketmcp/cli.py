@@ -203,9 +203,18 @@ TENANT_ENV, TENANTS_ENV = "TICKET_MCP_TENANT", "TICKET_MCP_TENANTS"
 
 
 def _selected_tenant() -> str | None:
-    """The tenant TICKET_MCP_TENANT names, if it names one."""
+    """The tenant TICKET_MCP_TENANT names, if it names one.
+
+    Where the server has several, a command that names none is refused: it would act on a
+    tenant that nobody may be serving, and say that writes are paused when they are not.
+    """
     name = os.environ.get(TENANT_ENV)
     if not name:
+        if names := os.environ.get(TENANTS_ENV):
+            raise CliError(
+                f"{TENANTS_ENV} is set, so set {TENANT_ENV} to the tenant this is for: "
+                f"{visible(names)}"
+            )
         return None
     try:
         return check_tenant_name(name)
@@ -1196,7 +1205,9 @@ def run_demo(state: SqliteState, policy: ScopePolicy, out: list[str]) -> None:
 def _cmd_demo(args: argparse.Namespace) -> int:
     lines: list[str] = []
     with SqliteState(Path(args.state)) as state:
-        run_demo(state, _policy(), lines)
+        # Sample data and a state of its own, so it needs no tenant.
+        env = None if os.environ.get(TENANT_ENV) else os.environ
+        run_demo(state, _policy(env), lines)
         print("What happened\n")
         print("\n".join(lines))
         print("\nAudit log\n")

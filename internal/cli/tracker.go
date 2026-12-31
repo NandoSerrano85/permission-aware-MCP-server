@@ -72,11 +72,15 @@ func (a *App) tracker() (ports.Tracker, error) {
 // approvals serves the API through which people decide what agents proposed. It shares
 // the state store with the servers the agents talk to, and nothing else.
 func (a *App) approvals(options map[string]string) error {
+	a, err := a.selected()
+	if err != nil {
+		return err
+	}
+	if err := a.settled(); err != nil {
+		return err
+	}
 	if a.backendKind() != trackerKind {
 		return problem("approvals is for a tracker server: set TICKET_MCP_BACKEND=tracker")
-	}
-	if err := a.refuseUnported(); err != nil {
-		return err
 	}
 	if _, set := options["--port"]; !set {
 		options["--port"] = "8001"

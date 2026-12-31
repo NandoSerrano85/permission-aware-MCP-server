@@ -518,9 +518,15 @@ def test_one_tenant_cannot_read_approve_or_commit_anothers_change(
 def test_commands_act_on_the_selected_tenant_only(
     environment: None, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    monkeypatch.delenv("TICKET_MCP_TENANTS")
+    # In the server's own environment, a command must say which of its tenants it is for.
+    for command in (["mode", "paused"], ["mode"], ["audit", "verify"], ["approve", "chg_1"]):
+        assert main(command) == 2
+        assert "set TICKET_MCP_TENANT to the tenant this is for: acme,globex" in (
+            capsys.readouterr().err
+        )
     monkeypatch.setenv("TICKET_MCP_TENANT", "acme")
     assert main(["mode", "paused"]) == 0
+    monkeypatch.delenv("TICKET_MCP_TENANTS")
     assert main(["audit", "verify"]) == 0
     assert "1 entries" in capsys.readouterr().out
     assert main(["reviews"]) == 0
@@ -611,6 +617,17 @@ def test_a_tenant_setup_that_would_not_hold_is_refused(
         monkeypatch.setenv(name, value)
     assert main(command) == 2
     assert message in capsys.readouterr().err
+
+
+def test_the_demo_needs_no_tenant(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], tmp_path: Path
+) -> None:
+    """It uses sample tickets and a state of its own, whatever the server is set up for."""
+    for name in (*PER_TENANT, "TICKET_MCP_TENANT"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("TICKET_MCP_TENANTS", "globex,acme")
+    assert main(["demo", "--state", str(tmp_path / "demo.sqlite")]) == 0
+    assert "hash chain: intact" in capsys.readouterr().out
 
 
 def _serve(monkeypatch: pytest.MonkeyPatch, path: str) -> list[int]:

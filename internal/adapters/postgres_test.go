@@ -125,7 +125,7 @@ func TestTheServerRoleHasOnlyItsGrants(t *testing.T) {
 	refusedWith(t, url, schema, "42501", "DROP TRIGGER audit_append_only ON audit")
 }
 
-// addTenant gives a second tenant a log of its own, as `state add-tenant` does.
+// addTenant gives a second tenant a log of its own, as `state add-tenant` does, and rows.
 const addTenant = "; SELECT set_config('ticketmcp.tenant', 'acme', false); " +
 	"INSERT INTO audit_head (id, seq, entry_hash) VALUES (1, 0, repeat('0', 64)); " +
 	"INSERT INTO settings VALUES ('mode', 'paused'); " +

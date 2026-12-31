@@ -50,8 +50,14 @@ const (
 type App struct {
 	Getenv         func(string) string
 	LookupEnv      func(string) (string, bool)
+	Environ        func() []string // every variable, as NAME=value: for the tenants' own
 	Stdin          io.Reader
 	Stdout, Stderr io.Writer
+
+	// Of a tenant: see forTenant.
+	tenant      string
+	unsettled   error
+	connections int32
 
 	// Clock and AnyUser are for the test build (internal/testserver) alone: no setting,
 	// variable or flag sets them. Clock tells the time to the server and the operator
@@ -79,7 +85,8 @@ type App struct {
 // New is the release build's App: the real clock, and only listed users.
 func New() *App {
 	return &App{
-		Getenv: os.Getenv, LookupEnv: os.LookupEnv, Stdin: os.Stdin, Stdout: os.Stdout, Stderr: os.Stderr,
+		Getenv: os.Getenv, LookupEnv: os.LookupEnv, Environ: os.Environ,
+		Stdin: os.Stdin, Stdout: os.Stdout, Stderr: os.Stderr,
 		Clock: func() float64 { return float64(time.Now().UnixMicro()) / 1e6 },
 	}
 }
@@ -88,6 +95,23 @@ func New() *App {
 type cliError string
 
 func (e cliError) Error() string { return string(e) }
+
+// siteError means that the ticketing system could not be asked about the scope file or does
+// not have what it names, or that the identity provider that pushes go through could not be
+// reached. With several tenants, only that one is then not served.
+type siteError string
+
+func (e siteError) Error() string { return string(e) }
+
+// As makes it a problem the user can fix, as any cliError. It wraps nothing: what is
+// inside an error of a ticketing system could name its address.
+func (e siteError) As(target any) bool {
+	known, asked := target.(*cliError)
+	if asked {
+		*known = cliError(e)
+	}
+	return asked
+}
 
 func problem(format string, args ...any) error { return cliError(fmt.Sprintf(format, args...)) }
 
@@ -103,6 +127,7 @@ const usage = `usage: ticket-mcp {serve,approve,mode,state,tools,approvals,audit
   mode [normal|read-only|paused] show or change what the server may do
   state migrate                  create or update the PostgreSQL schema, as its owner
         [--grant-to ROLE]        also grant this role what the server needs, and nothing more
+  state add-tenant NAME          set up a tenant in the schema, as its owner
   tools [--json]                 print the SHA-256 of the tool definitions
   approvals                      with TICKET_MCP_BACKEND=tracker: serve the API people decide proposals through
         [--host HOST]            address to listen on (127.0.0.1)
@@ -110,6 +135,11 @@ const usage = `usage: ticket-mcp {serve,approve,mode,state,tools,approvals,audit
   audit {show,verify}            show or verify the audit log
         [--session NAME]         show: one session only
         [--expect-head SEQ:HASH] verify: also require this head, recorded earlier
+
+With PostgreSQL state, serve --http serves every tenant that TICKET_MCP_TENANTS names, each
+under /t/NAME/ and with its own settings behind its prefix, such as TENANT_ACME__TICKET_MCP_SCOPES.
+approve, mode and audit act on the one tenant that TICKET_MCP_TENANT names, and are refused
+without it where TICKET_MCP_TENANTS is set.
 
 This is the Go port, which is not complete. Settings come from TICKET_MCP_* environment variables.
 `
@@ -238,14 +268,6 @@ func (a *App) arguments(args []string, positional int, flags, takesValue []strin
 
 // --- settings ----------------------------------------------------------------------
 
-// refuseUnported stops a command whose settings ask for a part that is not ported yet.
-func (a *App) refuseUnported() error {
-	if a.Getenv("TICKET_MCP_TENANT") != "" {
-		return problem("TICKET_MCP_TENANT is set, and the Go server does not have it yet: use the Python server")
-	}
-	return nil
-}
-
 func inCheckout() bool {
 	_, err := os.Stat("config/scopes.toml")
 	return err == nil
@@ -267,6 +289,9 @@ func capitalize(s string) string {
 }
 
 func (a *App) policy() (*domain.ScopePolicy, error) {
+	if err := a.settled(); err != nil {
+		return nil, err
+	}
 	if a.backendKind() == trackerKind {
 		if err := a.trackerSettings(); err != nil {
 			return nil, err
@@ -318,15 +343,22 @@ type stateStore interface {
 
 // openState opens PostgreSQL when TICKET_MCP_STATE_URL is set, else the SQLite file.
 func (a *App) openState() (stateStore, error) {
-	if err := a.refuseUnported(); err != nil {
-		return nil, err
-	}
 	if url := a.Getenv("TICKET_MCP_STATE_URL"); url != "" {
-		state, err := postgres.Open(url, a.stateSchema(), postgres.Wait)
+		tenant, connections := domain.DefaultTenant, int32(postgres.Connections)
+		if a.tenant != "" {
+			tenant = a.tenant
+		}
+		if a.connections != 0 {
+			connections = a.connections
+		}
+		state, err := postgres.OpenTenant(url, a.stateSchema(), tenant, connections, postgres.Wait)
 		if err != nil {
 			return nil, err // not state: a nil *State would not be a nil stateStore
 		}
 		return a.ownStore(state)
+	}
+	if a.tenant != "" {
+		return nil, errTenantState
 	}
 	path, err := a.statePath()
 	if err != nil {
@@ -595,9 +627,9 @@ func misfits(policy *domain.ScopePolicy, backend site, transitions map[string]st
 	return problems, nil
 }
 
-// sharedAccount is Jira or Zendesk through one integration account. It refuses to start if
-// the scope file names something the system does not have, or the system cannot be asked.
-func (a *App) sharedAccount(kind string, policy *domain.ScopePolicy) (ports.TicketBackend, error) {
+// sharedAccount is Jira or Zendesk through one integration account. check refuses to start
+// if the scope file names something the system does not have, or the system cannot be asked.
+func (a *App) sharedAccount(kind string, policy *domain.ScopePolicy) (_ ports.TicketBackend, check func() error, _ error) {
 	var (
 		backend     site
 		system      string
@@ -607,13 +639,13 @@ func (a *App) sharedAccount(kind string, policy *domain.ScopePolicy) (ports.Tick
 		system = jira.System
 		chosen, err := jira.ParseTransitions(a.Getenv("JIRA_TRANSITIONS"))
 		if err != nil {
-			return nil, cliError(err.Error())
+			return nil, nil, cliError(err.Error())
 		}
 		made, err := jira.New(a.Getenv("JIRA_SITE_URL"), a.Getenv("JIRA_EMAIL"), a.Getenv("JIRA_API_TOKEN"), jira.Options{
 			CloudID: a.Getenv("JIRA_CLOUD_ID"), Transitions: chosen, Clock: a.Clock, Transport: a.Transport,
 		})
 		if err != nil {
-			return nil, cliError(err.Error())
+			return nil, nil, cliError(err.Error())
 		}
 		backend, transitions = made, chosen
 	} else {
@@ -623,57 +655,63 @@ func (a *App) sharedAccount(kind string, policy *domain.ScopePolicy) (ports.Tick
 			Clock: a.Clock, Transport: a.Transport,
 		})
 		if err != nil {
-			return nil, cliError(err.Error())
+			return nil, nil, cliError(err.Error())
 		}
 		backend = made
 	}
-	wait := a.Wait
-	if wait == nil {
-		wait = func(pause time.Duration) bool { time.Sleep(pause); return true }
+	return backend, func() error {
+		// Only here: a call made for a user is made once, so that no write is sent twice.
+		backend.Retrying((&patience{wait: a.pause}).again)
+		problems, err := misfits(policy, backend, transitions)
+		backend.Retrying(nil)
+		if err != nil {
+			return siteError(fmt.Sprintf("could not check the scope file against %s: %v", system, err))
+		}
+		if len(problems) > 0 {
+			return siteError(fmt.Sprintf("the scope file does not fit %s:\n  %s", system, strings.Join(problems, "\n  ")))
+		}
+		return nil
+	}, nil
+}
+
+// pause waits, at startup alone, and reports whether to go on.
+func (a *App) pause(within time.Duration) bool {
+	if a.Wait != nil {
+		return a.Wait(within)
 	}
-	// Only here: a call made for a user is made once, so that no write is sent twice.
-	backend.Retrying((&patience{wait: wait}).again)
-	problems, err := misfits(policy, backend, transitions)
-	backend.Retrying(nil)
-	if err != nil {
-		_ = backend.Close()
-		return nil, problem("could not check the scope file against %s: %v", system, err)
-	}
-	if len(problems) > 0 {
-		_ = backend.Close()
-		return nil, problem("the scope file does not fit %s:\n  %s", system, strings.Join(problems, "\n  "))
-	}
-	return backend, nil
+	time.Sleep(within)
+	return true
 }
 
 // backend is the ticketing system. With SERVICENOW_AUTH=per-user it is a connection for
-// each person, and users are the ones who must each have a ServiceNow account.
-func (a *App) backend(policy *domain.ScopePolicy, users []string) (ports.TicketBackend, *servicenow.PerUser, error) {
+// each person, and users are the ones who must each have a ServiceNow account. Nothing is
+// asked of it before check, which is nil when there is nothing to check.
+func (a *App) backend(policy *domain.ScopePolicy, users []string) (_ ports.TicketBackend, _ *servicenow.PerUser, check func() error, _ error) {
 	switch a.backendKind() {
 	case "fake":
 		shared, err := fake.New(samples.Tickets)
-		return shared, nil, err
+		return shared, nil, nil, err
 	case "jira", "zendesk":
-		shared, err := a.sharedAccount(a.backendKind(), policy)
-		return shared, nil, err
+		shared, check, err := a.sharedAccount(a.backendKind(), policy)
+		return shared, nil, check, err
 	case "servicenow":
 	default:
-		return nil, nil, problem("TICKET_MCP_BACKEND must be 'fake', 'servicenow', 'jira' or 'zendesk'")
+		return nil, nil, nil, problem("TICKET_MCP_BACKEND must be 'fake', 'servicenow', 'jira' or 'zendesk'")
 	}
 	switch a.Getenv("SERVICENOW_AUTH") {
 	case "", "shared":
 		shared, err := servicenow.New(a.Getenv("SERVICENOW_INSTANCE_URL"), a.Getenv("SERVICENOW_USER"),
 			a.Getenv("SERVICENOW_PASSWORD"), servicenow.Options{Clock: a.Clock, Transport: a.Transport})
 		if err != nil {
-			return nil, nil, cliError(err.Error())
+			return nil, nil, nil, cliError(err.Error())
 		}
-		return shared, nil, nil
+		return shared, nil, nil, nil
 	case "per-user":
 	default:
-		return nil, nil, problem("SERVICENOW_AUTH must be 'shared' or 'per-user'")
+		return nil, nil, nil, problem("SERVICENOW_AUTH must be 'shared' or 'per-user'")
 	}
 	if a.Getenv("SERVICENOW_USER") != "" || a.Getenv("SERVICENOW_PASSWORD") != "" {
-		return nil, nil, problem("SERVICENOW_AUTH=per-user calls ServiceNow as each person; unset SERVICENOW_USER " +
+		return nil, nil, nil, problem("SERVICENOW_AUTH=per-user calls ServiceNow as each person; unset SERVICENOW_USER " +
 			"and SERVICENOW_PASSWORD so no shared account is configured")
 	}
 	var missing []string
@@ -684,12 +722,12 @@ func (a *App) backend(policy *domain.ScopePolicy, users []string) (ports.TicketB
 	}
 	if len(missing) > 0 {
 		slices.Sort(missing)
-		return nil, nil, problem("SERVICENOW_AUTH=per-user, but these users have no servicenow_user in the scope "+
+		return nil, nil, nil, problem("SERVICENOW_AUTH=per-user, but these users have no servicenow_user in the scope "+
 			"file: %s", strings.Join(missing, ", "))
 	}
 	key, err := servicenow.LoadSigningKey(a.Getenv("SERVICENOW_JWT_KEY_FILE"))
 	if err != nil {
-		return nil, nil, cliError(err.Error())
+		return nil, nil, nil, cliError(err.Error())
 	}
 	accounts := map[string]string{}
 	for name, scope := range policy.Users {
@@ -699,75 +737,90 @@ func (a *App) backend(policy *domain.ScopePolicy, users []string) (ports.TicketB
 		a.Getenv("SERVICENOW_CLIENT_SECRET"), key, a.Getenv("SERVICENOW_JWT_KEY_ID"), accounts,
 		servicenow.Options{Clock: a.Clock, Transport: a.Transport})
 	if err != nil {
-		return nil, nil, cliError(err.Error())
+		return nil, nil, nil, cliError(err.Error())
 	}
-	return nil, everyone, nil
+	return nil, everyone, nil, nil
 }
 
 // --- commands ----------------------------------------------------------------------
 
-// service is what every user's service is made of, the connection of each person when
-// ServiceNow is called as each (else nil), and the longest message to read. users are the
-// ones who will use it.
-func (a *App) service(policy *domain.ScopePolicy, users []string) (config service.Config, everyone *servicenow.PerUser, longest int, closeAll func(), err error) {
-	refuse := func(err error) (service.Config, *servicenow.PerUser, int, func(), error) {
-		return service.Config{}, nil, 0, nil, err
-	}
+// wiring is what every user's service is made of, from the settings alone: nothing has
+// been opened or asked for it yet.
+type wiring struct {
+	config   service.Config
+	everyone *servicenow.PerUser // each person's connection, when ServiceNow is called as each
+	longest  int                 // the longest message to read
+	account  io.Closer           // the connection of an account that everyone shares, if it has one
+	check    func() error        // asks the ticketing system about the scope file, if it can be asked
+}
+
+// wire reads and checks the settings. users are the ones who will use the service.
+func (a *App) wire(policy *domain.ScopePolicy, users []string) (*wiring, error) {
 	enabled, err := a.enabledTools()
 	if err != nil {
-		return refuse(err)
+		return nil, err
 	}
 	readOnly, err := a.readOnly()
 	if err != nil {
-		return refuse(err)
+		return nil, err
 	}
-	longest, err = a.maxMessage()
+	longest, err := a.maxMessage()
 	if err != nil {
-		return refuse(err)
+		return nil, err
 	}
-	config = service.Config{Policy: policy, Clock: a.Clock, EnabledTools: enabled, ReadOnly: readOnly}
+	w := &wiring{longest: longest, config: service.Config{Policy: policy, Clock: a.Clock, EnabledTools: enabled, ReadOnly: readOnly}}
 	if a.backendKind() == trackerKind {
 		// No ticketing system at all: a tracker server has no ticket tools.
-		if config.Tracker, err = a.tracker(); err != nil {
-			return refuse(err)
-		}
-		state, err := a.openState()
-		if err != nil {
-			return refuse(err)
-		}
-		config.State = state
-		return config, nil, longest, func() { _ = state.Close() }, nil
+		w.config.Tracker, err = a.tracker()
+		return w, err
 	}
+	if w.config.Backend, w.everyone, w.check, err = a.backend(policy, users); err != nil {
+		return nil, err
+	}
+	w.account, _ = w.config.Backend.(io.Closer)
+	if w.everyone != nil {
+		// Until a user is known there is no account to call as, and so no call.
+		w.config.Backend = servicenow.NoIdentity{}
+	}
+	return w, nil
+}
+
+// open opens the state store, and then asks the ticketing system about the scope file.
+func (a *App) open(w *wiring) (closeAll func(), err error) {
 	state, err := a.openState()
 	if err != nil {
-		return refuse(err)
-	}
-	backend, everyone, err := a.backend(policy, users)
-	if err != nil {
-		_ = state.Close()
-		return refuse(err)
+		return nil, err
 	}
 	closeAll = func() {
-		if closer, closes := backend.(io.Closer); closes {
-			_ = closer.Close()
+		if w.account != nil {
+			_ = w.account.Close()
 		}
-		if everyone != nil {
-			_ = everyone.Close()
+		if w.everyone != nil {
+			_ = w.everyone.Close()
 		}
 		_ = state.Close()
 	}
-	if everyone != nil {
-		// Until a user is known there is no account to call as, and so no call.
-		backend = servicenow.NoIdentity{}
+	if w.check != nil {
+		if err := w.check(); err != nil {
+			closeAll()
+			return nil, err
+		}
 	}
-	config.Backend, config.State = backend, state
-	return config, everyone, longest, closeAll, nil
+	w.config.State = state
+	return closeAll, nil
 }
 
 func (a *App) serve() error {
-	if a.Getenv("TICKET_MCP_TENANTS") != "" {
+	if a.Getenv(tenantsVariable) != "" {
 		return problem("TICKET_MCP_TENANTS is for remote mode (serve --http), where each request's token " +
 			"is checked against its tenant")
+	}
+	a, err := a.selected()
+	if err != nil {
+		return err
+	}
+	if err := a.settled(); err != nil {
+		return err
 	}
 	if settings, err := a.slackSettings(); err != nil {
 		return err
@@ -782,9 +835,6 @@ func (a *App) serve() error {
 	if err := a.unportedServer(); err != nil {
 		return err
 	}
-	if err := a.refuseUnported(); err != nil {
-		return err
-	}
 	policy, err := a.policy()
 	if err != nil {
 		return err
@@ -796,14 +846,19 @@ func (a *App) serve() error {
 	if a.backendKind() == trackerKind && policy.Users[name].Subject == "" {
 		return problem("TICKET_MCP_USER must name a user with a subject: it is how the tracker knows which agent this is")
 	}
-	config, everyone, longest, closeAll, err := a.service(policy, []string{name})
+	wired, err := a.wire(policy, []string{name})
+	if err != nil {
+		return err
+	}
+	closeAll, err := a.open(wired)
 	if err != nil {
 		return err
 	}
 	defer closeAll()
+	config := wired.config
 	config.User = name
-	if everyone != nil {
-		config.Backend, config.Account = everyone.For(name), "user:"+name
+	if wired.everyone != nil {
+		config.Backend, config.Account = wired.everyone.For(name), "user:"+name
 	}
 	// Go ends a program that writes to a standard output nobody reads, at once and without
 	// a word: calls under way would be cut off between a write and its audit entry. Ignored,
@@ -812,7 +867,7 @@ func (a *App) serve() error {
 	server := &mcpserver.Server{
 		Service:    service.New(config),
 		Log:        slog.New(slog.NewTextHandler(a.Stderr, nil)),
-		MaxMessage: longest,
+		MaxMessage: wired.longest,
 	}
 	err = server.Serve(a.Stdin, a.Stdout)
 	// The client closing its end, or both, is how a session over stdio finishes.
@@ -823,6 +878,10 @@ func (a *App) serve() error {
 }
 
 func (a *App) approve(changeID string, yes bool) error {
+	a, err := a.selected()
+	if err != nil {
+		return err
+	}
 	policy, err := a.policy()
 	if err != nil {
 		return err
@@ -888,6 +947,10 @@ func (a *App) mode(positional []string) error {
 		return problem("argument mode: invalid choice: %s (choose from 'normal', 'read-only', 'paused')",
 			domain.Repr(positional[0]))
 	}
+	a, err := a.selected()
+	if err != nil {
+		return err
+	}
 	operator, err := a.operator()
 	if err != nil {
 		return err
@@ -909,17 +972,24 @@ func (a *App) mode(positional []string) error {
 	if err != nil {
 		return err
 	}
-	fmt.Fprintf(a.Stdout, "mode: %s -> %s. Takes effect on the next call.\n", domain.Visible(before), positional[0])
+	of := ""
+	if a.tenant != "" {
+		of = " of tenant " + a.tenant
+	}
+	fmt.Fprintf(a.Stdout, "mode%s: %s -> %s. Takes effect on the next call.\n", of, domain.Visible(before), positional[0])
+	if listed := a.Getenv(tenantsVariable); a.tenant != "" && listed != "" {
+		if names, err := domain.TenantNames(listed); err == nil && !slices.Contains(names, a.tenant) {
+			fmt.Fprintf(a.Stderr, "note: tenant %s is not in %s, so a server with these settings does not serve it\n",
+				a.tenant, tenantsVariable)
+		}
+	}
 	return nil
 }
 
-// state creates or updates the PostgreSQL schema, as its owner.
+// state creates or updates the PostgreSQL schema, or sets up a tenant in it, as its owner.
 func (a *App) state(p parsed) error {
 	if len(p.positional) == 0 || (p.positional[0] != "migrate" && p.positional[0] != "add-tenant") {
-		return problem("state needs migrate")
-	}
-	if p.positional[0] == "add-tenant" {
-		return problem("the Go server does not have tenants yet: use the Python server for state add-tenant")
+		return problem("state needs migrate or add-tenant")
 	}
 	url := a.Getenv("TICKET_MCP_STATE_OWNER_URL")
 	if url == "" {
@@ -927,6 +997,9 @@ func (a *App) state(p parsed) error {
 	}
 	if url == "" {
 		return problem("set TICKET_MCP_STATE_OWNER_URL (or TICKET_MCP_STATE_URL) to migrate")
+	}
+	if p.positional[0] == "add-tenant" {
+		return a.addTenant(url, p)
 	}
 	if len(p.positional) > 1 {
 		return problem("state migrate takes no tenant; it updates the schema for all of them")
@@ -972,6 +1045,9 @@ func (a *App) audit(p parsed) error {
 	}
 	expected, err := expectedHead(p.options)
 	if err != nil {
+		return err
+	}
+	if a, err = a.selected(); err != nil {
 		return err
 	}
 	state, err := a.openState()

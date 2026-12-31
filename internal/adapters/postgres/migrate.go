@@ -6,6 +6,8 @@ import (
 	"strings"
 
 	"github.com/jackc/pgx/v5"
+
+	"github.com/NandoSerrano85/permission-aware-MCP-server/internal/domain"
 )
 
 // SchemaVersion is the schema this server needs.
@@ -41,7 +43,35 @@ func Migrate(url, schema, grantTo string) (int, error) {
 	return SchemaVersion, nil
 }
 
-func migrate(url, schema, grantTo string) error {
+// AddTenant sets up a tenant in a migrated schema, as its owner: the head of its audit
+// log. added is false if it was there already. It never touches a tenant that is.
+func AddTenant(url, tenant, schema string) (added bool, err error) {
+	if err := checkSchemaName(schema); err != nil {
+		return false, err
+	}
+	if err := domain.CheckTenantName(tenant); err != nil {
+		return false, UnavailableError(err.Error())
+	}
+	err = asOwner(url, func(t tx) error {
+		if _, err := t.exec("SET LOCAL search_path TO " + pgx.Identifier{schema}.Sanitize()); err != nil {
+			return err
+		}
+		if _, err := t.exec(setTenant, tenant); err != nil {
+			return err
+		}
+		changed, err := t.exec("INSERT INTO audit_head (id, seq, entry_hash, tenant) "+
+			"VALUES (1, 0, repeat('0', 64), $1) ON CONFLICT (tenant) DO NOTHING", tenant)
+		added = changed == 1
+		return err
+	})
+	if err != nil {
+		return false, UnavailableError("cannot add the tenant: " + describe(err))
+	}
+	return added, nil
+}
+
+// asOwner runs work in one transaction on a connection of its own.
+func asOwner(url string, work func(tx) error) error {
 	ctx := context.Background()
 	config, err := configure(url)
 	if err != nil {
@@ -52,8 +82,11 @@ func migrate(url, schema, grantTo string) error {
 		return err
 	}
 	defer func() { _ = conn.Close(ctx) }()
-	return pgx.BeginFunc(ctx, conn, func(begun pgx.Tx) error {
-		t := tx{begun}
+	return pgx.BeginFunc(ctx, conn, func(begun pgx.Tx) error { return work(tx{begun}) })
+}
+
+func migrate(url, schema, grantTo string) error {
+	return asOwner(url, func(t tx) error {
 		quoted := pgx.Identifier{schema}.Sanitize()
 		if _, err := t.exec("CREATE SCHEMA IF NOT EXISTS " + quoted); err != nil {
 			return err
@@ -63,7 +96,7 @@ func migrate(url, schema, grantTo string) error {
 		if _, err := t.exec("SELECT pg_advisory_xact_lock(hashtext('ticketmcp-migrate'))"); err != nil {
 			return err
 		}
-		if _, err := t.exec(setTenant, defaultTenant); err != nil {
+		if _, err := t.exec(setTenant, domain.DefaultTenant); err != nil {
 			return err
 		}
 		apply := func(name string, names ...string) error {
