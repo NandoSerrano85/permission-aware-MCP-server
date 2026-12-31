@@ -134,7 +134,7 @@ func TestAFileThatCannotBeWrittenWholeIsNotLeftBehind(t *testing.T) {
 
 func TestAPathIsNamedByItsLastPart(t *testing.T) {
 	for path, want := range map[string]string{"a/b.json": "b.json", "b.json": "b.json", "d/.": "d", "d/": "d", "d//./": "d", "/": "",
-		".": "", "": "", "./": "", "..": "..", "d/..": "..", "/d": "d"} {
+		".": "", "": "", "./": "", "..": "..", "d/..": "..", "/d": "d", "a\x1b[2Jb\n": `a\x1b[2Jb\n`} {
 		if got := FileName(path); got != want {
 			t.Errorf("%q: %q, not %q", path, got, want)
 		}
@@ -143,6 +143,33 @@ func TestAPathIsNamedByItsLastPart(t *testing.T) {
 
 func block(kind string, der []byte) string {
 	return string(pem.EncodeToMemory(&pem.Block{Type: kind, Bytes: der}))
+}
+
+func locked(der []byte) string {
+	return string(pem.EncodeToMemory(&pem.Block{Type: "RSA PRIVATE KEY", Bytes: der, Headers: map[string]string{"DEK-Info": "AES-128-CBC,00"}}))
+}
+
+func TestACheckpointFileIsReadNoFurtherThanItCanBeLong(t *testing.T) {
+	made, err := Sign(testKey(), "prod", domain.AuditHead{EntryHash: domain.Genesis}, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	file := filepath.Join(t.TempDir(), "cp.json")
+	for size, fits := range map[int]bool{longest: true, longest + 1: false} {
+		if err := os.WriteFile(file, []byte(made.JSON()+strings.Repeat(" ", size-len(made.JSON()))), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		read, err := ReadFile(file)
+		if fits && (err != nil || read != made) || !fits && (err == nil || err.Error() != "it is longer than a checkpoint") {
+			t.Errorf("%d bytes: %v", size, err)
+		}
+	}
+	if _, err := ReadFile("/dev/zero"); err == nil { // which has no end
+		t.Error("read")
+	}
+	if _, err := ReadFile(file + "x"); !errors.Is(err, os.ErrNotExist) {
+		t.Error(err)
+	}
 }
 
 func TestAKeyFileIsReadForWhatItHolds(t *testing.T) {
@@ -201,6 +228,8 @@ func TestAKeyFileIsReadForWhatItHolds(t *testing.T) {
 		"a curve's own form":   {block("EC PRIVATE KEY", marshal([]int{1})), other, notPublic},
 		"locked":               {block("ENCRYPTED PRIVATE KEY", marshal([]int{1})), notPEM, notPublic},
 		"a locked one first":   {block("ENCRYPTED PRIVATE KEY", marshal([]int{1})) + private, notPEM, notPublic},
+		"locked, the old way":  {locked(marshal([]int{1})), notPEM, notPublic},
+		"far into its file":    {strings.Repeat("\n", longest) + private, notPEM, notPublic},
 		"a certificate":        {block("CERTIFICATE", marshal([]int{1})), notPEM, notPublic},
 		"not ASN.1":            {block("PRIVATE KEY", []byte("x")) + block("PUBLIC KEY", []byte("x")), notPEM, notPublic},
 		"nothing":              {"", notPEM, notPublic},
@@ -238,8 +267,8 @@ func TestAPublicKeyMayComeThroughAPipe(t *testing.T) {
 	if key, err := PublicKey(pipe); err != nil || KeyID(key) != id {
 		t.Error(err)
 	}
-	go send(private) // whose permissions a pipe does not have
-	if _, err := PrivateKey(pipe); err == nil || !strings.Contains(err.Error(), "cannot be read") {
+	// Nobody writes to it now, and nobody is waited for.
+	if _, err := PrivateKey(pipe); err == nil || !strings.Contains(err.Error(), "must be a file") {
 		t.Error(err)
 	}
 }
@@ -295,6 +324,7 @@ func TestTextThatIsNoCheckpointIsRefused(t *testing.T) {
 		"nothing": {"", "not JSON"}, "two": {text + text, "not JSON"}, "a list": {"[]", "exactly these fields"},
 		"half a character": {strings.Replace(text, "prod", `\ud800`, 1), "not JSON"},
 		"not UTF-8":        {strings.Replace(text, "prod", "\xff", 1), "not JSON"},
+		"a name twice":     {strings.Replace(text, "{", `{"head": "x",`, 1), "it names a field twice"},
 		"one more":         {strings.Replace(text, "{", `{"more": 1,`, 1), "exactly these fields"},
 		"another name":     {strings.Replace(text, `"log"`, `"lag"`, 1), "exactly these fields"},
 		"another format":   {strings.Replace(text, "checkpoint/1", "checkpoint/2", 1), "its format is not"},
@@ -336,19 +366,30 @@ func TestAKeyPairIsWrittenOnceAndForItsOwner(t *testing.T) {
 	if info, err := os.Stat(at("a.pub")); err != nil || info.Mode().Perm() != 0o644 { // which others are to read
 		t.Errorf("%v %v", info.Mode(), err)
 	}
-	if err := os.Symlink(at("nowhere"), at("link")); err != nil {
+	if err := errors.Join(os.Symlink(at("nowhere"), at("link")), os.Mkdir(at("d"), 0o700)); err != nil {
 		t.Fatal(err)
 	}
 	for _, c := range [][3]string{{"a.pem", "b.pub", "a.pem exists"}, {"b.pem", "a.pub", "a.pub exists"}, {"link", "b.pub", "link exists"},
-		{"b.pem", "b.pem", "need a file each"}, {"b.pem", "x/../b.pem", "need a file each"}, {"no/b.pem", "b.pub", "b.pem cannot be written"},
+		{"b.pem", "b.pem", "need a file each"}, {"b.pem", "d/../b.pem", "need a file each"}, {"b.pem", "x/../b.pem", "b.pem cannot be written"}, {"no/b.pem", "b.pub", "b.pem cannot be written"},
 		{"b.pem", "no/b.pub", "b.pub cannot be written"}} {
 		if _, err := WriteKeyPair(folder+"/"+c[0], folder+"/"+c[1]); err == nil || !strings.Contains(err.Error(), c[2]) {
 			t.Errorf("%v: %v", c, err)
 		}
 	}
 	left, err := os.ReadDir(folder)
-	if err != nil || len(left) != 3 {
+	if err != nil || len(left) != 4 {
 		t.Errorf("it left %v", left)
+	}
+	// Where "away" is a link to another folder, "away/../k" is not "k".
+	other := t.TempDir()
+	if err := errors.Join(os.Mkdir(filepath.Join(other, "in"), 0o700), os.Symlink(filepath.Join(other, "in"), at("away"))); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := WriteKeyPair(folder+"/away/../k", folder+"/k"); err != nil {
+		t.Error(err)
+	}
+	if _, err := PrivateKey(filepath.Join(other, "k")); err != nil {
+		t.Error(err)
 	}
 	again, err := PrivateKey(at("a.pem"))
 	if err != nil || !again.Equal(private) {

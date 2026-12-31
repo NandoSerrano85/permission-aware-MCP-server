@@ -177,7 +177,7 @@ func (d *Desk) audit(pending domain.PendingChange, who, outcome, note string) er
 	case domain.ProposalApplied:
 		recorded = "committed"
 	}
-	_, err := d.State.AppendAudit(d.Clock(), "desk", who, domain.ProposeChange,
+	_, err := d.State.AppendAudit(d.Clock(), domain.DeskSession, who, domain.ProposeChange,
 		domain.HashArguments(domain.Object{{Key: "change_id", Value: pending.ChangeID}}), recorded, detail)
 	return err
 }

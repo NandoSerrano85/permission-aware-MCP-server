@@ -29,10 +29,10 @@ import (
 	"io/fs"
 	"math"
 	"os"
-	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 	"unicode/utf8"
 
@@ -103,14 +103,28 @@ func (c Checkpoint) SignedBy(public ed25519.PublicKey) bool {
 	return err == nil && ed25519.Verify(public, c.signedBytes(), signature)
 }
 
+// ReadFile reads a checkpoint from a file or a pipe, and no more of it than one can hold.
+func ReadFile(path string) (Checkpoint, error) {
+	file, err := os.Open(path)
+	if err != nil {
+		return Checkpoint{}, err
+	}
+	defer func() { _ = file.Close() }()
+	data, err := io.ReadAll(io.LimitReader(file, longest+1))
+	switch {
+	case err != nil:
+		return Checkpoint{}, err
+	case len(data) > longest:
+		return Checkpoint{}, unusable("it is longer than a checkpoint")
+	}
+	return Parse(data)
+}
+
 // Parse reads a checkpoint file. The signature is not checked here: see SignedBy.
 func Parse(data []byte) (Checkpoint, error) {
-	if !utf8.Valid(data) || domain.LoneSurrogate(data) {
-		return Checkpoint{}, unusable("it is not JSON")
-	}
-	value, err := domain.Decode(data)
+	value, err := domain.DecodeRecord(data)
 	if err != nil {
-		return Checkpoint{}, unusable("it is not JSON")
+		return Checkpoint{}, unusable("it %v", err)
 	}
 	var made Checkpoint
 	var its string
@@ -171,6 +185,9 @@ var (
 	publicTypes  = []string{"PUBLIC KEY", "RSA PUBLIC KEY"}
 )
 
+// A key is a few hundred bytes, and so is a checkpoint.
+const longest = 1 << 16
+
 var ed25519ID = asn1.ObjectIdentifier{1, 3, 101, 112}
 
 // find is the first block of one of these types, whatever else is in the file: a key file
@@ -195,8 +212,11 @@ func anotherKind(block *pem.Block, general string) bool {
 	if err != nil || len(rest) > 0 || !whole.IsCompound || whole.Tag != asn1.TagSequence {
 		return false
 	}
+	if block.Headers["DEK-Info"] != "" { // locked, whatever its bytes look like
+		return false
+	}
 	if block.Type != general {
-		return block.Headers["DEK-Info"] == ""
+		return true
 	}
 	inside := whole.Bytes
 	var version int
@@ -223,9 +243,11 @@ func PrivateKey(path string) (ed25519.PrivateKey, error) {
 	if path == "" {
 		return nil, unusable("%s must name the checkpoint signing key file", KeySetting)
 	}
-	data, mode, err := read(path)
+	data, mode, err := read(path, true)
 	switch {
-	case err != nil || !mode.IsRegular(): // the permissions of a pipe say nothing about who can read the key
+	case errors.Is(err, errNotAFile):
+		return nil, unusable("%s must be a file: the permissions of a pipe do not say who can read the key", KeySetting)
+	case err != nil:
 		return nil, unusable("%s cannot be read", KeySetting)
 	case mode.Perm()&0o077 != 0:
 		return nil, unusable("%s is readable by other users; run chmod 600 on it", KeySetting)
@@ -244,9 +266,16 @@ func PrivateKey(path string) (ed25519.PrivateKey, error) {
 	return nil, unusable("%s is not an unencrypted PEM private key", KeySetting)
 }
 
-// read opens the file once, so that what is read is what the mode was that of.
-func read(path string) ([]byte, fs.FileMode, error) {
-	file, err := os.Open(path)
+var errNotAFile = errors.New("not a file")
+
+// read opens the file once, so that what is read is what the mode was that of. Where only a
+// file will do, a pipe is refused without waiting for someone to write to it.
+func read(path string, fileOnly bool) ([]byte, fs.FileMode, error) {
+	flags := os.O_RDONLY
+	if fileOnly {
+		flags |= syscall.O_NONBLOCK
+	}
+	file, err := os.OpenFile(path, flags, 0)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -255,14 +284,17 @@ func read(path string) ([]byte, fs.FileMode, error) {
 	if err != nil {
 		return nil, 0, err
 	}
-	data, err := io.ReadAll(io.LimitReader(file, 1<<16)) // a key is a few hundred bytes
+	if fileOnly && !info.IsDir() && !info.Mode().IsRegular() {
+		return nil, 0, errNotAFile
+	}
+	data, err := io.ReadAll(io.LimitReader(file, longest))
 	return data, info.Mode(), err
 }
 
 // PublicKey reads an Ed25519 public key from a PEM file, or from a pipe.
 func PublicKey(path string) (ed25519.PublicKey, error) {
 	name := FileName(path)
-	data, _, err := read(path)
+	data, _, err := read(path, false)
 	if err != nil {
 		return nil, unusable("the public key %s cannot be read", name)
 	}
@@ -287,9 +319,6 @@ func WriteKeyPair(privatePath, publicPath string) (string, error) {
 			return "", unusable("%s exists; it is not replaced", FileName(path))
 		}
 	}
-	if filepath.Clean(privatePath) == filepath.Clean(publicPath) {
-		return "", unusable("the private and the public key need a file each")
-	}
 	public, private, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
 		return "", unusable("cannot make a key")
@@ -306,7 +335,10 @@ func WriteKeyPair(privatePath, publicPath string) (string, error) {
 		return "", unusable("%s cannot be written", FileName(privatePath))
 	}
 	if err := WriteNew(publicPath, pem.EncodeToMemory(&pem.Block{Type: "PUBLIC KEY", Bytes: open}), 0o644); err != nil {
-		_ = os.Remove(privatePath) // just made, and of no use without the other
+		_ = os.Remove(privatePath)       // just made, and of no use without the other
+		if errors.Is(err, fs.ErrExist) { // it was not there a moment ago, so it is the private key
+			return "", unusable("the private and the public key need a file each")
+		}
 		return "", unusable("%s cannot be written", FileName(publicPath))
 	}
 	return KeyID(public), nil
@@ -332,13 +364,13 @@ func writeNew(path string, mode fs.FileMode, write func(io.Writer) error) error 
 	return err
 }
 
-// FileName is the last part of a path, for a message, as the Python server names it: "" for
-// a path that has none.
+// FileName is the last part of a path, for a message: "" for a path that has none. Whoever
+// sends a file chooses its name, so what does not print is made visible.
 func FileName(path string) string {
 	parts := strings.FieldsFunc(path, func(r rune) bool { return r == '/' })
 	for _, part := range slices.Backward(parts) {
 		if part != "." {
-			return part
+			return domain.Visible(part)
 		}
 	}
 	return ""
