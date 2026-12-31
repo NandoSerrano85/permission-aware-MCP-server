@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -457,6 +458,21 @@ func TestOnlyAnApproversOwnTokenAppliesAProposal(t *testing.T) {
 	}
 	if got := d.outcomes(domain.ProposeChange); strings.Join(got, ",") != "previewed,approved,committed" {
 		t.Errorf("audited as %v", got)
+	}
+	// In an export, what the agent did and what a person did are told apart.
+	entries, err := d.state.AuditEntries("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var did []any
+	for _, e := range entries {
+		if e.Tool == domain.ProposeChange {
+			activity, _ := domain.OCSF(e, "log", "v").Get("activity_name")
+			did = append(did, activity)
+		}
+	}
+	if !slices.Equal(did, []any{"Update", "Other", "Other"}) {
+		t.Errorf("exported as %v", did)
 	}
 }
 

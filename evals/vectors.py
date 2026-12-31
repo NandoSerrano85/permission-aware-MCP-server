@@ -24,6 +24,7 @@ from mcp import Client
 from mcp.types import TextContent
 
 from evals import (
+    export_vectors,
     fit_vectors,
     jira_vectors,
     page_vectors,
@@ -451,6 +452,7 @@ def build() -> dict[str, Any]:
         "approval_page": page_vectors.build(),
         "slack": slack_vectors.build(),
         "push": push_vectors.build(),
+        "audit_export": export_vectors.build(),
         "unicode": _unicode(),
     }
 

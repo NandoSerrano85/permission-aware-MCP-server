@@ -886,6 +886,8 @@ SERVED = {
     "TICKET_MCP_CIBA_SHOWS_DETAILS",
     "TICKET_MCP_TENANTS",
     "TICKET_MCP_TENANT",
+    "TICKET_MCP_AUDIT_SIGNING_KEY",
+    "TICKET_MCP_AUDIT_LOG_NAME",
 }
 # It does not start with one of these, each of a part that it does not have yet:
 NOT_PORTED = [
@@ -893,10 +895,9 @@ NOT_PORTED = [
     "TICKET_MCP_POLICY_ENGINE",
     "TICKET_MCP_TRACING",
 ]
-# And these are read only by a part that one of those above turns on, or by a command.
+# And these are read only by a part that one of those above turns on.
 READ_ONLY_BY = {
     "TICKET_MCP_TRACING": ("OTEL_SERVICE_NAME",),
-    "audit checkpoint": ("TICKET_MCP_AUDIT_SIGNING_KEY", "TICKET_MCP_AUDIT_LOG_NAME"),
 }
 
 
@@ -912,7 +913,7 @@ def test_no_setting_of_the_python_server_is_unknown_to_the_go_server() -> None:
         name for name in read - SERVED - set(NOT_PORTED) if not name.startswith(part_of_another)
     }
     for gate in READ_ONLY_BY:
-        assert gate in NOT_PORTED or gate == "audit checkpoint"
+        assert gate in NOT_PORTED
     # And each one it serves with, it reads.
     go = "".join(
         path.read_text(encoding="utf-8")
@@ -920,15 +921,6 @@ def test_no_setting_of_the_python_server_is_unknown_to_the_go_server() -> None:
         if not path.name.endswith("_test.go")
     )
     assert not {name for name in SERVED if f'"{name}"' not in go}
-    done = subprocess.run(
-        [*COMMANDS["go"], "audit", "checkpoint"],
-        capture_output=True,
-        encoding="utf-8",
-        timeout=WAIT_SECONDS,
-        check=False,
-    )
-    assert done.returncode == 2
-    assert "does not export or sign the log yet" in done.stderr
 
 
 def test_the_go_server_says_at_startup_what_it_lacks(tmp_path: Path, keys_url: str) -> None:
@@ -936,7 +928,6 @@ def test_the_go_server_says_at_startup_what_it_lacks(tmp_path: Path, keys_url: s
     lacks = [
         "Cedar policies",
         "tracing",
-        "signed audit checkpoints",
     ]
     server = Remote("go", tmp_path, keys_url)
     try:
@@ -949,7 +940,7 @@ def test_the_go_server_says_at_startup_what_it_lacks(tmp_path: Path, keys_url: s
     assert f'lacks="{", ".join(lacks)}"' in notice[0]
     # The README says the same, and each of them is a setting that stops it: see NOT_PORTED.
     readme = " ".join((ROOT / "README.md").read_text(encoding="utf-8").split())
-    assert "It does not have these yet: Cedar, tracing and signed checkpoints." in readme
+    assert "It does not have these yet: Cedar and tracing." in readme
     assert "says so in its log each time it starts" in readme
 
 

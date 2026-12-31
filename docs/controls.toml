@@ -468,6 +468,13 @@ evidence = [
   "tests/test_checkpoints.py::test_a_checkpoint_can_be_checked_without_this_package",
   "tests/test_checkpoints.py::test_a_broken_log_is_never_signed",
   "tests/test_checkpoints.py::test_each_entry_is_an_ocsf_api_activity_event",
+  "internal/cli/audit_test.go::TestALogRewrittenFromTheStartFailsItsCheckpoint",
+  "internal/cli/audit_test.go::TestABrokenLogIsNeverSigned",
+  "internal/checkpoints/checkpoints_test.go::TestAnyChangeToACheckpointIsCaught",
+  "internal/checkpoints/checkpoints_test.go::TestASigningKeyOthersCanReadIsRefused",
+  "tests/test_go_checkpoints.py::test_a_checkpoint_signed_by_either_verifies_with_both",
+  "tests/test_go_checkpoints.py::test_both_say_the_same_of_a_log_that_was_tampered_with",
+  "tests/test_go_tenants.py::test_each_tenants_log_is_exported_and_signed_alike",
 ]
 
 [[control]]
@@ -491,7 +498,7 @@ evidence = [
 [[control]]
 id = "C29"
 threat = "On a server shared by several customers, one mistake lets one customer's user or operator read, approve or change what belongs to another, or a missing setting leaves a tenant running on another's credentials or rules."
-control = "Each tenant is its own resource at /t/<tenant>/, with its own authorization server, audience, scope file, ticketing credentials, policy engine, approval page and state, so a token for one tenant is refused at the others. Every stored row carries its tenant and keys begin with it; PostgreSQL row-level security, forced on the tables' owner too, returns and accepts only the tenant named in the transaction, and none when none is named. The server refuses to serve tenants with a role that bypasses row-level security, which it checks in every transaction, or a tenant that was never added. A setting for tenants that is left unprefixed is refused, and a tenant must name its own scope file and backend. Each tenant has its own audit hash chain and checkpoint log name. In the environment of a server with several tenants, an operator's command that names none is refused. The Go server has no policy engine and no checkpoints yet."
+control = "Each tenant is its own resource at /t/<tenant>/, with its own authorization server, audience, scope file, ticketing credentials, policy engine, approval page and state, so a token for one tenant is refused at the others. Every stored row carries its tenant and keys begin with it; PostgreSQL row-level security, forced on the tables' owner too, returns and accepts only the tenant named in the transaction, and none when none is named. The server refuses to serve tenants with a role that bypasses row-level security, which it checks in every transaction, or a tenant that was never added. A setting for tenants that is left unprefixed is refused, and a tenant must name its own scope file and backend. Each tenant has its own audit hash chain and checkpoint log name. In the environment of a server with several tenants, an operator's command that names none is refused. The Go server has no policy engine yet."
 owasp_mcp = ["MCP02", "MCP07", "MCP10"]
 owasp_asi = ["ASI03"]
 cosai = ["T2"]
