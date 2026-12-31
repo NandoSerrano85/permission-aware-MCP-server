@@ -38,7 +38,7 @@ func tracker(t *testing.T, answer http.HandlerFunc) (*zentik.Client, string, *[]
 }
 
 func ok(w http.ResponseWriter, _ *http.Request) {
-	_, _ = w.Write([]byte(`{"key":"CHK-1","issues":[]}`))
+	_, _ = w.Write([]byte(`{"key":"CHK-1","issues":[],"me":{"projects":[]},"members":[{"id":"m-1","projects":[]}]}`))
 }
 
 func TestEveryAgentCallCarriesTheServersSecretAndNamesTheAgent(t *testing.T) {
@@ -227,5 +227,40 @@ func TestWhatTheTrackerSaysOfAccessIsRead(t *testing.T) {
 	}
 	if _, err := client.Team("a-1"); !errors.As(err, &down) {
 		t.Errorf("an older tracker, for an agent: %v", err)
+	}
+	for what, odd := range map[string]string{
+		"nothing of somebody else": `{"me":{"id":"m-1","projects":["CHK"]},"projects":[],"members":[{"id":"m-1","projects":["CHK"]},{"id":"m-2"}]}`,
+		"nobody at all":            `{"me":{"id":"m-1","projects":["CHK"]},"projects":[],"members":[]}`,
+		"nothing of who asks":      `{"me":{"id":"m-1"},"projects":[],"members":[{"id":"m-1","projects":["CHK"]}]}`,
+	} {
+		answer = odd
+		if _, err := client.Person("tok", "team"); !errors.As(err, &down) {
+			t.Errorf("%s: %v", what, err)
+		}
+	}
+}
+
+// "Not written" lets a proposal be rejected, so it has to have been said in as many words.
+func TestWhetherAProposalWasWrittenIsAskedAsThePerson(t *testing.T) {
+	answer := `{"written":true,"issue":"CHK-1","approved_by":"Ana"}`
+	client, _, requests := tracker(t, func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write([]byte(answer)) })
+	found, err := client.Look("tok", "team", "chg_1")
+	if err != nil || found != (ports.Written{Written: true, Issue: "CHK-1", ApprovedBy: "Ana"}) {
+		t.Errorf("%+v %v", found, err)
+	}
+	if got := (*requests)[0]; got.method+" "+got.path != "GET /v1/workspaces/team/proposals/chg_1" || got.authorization != "Bearer tok" || got.agent != "" {
+		t.Errorf("sent %+v", got)
+	}
+	answer = `{"written":false}`
+	if found, err := client.Look("tok", "team", "chg_1"); err != nil || found.Written {
+		t.Errorf("%+v %v", found, err)
+	}
+	for _, answer = range []string{`{}`, `{"status":"ok"}`, `[]`} {
+		if _, err := client.Look("tok", "team", "chg_1"); err == nil {
+			t.Errorf("%s was read as an answer", answer)
+		}
+	}
+	if _, err := client.Look("", "team", "chg_1"); err == nil {
+		t.Error("asked as nobody")
 	}
 }

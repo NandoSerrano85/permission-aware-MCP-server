@@ -1091,10 +1091,17 @@ approved and a proposal can still be rejected.
 
 If the tracker cannot be reached while an approved change is being written, nothing is
 settled. The proposal stays in the list marked `"unfinished": "approval"`, the agent reads
-`applying`, and approving it again finishes it: the tracker writes a proposal id once, so
-a write whose answer was lost is found and not repeated, also when the agent has lost the
-project since. It cannot be rejected meanwhile, because it may have been written. Left unfinished for 72 hours it expires from the list;
-the issue's history at the tracker then says whether it was written.
+`being_applied`, and approving it again finishes it: the tracker writes a proposal id once, so
+a write whose answer was lost is found and not repeated. If by then it is not to be written
+any more, because the agent's or the assignee's access changed or the 72 hours are over, the
+tracker is only asked whether it was written. If it was, it is `applied`; if not, it waits
+again and can be rejected, or has expired. It cannot be rejected before that, because it may
+have been written. After 72 hours it is no longer in the list and can still be asked about by
+its id; the issue's history at the tracker says so too.
+
+A proposal that waits and could not be written now, because somebody's access changed, is
+listed with `cannot_be_written`, the reason. If the tracker cannot be reached, `check_change`
+answers the status alone.
 
 This part has no Python twin and is not in the eval suite. Its tests run against an
 in-memory stand-in for the tracker; Zentik's own repository runs the built server against

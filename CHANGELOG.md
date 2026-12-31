@@ -17,8 +17,12 @@ change what tools return.
 - Go server in front of the Zentik tracker: people looking at the list of proposals no longer
   renew the claim of the agent that proposed, so a stopped agent's issue returns to the queue
   while somebody has the list open.
-- Go server in front of the Zentik tracker: the tracker's reason for refusing an approved
-  change is told to the approver and no longer to the agent.
+- Go server in front of the Zentik tracker: a proposal that was approved in time and never
+  written, because the tracker could not be reached, is not written after its 72 hours. An
+  approval that the tracker does not accept because somebody's access changed is given back,
+  so the proposal waits again instead of being used up.
+- Go server in front of the Zentik tracker: the approval API says when the tracker is too old
+  for it, and logs why the tracker could not be asked.
 - Go server: what is sent to `localhost` over plain HTTP goes to a loopback address or is
   not sent, whatever the name resolves to, and never through a proxy named in the
   environment, however the name is spelled.

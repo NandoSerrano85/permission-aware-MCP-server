@@ -417,6 +417,13 @@ func (s *State) Approve(changeID, fingerprint, tokenHash string, tokenExpiresAt 
 	return err == nil && changed == 1, err
 }
 
+// GiveBack undoes the Approve that left this hash, unless the change was used since.
+func (s *State) GiveBack(changeID, tokenHash string) (bool, error) {
+	changed, err := s.exec("UPDATE pending SET token_hash = NULL, token_expires_at = NULL, approved_by = NULL "+
+		"WHERE change_id = $1 AND token_hash = $2 AND used_at IS NULL AND outcome IS NULL", changeID, tokenHash)
+	return err == nil && changed == 1, err
+}
+
 // MarkUsed claims the change for one commit. Of concurrent claims, exactly one succeeds.
 func (s *State) MarkUsed(changeID string, at float64) (bool, error) {
 	changed, err := s.exec("UPDATE pending SET used_at = $1 WHERE change_id = $2 AND used_at IS NULL", at, changeID)

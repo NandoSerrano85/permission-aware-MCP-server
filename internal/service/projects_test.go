@@ -244,6 +244,11 @@ func TestAProposalOfAnAgentThatLostTheProjectWaitsToBeRejected(t *testing.T) {
 	if len(inbox.Proposals) != len(hidden)+1 {
 		t.Errorf("%d proposals are listed, want %d", len(inbox.Proposals), len(hidden)+1)
 	}
+	for _, w := range inbox.Proposals {
+		if said := strings.Contains(w.CannotBeWritten, "planner can no longer open every project"); said != (w.ID != open) {
+			t.Errorf("%s on %s is listed as %q", w.Kind, w.Issue, w.CannotBeWritten)
+		}
+	}
 	for what, id := range hidden {
 		_, err := d.people().Approve(d.ana, "team", id)
 		if said := deskRefused(t, err, "conflict").Message; !strings.Contains(said, "planner can no longer open every project") {
@@ -305,11 +310,17 @@ func TestAnAgentIsToldOnlyHowItStandsOfAProposalInAProjectItLost(t *testing.T) {
 	if _, raw := read(open); !strings.Contains(raw, d.two) {
 		t.Errorf("of one in a project it opens it reads %s", raw)
 	}
+	// A tracker that cannot be asked leaves the same: how it stands, and nothing about it.
+	d.tracker.FailWith = "down"
+	if out, raw := read(open); field(t, out, "status") != domain.ProposalWaiting || strings.Contains(raw, d.two) {
+		t.Errorf("with the tracker down it reads %s", raw)
+	}
 }
 
-// An approval whose answer was lost is finished by approving again, whatever has happened
-// to the agent since. One that cannot be finished is not called failed: it may be written.
-func TestAnUnfinishedApprovalIsNeverCalledFailedBecauseTheAgentLostTheProject(t *testing.T) {
+// cutOff leaves two approvals unfinished, a minute and more ago: "a close" was written and
+// its answer lost, and "a new issue" never reached the tracker.
+func cutOff(t *testing.T) (d *desk, written, lost string) {
+	t.Helper()
 	d, _, _, hidden, _ := limited(t)
 	people := &service.Desk{State: d.state, Clock: d.clock, Tracker: &flaky{Tracker: d.tracker, loseAnswer: 1}}
 	if _, err := people.Approve(d.ana, "team", hidden["a close"]); err == nil {
@@ -319,39 +330,127 @@ func TestAnUnfinishedApprovalIsNeverCalledFailedBecauseTheAgentLostTheProject(t 
 	if _, err := people.Approve(d.ana, "team", hidden["a new issue"]); err == nil {
 		t.Fatal("a write that did not happen was reported as done")
 	}
-	d.tracker.Limit(d.id("planner"), "CHK")
-	if v, err := people.Approve(d.ana, "team", hidden["a close"]); err != nil || v.Status != domain.ProposalApplied || v.Issue != "PAY-3" || v.By != "Ana" {
-		t.Errorf("one that was written: %+v %v", v, err)
-	}
-	_, err := people.Approve(d.ana, "team", hidden["a new issue"])
-	if said := deskRefused(t, err, "conflict").Message; !strings.Contains(said, "did not finish") {
-		t.Errorf("said %q", said)
-	}
-	if got := d.stored(hidden["a new issue"]); got.Outcome != nil {
-		t.Errorf("one that cannot be finished was settled as %s", *got.Outcome)
-	}
-	d.tracker.Limit(d.id("planner"), "CHK", "PAY")
-	if v, err := people.Approve(d.ana, "team", hidden["a new issue"]); err != nil || v.Status != domain.ProposalApplied {
-		t.Errorf("with the project given back: %+v %v", v, err)
-	}
-	if d.tracker.Applies != 2 {
-		t.Errorf("written %d times, want 2", d.tracker.Applies)
+	d.now += 61
+	return d, hidden["a close"], hidden["a new issue"]
+}
+
+// An approval that was cut off is finished as what happened, whatever has become of the
+// agent since. Written, it is applied; not written, it waits again and can be rejected.
+func TestAnUnfinishedApprovalIsNeverCalledFailedBecauseTheAgentLostTheProject(t *testing.T) {
+	for name, lose := range map[string]func(d *desk){
+		"one of its projects": func(d *desk) { d.tracker.Limit(d.id("planner"), "CHK") },
+		"all access":          func(d *desk) { d.tracker.Change(d.id("planner"), func(m *ports.Member) { m.Ended = true }) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			d, written, lost := cutOff(t)
+			lose(d)
+			if v, err := d.people().Approve(d.ana, "team", written); err != nil || v.Status != domain.ProposalApplied || v.Issue != "PAY-3" || v.By != "Ana" {
+				t.Errorf("one that was written: %+v %v", v, err)
+			}
+			_, err := d.people().Approve(d.ana, "team", lost)
+			if said := deskRefused(t, err, "conflict").Message; !strings.Contains(said, "so it cannot be written") {
+				t.Errorf("said %q", said)
+			}
+			if v, err := d.people().Reject(d.ana, "team", lost, "Not now."); err != nil || v.Status != domain.ProposalRejected {
+				t.Errorf("rejecting one that was never written: %+v %v", v, err)
+			}
+			if d.tracker.Applies != 1 {
+				t.Errorf("written %d times, want once", d.tracker.Applies)
+			}
+		})
 	}
 }
 
-// Access can change in the moment between this server's question and the tracker's. The
-// tracker decides, and one person's lost access does not use up what others can approve.
-func TestAccessLostWhileApprovingSettlesNothingForTheOthers(t *testing.T) {
-	d, cam, camID, hidden, _ := limited(t)
-	d.tracker.Limit(camID, "CHK", "PAY")
-	people := &service.Desk{State: d.state, Clock: d.clock, Tracker: between{d.tracker, func() { d.tracker.Limit(camID, "CHK") }}}
-	_, err := people.Approve(cam, "team", hidden["a close"])
-	deskRefused(t, err, "forbidden")
-	if d.tracker.Applies != 0 || d.stored(hidden["a close"]).Outcome != nil {
-		t.Fatalf("written %d times, and settled: %v", d.tracker.Applies, d.stored(hidden["a close"]).Outcome)
+// Approved in time is not approved for ever: 72 hours after it was made, a proposal is not
+// written, by its id either. What was written before is still found.
+func TestAnUnfinishedApprovalIsNotWrittenAfterItExpired(t *testing.T) {
+	d, written, lost := cutOff(t)
+	d.now = d.stored(lost).ExpiresAt
+	_, err := d.people().Approve(d.ana, "team", lost)
+	if said := deskRefused(t, err, "conflict").Message; !strings.Contains(said, "expired") {
+		t.Errorf("said %q", said)
 	}
-	if v, err := d.people().Approve(d.ana, "team", hidden["a close"]); err != nil || v.Status != domain.ProposalApplied || v.By != "Ana" {
-		t.Errorf("Ana finishes it: %+v %v", v, err)
+	if got := d.standing("planner", lost); got != domain.ProposalExpired {
+		t.Errorf("the agent reads %s", got)
+	}
+	if v, err := d.people().Approve(d.ana, "team", written); err != nil || v.Status != domain.ProposalApplied {
+		t.Errorf("one that was written: %+v %v", v, err)
+	}
+	if d.tracker.Applies != 1 {
+		t.Errorf("written %d times, want once", d.tracker.Applies)
+	}
+}
+
+// "Not written" is acted on only when it is sure: not while the first try may be on its way,
+// not when the tracker cannot be asked, and not on the word of somebody it hides the issue
+// from by now.
+func TestAnUnfinishedApprovalIsNotGivenUpOnADoubt(t *testing.T) {
+	d, _, _, hidden, _ := limited(t)
+	id := hidden["a close"]
+	people := &service.Desk{State: d.state, Clock: d.clock, Tracker: &flaky{Tracker: d.tracker, failApply: 1}}
+	if _, err := people.Approve(d.ana, "team", id); err == nil {
+		t.Fatal("a write that did not happen was reported as done")
+	}
+	still := func(what string) {
+		t.Helper()
+		if got := d.standing("planner", id); got != domain.ProposalApplying {
+			t.Errorf("%s: it stands as %s", what, got)
+		}
+	}
+	d.tracker.Limit(d.id("planner"), "CHK")
+	_, err := d.people().Approve(d.ana, "team", id)
+	deskRefused(t, err, "conflict")
+	still("a moment later")
+	d.now += 61
+	people.Tracker = unseen{d.tracker, func() (ports.Written, error) { return ports.Written{}, ports.BackendError("down") }}
+	if _, err := people.Approve(d.ana, "team", id); err == nil {
+		t.Error("nothing was said of a tracker that is down")
+	}
+	still("the tracker is down")
+	people.Tracker = unseen{d.tracker, func() (ports.Written, error) {
+		d.tracker.Limit(d.id("Ana"), "CHK")
+		return ports.Written{}, nil
+	}}
+	_, err = people.Approve(d.ana, "team", id)
+	deskRefused(t, err, "forbidden")
+	still("Ana lost the project meanwhile")
+}
+
+// unseen answers for the tracker when it is asked whether a proposal was written.
+type unseen struct {
+	ports.Tracker
+	look func() (ports.Written, error)
+}
+
+func (u unseen) Look(string, string, string) (ports.Written, error) { return u.look() }
+
+// Access can change in the moment between this server's question and the tracker's. The
+// tracker decides, nothing is written, and the proposal waits as it did: for the others,
+// for a rejection, and for the access to be given back.
+func TestAccessLostWhileApprovingUsesNothingUp(t *testing.T) {
+	for name, c := range map[string]struct {
+		lose func(d *desk, camID string)
+		code string
+	}{
+		"the approver's project": {func(d *desk, camID string) { d.tracker.Limit(camID, "CHK") }, "forbidden"},
+		"the agent's project":    {func(d *desk, _ string) { d.tracker.Limit(d.id("planner"), "CHK") }, "conflict"},
+		"the agent's access": {func(d *desk, _ string) {
+			d.tracker.Change(d.id("planner"), func(m *ports.Member) { m.Ended = true })
+		}, "conflict"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			d, cam, camID, hidden, _ := limited(t)
+			d.tracker.Limit(camID, "CHK", "PAY")
+			people := &service.Desk{State: d.state, Clock: d.clock, Tracker: between{d.tracker, func() { c.lose(d, camID) }}}
+			_, err := people.Approve(cam, "team", hidden["a close"])
+			deskRefused(t, err, c.code)
+			if got := d.stored(hidden["a close"]); d.tracker.Applies != 0 || got.ApprovedBy != nil || got.Outcome != nil {
+				t.Fatalf("written %d times, and stored as %+v", d.tracker.Applies, got)
+			}
+			if v, err := d.people().Reject(d.ana, "team", hidden["a close"], "No."); err != nil || v.Status != domain.ProposalRejected {
+				t.Errorf("Ana rejects it: %+v %v", v, err)
+			}
+		})
 	}
 }
 
@@ -369,20 +468,18 @@ func TestAnApprovalThatCannotHandTheIssueOnIsNotSpentAndTellsTheAgentNothing(t *
 	if d.stored(id).ApprovedBy != nil {
 		t.Error("the refused approval used it up")
 	}
-	// Lost in the moment before the write, the tracker refuses. The approver is told its
-	// reason and the agent is not: it says what became of Cam.
+	// Lost in the moment before the write, the tracker refuses, and it waits again. The agent
+	// is not told: it would say what became of Cam.
 	d.tracker.Limit(camID, "CHK")
 	people := &service.Desk{State: d.state, Clock: d.clock, Tracker: between{d.tracker, func() { d.tracker.Limit(camID) }}}
-	v, err := people.Approve(d.ana, "team", id)
-	if err != nil || v.Status != domain.ProposalFailed || !strings.Contains(v.Note, "cannot work on issues") {
-		t.Errorf("the approver is told %+v %v", v, err)
-	}
+	_, err = people.Approve(d.ana, "team", id)
+	deskRefused(t, err, "conflict")
 	out, err := d.agent("planner").CheckChange(id)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := field(t, out, "note"); got != "The tracker refused to write this. Nothing was changed." {
-		t.Errorf("the agent is told %q", got)
+	if raw := (domain.Format{}).Encode(out); field(t, out, "status") != domain.ProposalWaiting || strings.Contains(raw, "Cam") || strings.Contains(raw, "note") {
+		t.Errorf("the agent is told %s", raw)
 	}
 }
 
@@ -409,8 +506,9 @@ func TestAStoredProposalThatWasAlteredOrNamesNoProjectIsShownToNobody(t *testing
 	put("chg_AAAAAAAAAAAC", true, func(p *domain.Proposal) { p.Blocker = "chk-1" })
 	put("chg_AAAAAAAAAAAE", true, func(p *domain.Proposal) { p.Blocker = "CHK" })
 	put("chg_AAAAAAAAAAAD", true, func(p *domain.Proposal) { p.Issue, p.Blocker = "", "" })
+	people := d.people()
 	for who, token := range map[string]string{"Cam": cam, "Ana": d.ana} {
-		inbox, err := d.people().Waiting(token, "team")
+		inbox, err := people.Waiting(token, "team")
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -423,33 +521,72 @@ func TestAStoredProposalThatWasAlteredOrNamesNoProjectIsShownToNobody(t *testing
 			t.Errorf("%s is shown nothing, not even %s", who, open)
 		}
 	}
+	// Whoever runs the server can find it, once and not once for each look.
+	if got := d.audited("altered", "chg_AAAAAAAAAAAA"); got != 1 {
+		t.Errorf("the altered one is in the audit %d times", got)
+	}
+	_, err := d.people().Approve(d.ana, "team", "chg_AAAAAAAAAAAA")
+	deskRefused(t, err, "conflict")
+	out, err := d.agent("planner").CheckChange("chg_AAAAAAAAAAAA")
+	if err != nil || len(out) != 3 {
+		t.Errorf("its agent reads %v %v", out, err)
+	}
 }
 
-func TestTryingToDecideAHiddenProposalIsWrittenDown(t *testing.T) {
-	d, cam, _, hidden, _ := limited(t)
-	id := hidden["a close"]
-	_, approve := d.people().Approve(cam, "team", id)
-	_, reject := d.people().Reject(cam, "team", id, "No.")
-	deskRefused(t, approve, "not_found")
-	deskRefused(t, reject, "not_found")
+// audited counts the desk's audit entries that hold every one of these.
+func (d *desk) audited(parts ...string) int {
+	d.t.Helper()
 	entries, err := d.state.AuditEntries("desk")
 	if err != nil {
-		t.Fatal(err)
+		d.t.Fatal(err)
 	}
 	n := 0
 	for _, e := range entries {
-		if e.User == "person:Cam" && e.Outcome == "denied" && strings.Contains(e.Detail, id) {
+		line, all := e.User+" "+e.Outcome+" "+e.Detail, true
+		for _, part := range parts {
+			all = all && strings.Contains(line, part)
+		}
+		if all {
 			n++
 		}
 	}
-	if n != 2 {
-		t.Errorf("%d of 2 tries are in the audit: %+v", n, entries)
+	return n
+}
+
+// Whoever tries, and whatever their role, once for each person and proposal.
+func TestTryingToDecideAHiddenProposalIsWrittenDown(t *testing.T) {
+	d, cam, camID, hidden, open := limited(t)
+	d.tracker.Limit(d.id("Bo"), "CHK")
+	people := d.people()
+	id := hidden["a close"]
+	for range 5 {
+		_, approve := people.Approve(cam, "team", id)
+		_, reject := people.Reject(cam, "team", id, "No.")
+		deskRefused(t, approve, "not_found")
+		deskRefused(t, reject, "not_found")
+		_, member := people.Approve(d.bo, "team", id)
+		_, ghost := people.Approve(d.bo, "team", "chg_AAAAAAAAAAAA")
+		if a, b := deskRefused(t, member, "forbidden"), deskRefused(t, ghost, "forbidden"); *a != *b {
+			t.Errorf("Bo is told %q of a hidden one and %q of none", a, b)
+		}
+	}
+	for _, who := range []string{"person:Cam", "person:Bo"} {
+		if got := d.audited(who, "denied", id); got != 1 {
+			t.Errorf("%s is in the audit %d times, want once", who, got)
+		}
+	}
+	d.tracker.Limit(camID, "CHK", "PAY")
+	if _, err := people.Approve(cam, "team", open); err != nil {
+		t.Fatal(err)
+	}
+	if got := d.audited("denied", open); got != 0 {
+		t.Error("deciding one that is theirs reads as denied")
 	}
 }
 
 // A person looking is not the agent working. Every request in an agent's name renews its
 // claim, so one that stopped would keep its issue for as long as somebody had the list open.
-func TestPeopleLookingAndDecidingAskNothingInTheAgentsName(t *testing.T) {
+func TestPeopleLookingAndRejectingAskNothingInTheAgentsName(t *testing.T) {
 	d, _, _, hidden, _ := limited(t)
 	before := d.tracker.Asked("agent-planner")
 	for range 3 {
@@ -462,5 +599,60 @@ func TestPeopleLookingAndDecidingAskNothingInTheAgentsName(t *testing.T) {
 	}
 	if got := d.tracker.Asked("agent-planner"); got != before {
 		t.Errorf("%d requests were made as the agent", got-before)
+	}
+}
+
+// The agent is found by name in what the person is told, so the name has to be an agent's
+// and has to be there.
+func TestAnAgentNobodyKnowsCanHaveNothingWritten(t *testing.T) {
+	d, _, _, _, open := limited(t)
+	for what, change := range map[string]func(*ports.Member){
+		"nobody of that name":    func(m *ports.Member) { m.Name = "planner-2" },
+		"a person of that name":  func(m *ports.Member) { m.Kind = "person" },
+		"one whose access ended": func(m *ports.Member) { m.Ended = true },
+	} {
+		before := ports.Member{}
+		d.tracker.Change(d.id("planner"), func(m *ports.Member) { before = *m; change(m) })
+		_, err := d.people().Approve(d.ana, "team", open)
+		if said := deskRefused(t, err, "conflict").Message; !strings.Contains(said, "planner's access has ended") {
+			t.Errorf("%s: said %q", what, said)
+		}
+		d.tracker.Change(before.ID, func(m *ports.Member) { *m = before })
+	}
+}
+
+// What the tracker says of the change itself is told to both: the agent can propose better.
+func TestTheAgentReadsWhyAnApprovedChangeWasRefused(t *testing.T) {
+	d, _, _, _, open := limited(t)
+	people := &service.Desk{State: d.state, Clock: d.clock, Tracker: refuses{d.tracker,
+		&ports.TrackerRefusal{Code: "invalid", Field: "blocker", Message: "Neither could ever start."}}}
+	v, err := people.Approve(d.ana, "team", open)
+	if err != nil || v.Status != domain.ProposalFailed || v.Note != "Neither could ever start." {
+		t.Errorf("the approver is told %+v %v", v, err)
+	}
+	out, err := d.agent("planner").CheckChange(open)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := field(t, out, "note"); got != "Neither could ever start." {
+		t.Errorf("the agent is told %q", got)
+	}
+}
+
+type refuses struct {
+	ports.Tracker
+	with error
+}
+
+func (r refuses) Apply(string, string, ports.Approved) (ports.Issue, error) {
+	return ports.Issue{}, r.with
+}
+
+func TestReadyIssuesOfOneProjectAreOnlyThose(t *testing.T) {
+	d, _, _, _, _ := limited(t)
+	pay := "PAY"
+	out, err := d.agent("planner").FindReadyIssues(&pay, "10")
+	if raw := (domain.Format{}).Encode(out); err != nil || !strings.Contains(raw, "PAY-3") || strings.Contains(raw, "CHK-") {
+		t.Errorf("%s %v", raw, err)
 	}
 }

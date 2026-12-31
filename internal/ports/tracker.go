@@ -61,7 +61,7 @@ type Team struct {
 // Missing reports a tracker from before roles and project access: it does not say which
 // projects a member can open, which is not the same as none.
 func (t Team) Missing() bool {
-	return slices.ContainsFunc(t.Members, func(m Member) bool { return m.Projects == nil })
+	return len(t.Members) == 0 || t.Me.Projects == nil || slices.ContainsFunc(t.Members, func(m Member) bool { return m.Projects == nil })
 }
 
 // Opens reports whether Me can open a project.
@@ -142,6 +142,18 @@ type Approved struct {
 	Expect     domain.IssueFields `json:"expect"`
 }
 
+// OldTracker is what is said of a tracker from before roles and project access. It was
+// reached, so nobody is told that it was not.
+const OldTracker = BackendError("the tracker is older than this server needs: it does not say which projects each member can open. Update the tracker first")
+
+// Written is what the tracker has on record of a proposal: whether it was written, and then
+// in which issue and by whose approval.
+type Written struct {
+	Written    bool   `json:"written"`
+	Issue      string `json:"issue"`
+	ApprovedBy string `json:"approved_by"`
+}
+
 // Tracker is the Zentik tracker. agent is always the agent's subject, as the tracker
 // knows it. Its methods return a *TrackerRefusal when the tracker refuses, a BackendError
 // when it cannot be asked, and a *RateLimitedError when it says to slow down.
@@ -166,6 +178,9 @@ type Tracker interface {
 	// IssueFor is one issue as that person reads it. It is nobody else's request: an agent's
 	// claim runs on while people look.
 	IssueFor(token, workspace, key string) (Issue, error)
+	// Look asks, as that person, whether a proposal was written. It writes nothing. A
+	// proposal in a project they cannot open reads as not written.
+	Look(token, workspace, proposalID string) (Written, error)
 	// Person is a workspace as the person whose sign-in token this is sees it. The tracker
 	// refuses a token that is not a member's.
 	Person(token, workspace string) (Team, error)

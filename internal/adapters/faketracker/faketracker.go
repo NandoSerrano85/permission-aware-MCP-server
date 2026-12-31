@@ -225,6 +225,23 @@ func (t *Tracker) IssueFor(token, workspace, key string) (ports.Issue, error) {
 	return t.told(me.ID, issue), nil
 }
 
+func (t *Tracker) Look(token, workspace, proposalID string) (ports.Written, error) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	me, err := t.member("person", token)
+	if err != nil {
+		return ports.Written{}, err
+	}
+	if workspace != t.Slug || !me.Approver {
+		return ports.Written{}, refuse("forbidden", "", "Only an approver can ask this.")
+	}
+	was, applied := t.applied[proposalID]
+	if !applied || !t.opens(me.ID, was[0]) {
+		return ports.Written{}, nil
+	}
+	return ports.Written{Written: true, Issue: was[0], ApprovedBy: was[1]}, nil
+}
+
 func (t *Tracker) open(issue *ports.Issue) bool {
 	for _, key := range issue.BlockedBy {
 		if t.issues[key].Status != "done" {

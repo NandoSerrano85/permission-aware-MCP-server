@@ -663,17 +663,28 @@ func (s *Service) CheckChange(id string) (domain.Object, error) {
 	}
 	// What was decided says something about the project it is in, and a note is new text. An
 	// agent that has lost the project is told how its proposal stands and no more.
-	_, team, err := s.names(tool, arguments)
-	if err != nil {
-		return nil, err
+	// So is one whose access cannot be asked about, and one whose stored text was altered.
+	team, asked := s.Tracker.Team(s.agent())
+	withheld := ""
+	var backend ports.BackendError
+	var limited *ports.RateLimitedError
+	switch {
+	case errors.As(asked, &backend), errors.As(asked, &limited):
+		withheld = "The tracker could not be asked which projects you can open, so only the status is given. Ask again later."
+	case asked != nil:
+		return nil, s.guardTracker(tool, arguments, asked)
+	case !opens(team, proposal):
+		withheld = "You can no longer open every project this is about, so only its status is given."
+	case !unaltered(*pending):
+		withheld = "What is stored is not what you proposed, so only its status is given. Nobody can approve it."
 	}
 	status, verdict := domain.Standing(*pending, s.Clock())
 	if err := s.audit(tool, arguments, "allowed", id+": "+status); err != nil {
 		return nil, err
 	}
-	if !opens(team, proposal) {
+	if withheld != "" {
 		return domain.Object{{Key: "change_id", Value: id}, {Key: "status", Value: status},
-			{Key: "withheld", Value: "You can no longer open every project this is about, so only its status is given."}}, nil
+			{Key: "withheld", Value: withheld}}, nil
 	}
 	out := domain.Object{{Key: "change_id", Value: id}, {Key: "status", Value: status},
 		{Key: "kind", Value: proposal.Kind}}

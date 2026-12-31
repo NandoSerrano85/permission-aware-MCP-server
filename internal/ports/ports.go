@@ -106,6 +106,9 @@ type StateStore interface {
 	// change is unknown, used or approved, or is stored with another fingerprint. The check
 	// and the write are one step in the store.
 	Approve(changeID, fingerprint, tokenHash string, tokenExpiresAt float64, approvedBy string) (bool, error)
+	// GiveBack undoes an Approve that came to nothing, so that the change waits again; false
+	// unless that very approval still holds it, unused and without an outcome.
+	GiveBack(changeID, tokenHash string) (bool, error)
 	// MarkUsed claims the change for one commit; false if it was already used.
 	MarkUsed(changeID string, at float64) (bool, error)
 	// CloseWith claims the change as MarkUsed does and keeps its outcome, in one step, so that
