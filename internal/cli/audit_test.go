@@ -117,6 +117,9 @@ func TestABrokenLogIsNeverSigned(t *testing.T) {
 	r.sql("DELETE FROM audit WHERE seq = 3") // only the head shows that one
 	r.says(exitBroken, "AUDIT LOG BROKEN at entry 3: it was edited, removed or reordered", "audit", "verify")
 	r.says(exitBroken, "AUDIT LOG BROKEN at entry 3: not signing it", "audit", "checkpoint")
+	r = newAuditRig(t)
+	r.sql("DELETE FROM audit_head") // the log is whole, and nothing says that it is
+	r.says(exitBroken, "AUDIT LOG BROKEN at entry 4: not signing it", "audit", "checkpoint")
 }
 
 func TestEveryCheckpointGivenIsChecked(t *testing.T) {
