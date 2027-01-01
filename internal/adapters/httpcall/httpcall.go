@@ -9,21 +9,16 @@ import (
 	"crypto/x509"
 	"errors"
 	"io"
-	"math"
 	"net"
 	"net/http"
-	"net/mail"
-	"net/netip"
 	"net/url"
 	"os"
-	"regexp"
 	"strconv"
 	"strings"
-	"syscall"
 	"time"
-	"unicode"
 
 	"github.com/NandoSerrano85/permission-aware-MCP-server/internal/domain"
+	"github.com/NandoSerrano85/permission-aware-MCP-server/internal/outbound"
 	"github.com/NandoSerrano85/permission-aware-MCP-server/internal/ports"
 )
 
@@ -55,9 +50,9 @@ const (
 func NewClient(transport http.RoundTripper) *http.Client {
 	if transport == nil {
 		transport = &http.Transport{
-			Proxy: proxy,
+			Proxy: outbound.Proxy,
 			DialContext: func(ctx context.Context, network, address string) (net.Conn, error) {
-				return dialer(address).DialContext(ctx, network, address)
+				return outbound.Dialer(address, stepWithin).DialContext(ctx, network, address)
 			},
 			TLSClientConfig:        &tls.Config{MinVersion: tls.VersionTLS12},
 			TLSHandshakeTimeout:    stepWithin,
@@ -74,40 +69,8 @@ func NewClient(transport http.RoundTripper) *http.Client {
 	}
 }
 
-// ThisMachine reports whether host is this machine: a loopback address, or the name
-// localhost, which a client of NewClient connects to at a loopback address or not at all.
-func ThisMachine(host string) bool {
-	if strings.EqualFold(host, "localhost") {
-		return true
-	}
-	address, err := netip.ParseAddr(host)
-	return err == nil && address.IsLoopback()
-}
-
-// proxy is the environment's, but for this machine, which plain http may be spoken to:
-// net/http makes that exception for localhost in small letters only.
-func proxy(request *http.Request) (*url.URL, error) {
-	if ThisMachine(request.URL.Hostname()) {
-		return nil, nil
-	}
-	return http.ProxyFromEnvironment(request)
-}
-
-func dialer(address string) *net.Dialer {
-	made := &net.Dialer{Timeout: stepWithin, KeepAlive: 30 * time.Second}
-	if host, _, err := net.SplitHostPort(address); err == nil && ThisMachine(host) {
-		made.Control = onlyHere
-	}
-	return made
-}
-
-// onlyHere refuses to connect to an address, as resolved, that is not this machine's.
-func onlyHere(_, resolved string, _ syscall.RawConn) error {
-	if to, err := netip.ParseAddrPort(resolved); err != nil || !to.Addr().IsLoopback() {
-		return errors.New("this machine's name leads to another")
-	}
-	return nil
-}
+// ThisMachine reports whether host is this machine: see outbound.ThisMachine.
+func ThisMachine(host string) bool { return outbound.ThisMachine(host) }
 
 // Answer is what a ticketing system sent back.
 type Answer struct {
@@ -147,19 +110,6 @@ func unreachable(err error) error {
 	return ports.BackendError("ticketing system unreachable (" + Kind(err) + ")")
 }
 
-// dialled reports whether a connection was never made. The dial can be inside another
-// operation: a proxy named in the environment that is not there fails as "proxyconnect".
-func dialled(err error) bool {
-	var operation *net.OpError
-	for errors.As(err, &operation) {
-		if operation.Op == "dial" {
-			return true
-		}
-		err = operation.Err
-	}
-	return false
-}
-
 // Kind names a failure to reach a server, in the words the Python server's HTTP library
 // has for it, so that both servers refuse a call alike. It never holds any of the error's
 // own text.
@@ -177,7 +127,7 @@ func Kind(err error) string {
 	// What net/http says, with no type to tell it by, when TLS was to begin and the other end
 	// answered in plain HTTP. No connection was made that a request could go over.
 	notTLS := strings.Contains(err.Error(), "server gave HTTP response to HTTPS client")
-	dialling := errors.As(err, &lookup) || dialled(err)
+	dialling := errors.As(err, &lookup) || outbound.Dialled(err)
 	errors.As(err, &operation)
 	timedOut := errors.Is(err, context.DeadlineExceeded) || errors.Is(err, os.ErrDeadlineExceeded) ||
 		(errors.As(err, &timeout) && timeout.Timeout())
@@ -212,66 +162,16 @@ func Refused(answer Answer, now float64) error {
 	return nil
 }
 
-// A number as Python's float() reads one, which is how the Python server reads the header:
-// digits may have single underscores between them, and inf, infinity and nan are numbers.
-var pythonFloat = regexp.MustCompile(`^[+-]?(?:(?:\d+(?:_\d+)*\.?(?:\d+(?:_\d+)*)?|\.\d+(?:_\d+)*)` +
-	`(?:[eE][+-]?\d+(?:_\d+)*)?|(?i:inf|infinity|nan))$`)
-
 // Float is Python's float() of text, and whether the text is a number there.
-func Float(text string) (float64, bool) {
-	text = strings.Map(asciiDigit, domain.Strip(text))
-	if !pythonFloat.MatchString(text) {
-		return 0, false
-	}
-	if strings.HasSuffix(strings.ToLower(text), "nan") {
-		return math.NaN(), true
-	}
-	// Too large to write down is an infinity: the error is not one.
-	value, _ := strconv.ParseFloat(strings.ReplaceAll(text, "_", ""), 64)
-	return value, true
-}
+func Float(text string) (float64, bool) { return outbound.Float(text) }
 
-// RetryAfter is how many seconds a Retry-After header asks for: a number of seconds, or a
-// date. Anything else, or nothing, is DefaultRetryAfter. Never below zero.
+// RetryAfter is how many seconds a Retry-After header asks for. Anything that is neither a
+// number nor a date, or nothing, is DefaultRetryAfter. Never below zero.
 func RetryAfter(value string, now float64) float64 {
-	text := domain.Strip(value)
-	if text == "" {
-		return DefaultRetryAfter
+	if seconds, said := outbound.RetryAfter(value, now); said {
+		return seconds
 	}
-	text = strings.Map(asciiDigit, text)
-	seconds, isNumber := Float(text)
-	if !isNumber {
-		when, err := date(text)
-		if err != nil {
-			return DefaultRetryAfter
-		}
-		seconds = float64(when.UnixMicro())/1e6 - now
-	}
-	if math.IsNaN(seconds) {
-		return DefaultRetryAfter
-	}
-	return math.Max(seconds, 0)
-}
-
-// asciiDigit is a decimal digit of any script as the digit 0 to 9 it stands for. Unicode
-// keeps each script's ten in a row, in order.
-func asciiDigit(r rune) rune {
-	if r < 0x80 || !unicode.Is(unicode.Nd, r) {
-		return r
-	}
-	first := r
-	for unicode.Is(unicode.Nd, first-1) {
-		first--
-	}
-	return '0' + (r-first)%10
-}
-
-// date reads a date as HTTP writes one, or as mail does.
-func date(text string) (time.Time, error) {
-	if when, err := http.ParseTime(text); err == nil {
-		return when, nil
-	}
-	return mail.ParseDate(text)
+	return DefaultRetryAfter
 }
 
 // Tabs and line ends, which the Python server drops from an address wherever they are.

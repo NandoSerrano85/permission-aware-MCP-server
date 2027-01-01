@@ -33,9 +33,6 @@ type entrance struct {
 
 // OnEnd takes a span to be sent, if there is room. It never waits.
 func (e entrance) OnEnd(span sdk.ReadOnlySpan) {
-	if !span.SpanContext().IsSampled() {
-		return
-	}
 	if e.waiting.Add(1) > e.room {
 		e.waiting.Add(-1)
 		e.dropped.Add(1)
@@ -67,7 +64,11 @@ func (e exit) ExportSpans(ctx context.Context, spans []sdk.ReadOnlySpan) error {
 				all = min(all, known.spans)
 			}
 		}
-		e.warn("spans were not sent", "spans", all, "reason", why)
+		message := "spans were not sent"
+		if known != nil && known.doubt {
+			message = "spans may not have been sent"
+		}
+		e.warn(message, "spans", all, "reason", why)
 	}
 	e.lost()
 	return nil

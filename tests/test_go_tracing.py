@@ -107,6 +107,7 @@ def values(attributes: Any) -> dict[str, Any]:
 
 LANGUAGES = ("go", "python")
 OF_ITSELF = {
+    "service.instance.id",
     "service.name",
     "service.version",
     "telemetry.sdk.language",
@@ -311,8 +312,8 @@ def test_every_http_request_makes_the_same_spans(
         assert len(unsampled) == (2 if language == "go" else 0)
         assert {s["scope"][0] for s in spans} == {"ticketmcp"}
         assert {s["resource"]["service.name"] for s in spans} == {"ticket-mcp"}
-        if language == "go":  # of itself it says this and no more: no host, user or command line
-            assert {name for s in spans for name in s["resource"]} == OF_ITSELF
+        # Of itself each says this and no more: no host, user or command line.
+        assert {name for s in spans for name in s["resource"]} == OF_ITSELF
         assert CANARY.encode() not in b"".join(body for _, _, body in collector.requests)
         assert {path for path, _, _ in collector.requests} == {"/v1/traces"}
     for name in got["go"]:

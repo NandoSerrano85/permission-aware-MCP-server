@@ -1,20 +1,18 @@
 package telemetry
 
 import (
-	"testing"
+	"io"
+	"log/slog"
 	"time"
 )
 
-// FlushWithin shortens how long the last spans may take to be sent, for one test.
-func FlushWithin(t *testing.T, limit time.Duration) {
-	before := flushWithin
-	flushWithin = limit
-	t.Cleanup(func() { flushWithin = before })
+// SetUpWithin is SetUp with other times for the last spans and before the first new try.
+func SetUpWithin(getenv func(string) string, console io.Writer, log *slog.Logger, flush, again time.Duration) (stop func(), err error) {
+	return setUp(getenv, console, log, times{flush, again})
 }
 
-// WaitFirst shortens the first wait before a batch is sent again, for one test.
-func WaitFirst(t *testing.T, wait time.Duration) {
-	before := waitFirst
-	waitFirst = wait
-	t.Cleanup(func() { waitFirst = before })
-}
+// Cause and About are for failures and times that a test cannot bring about.
+var (
+	Cause = cause
+	About = about
+)

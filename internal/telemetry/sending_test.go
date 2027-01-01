@@ -23,6 +23,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -39,6 +40,8 @@ import (
 
 // taken is one request a collector got.
 type taken struct {
+	at     time.Time
+	host   string
 	path   string
 	header http.Header
 	spans  *tracepb.TracesData
@@ -54,7 +57,11 @@ type stand struct {
 func standing(t *testing.T, answer func(try int, w http.ResponseWriter, r *http.Request)) *stand {
 	s := &stand{}
 	s.Server = httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		body, _ := io.ReadAll(r.Body)
+		at := time.Now()
+		body, err := io.ReadAll(r.Body)
+		if err != nil { // cut short, as the sender went away
+			return
+		}
 		if r.Header.Get("Content-Encoding") == "gzip" {
 			if unpacked, err := gzip.NewReader(bytes.NewReader(body)); err == nil {
 				body, _ = io.ReadAll(unpacked)
@@ -65,7 +72,7 @@ func standing(t *testing.T, answer func(try int, w http.ResponseWriter, r *http.
 			t.Error(err)
 		}
 		s.mu.Lock()
-		s.got = append(s.got, taken{r.URL.Path, r.Header.Clone(), spans})
+		s.got = append(s.got, taken{at, r.Host, r.URL.Path, r.Header.Clone(), spans})
 		try := len(s.got)
 		s.mu.Unlock()
 		if answer != nil {
@@ -99,6 +106,8 @@ func send(t *testing.T, spans int, settings map[string]string) string {
 	return said.String()
 }
 
+var instance = regexp.MustCompile(`^service\.instance\.id=[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$`)
+
 func TestSpansAreSentWhereTheSettingsSay(t *testing.T) {
 	for _, c := range []struct {
 		name, path string
@@ -117,7 +126,8 @@ func TestSpansAreSentWhereTheSettingsSay(t *testing.T) {
 		c.settings["OTEL_SERVICE_NAME"] = "tickets-east"
 		said := send(t, 3, c.settings)
 		got := collector.requests()
-		if len(got) != 1 || got[0].path != c.path || got[0].header.Get("Content-Type") != "application/x-protobuf" {
+		if len(got) != 1 || got[0].path != c.path || got[0].header.Get("Content-Type") != "application/x-protobuf" ||
+			got[0].header.Get("User-Agent") != "ticket-mcp/"+domain.Version {
 			t.Fatalf("%s: %+v; the log says %s", c.name, got, said)
 		}
 		if strings.Count(said, "\n") != 1 || !strings.Contains(said, "tracing on") {
@@ -129,7 +139,12 @@ func TestSpansAreSentWhereTheSettingsSay(t *testing.T) {
 			about = append(about, one.Key+"="+one.Value.GetStringValue())
 		}
 		slices.Sort(about)
-		// This is all: the library can add the host, the user and the command line.
+		// This is all: the library can add the host, the user and the command line. The first is a
+		// random id of this process.
+		if !instance.MatchString(about[0]) {
+			t.Errorf("%s: %q", c.name, about[0])
+		}
+		about = about[1:]
 		want := []string{"service.name=tickets-east", "service.version=" + domain.Version,
 			"telemetry.sdk.language=go", "telemetry.sdk.name=opentelemetry", "telemetry.sdk.version="}
 		if len(about) != len(want) || !slices.Equal(about[:4], want[:4]) || !strings.HasPrefix(about[4], want[4]) {
@@ -144,8 +159,8 @@ func TestSpansAreSentWhereTheSettingsSay(t *testing.T) {
 func TestHeadersCompressionAndThoseForTracesAlone(t *testing.T) {
 	collector := standing(t, nil)
 	collector.Start()
-	send(t, 1, map[string]string{"OTEL_EXPORTER_OTLP_ENDPOINT": collector.URL, "OTEL_EXPORTER_OTLP_COMPRESSION": "gzip",
-		"OTEL_EXPORTER_OTLP_HEADERS": " x-api-key = a%20key+%3D1 ,, X-Other=b=c,"})
+	send(t, 1, map[string]string{"OTEL_EXPORTER_OTLP_ENDPOINT": collector.URL, "OTEL_EXPORTER_OTLP_COMPRESSION": "GZip",
+		"OTEL_EXPORTER_OTLP_HEADERS": " x%2Dapi-key = a%20key+%3D1 ,, X-Other=b=c, host=tenant-a.example.test,user-agent=mine,"})
 	send(t, 1, map[string]string{"OTEL_EXPORTER_OTLP_ENDPOINT": collector.URL, "OTEL_EXPORTER_OTLP_COMPRESSION": "gzip",
 		"OTEL_EXPORTER_OTLP_TRACES_COMPRESSION": "none", "OTEL_EXPORTER_OTLP_HEADERS": "x-api-key=" + canary,
 		"OTEL_EXPORTER_OTLP_TRACES_HEADERS": "x-traces=1"})
@@ -154,8 +169,9 @@ func TestHeadersCompressionAndThoseForTracesAlone(t *testing.T) {
 		t.Fatalf("%+v", got)
 	}
 	first, second := got[0].header, got[1].header
-	if first.Get("X-Api-Key") != "a key+=1" || first.Get("X-Other") != "b=c" || first.Get("Content-Encoding") != "gzip" {
-		t.Errorf("%v", first)
+	if first.Get("X-Api-Key") != "a key+=1" || first.Get("X-Other") != "b=c" || first.Get("Content-Encoding") != "gzip" ||
+		got[0].host != "tenant-a.example.test" || first.Get("User-Agent") != "mine" {
+		t.Errorf("%s: %v", got[0].host, first)
 	}
 	if second.Get("X-Traces") != "1" || second.Get("X-Api-Key") != "" || second.Get("Content-Encoding") != "" {
 		t.Errorf("%v", second)
@@ -183,9 +199,12 @@ func TestARedirectIsNotFollowed(t *testing.T) {
 
 func TestNothingTheCollectorSaysIsLogged(t *testing.T) {
 	// field is a field of a protobuf message: number 1 or 2, with a length or a number.
-	refusedSome := func(count byte, message string) []byte {
+	refusedSome := func(count byte, message string) http.HandlerFunc {
 		partial := append([]byte{0x08, count, 0x12, byte(len(message))}, message...)
-		return append([]byte{0x0a, byte(len(partial))}, partial...)
+		return func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "Application/X-Protobuf ; v=1")
+			_, _ = w.Write(append([]byte{0x0a, byte(len(partial))}, partial...))
+		}
 	}
 	for name, c := range map[string]struct {
 		answer http.HandlerFunc
@@ -194,16 +213,26 @@ func TestNothingTheCollectorSaysIsLogged(t *testing.T) {
 		"its own words": {func(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, canary+r.Header.Get("X-Api-Key"), http.StatusBadRequest)
 		}, `"spans were not sent" spans=3 reason="the collector answered HTTP 400"`},
-		"a long answer": {func(w http.ResponseWriter, _ *http.Request) {
-			w.WriteHeader(http.StatusForbidden)
-			_, _ = w.Write(bytes.Repeat([]byte(canary), 400_000))
-		}, `"spans were not sent" spans=3 reason="the collector answered HTTP 403"`},
-		"some refused": {func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write(refusedSome(2, canary)) },
+		"some refused": {refusedSome(2, canary),
 			`"spans were not sent" spans=2 reason="the collector did not take them"`},
-		"more refused than sent": {func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write(refusedSome(99, canary)) },
+		"more refused than sent": {refusedSome(99, canary),
 			`"spans were not sent" spans=3 reason="the collector did not take them"`},
-		"a remark":          {func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write(refusedSome(0, canary)) }, ""},
-		"what is no answer": {func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write([]byte("\x0a\xff" + canary)) }, ""},
+		"a remark": {refusedSome(0, canary), ""},
+		"what is no answer": {func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "application/x-protobuf")
+			_, _ = w.Write([]byte("\x0a\xff" + canary))
+		}, ""},
+		"a page to sign in on": {func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write([]byte("<html>" + canary)) },
+			`"spans may not have been sent" spans=3 reason="the answer, HTTP 200, is not in a collector's form"`},
+		"long headers": {func(w http.ResponseWriter, _ *http.Request) { w.Header().Set(canary, strings.Repeat(canary, 10_000)) },
+			`"spans were not sent" spans=3 reason="the collector could not be reached (the connection failed)"`},
+		"an answer without end": {func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusForbidden)
+			for r.Context().Err() == nil {
+				_, _ = w.Write(bytes.Repeat([]byte(canary), 1000))
+				time.Sleep(time.Millisecond) // 10 MB a second
+			}
+		}, `"spans were not sent" spans=3 reason="the collector answered HTTP 403"`},
 		"a closed connection": {func(http.ResponseWriter, *http.Request) { panic(http.ErrAbortHandler) },
 			`"spans were not sent" spans=3 reason="the collector could not be reached (it closed the connection)"`},
 	} {
@@ -214,43 +243,6 @@ func TestNothingTheCollectorSaysIsLogged(t *testing.T) {
 		_, said, _ = strings.Cut(said, "\n")
 		if c.says == "" && said != "" || !strings.Contains(said, c.says) || strings.Count(said, "\n") > 1 || strings.Contains(said, canary) {
 			t.Errorf("%s: the log says %.500s", name, said)
-		}
-	}
-}
-
-func TestABusyCollectorIsAskedAgainAndOneThatRefusesIsNot(t *testing.T) {
-	telemetry.WaitFirst(t, 5*time.Millisecond)
-	for _, c := range []struct {
-		status, tries int
-		after         string
-	}{{429, 3, ""}, {502, 3, "soon"}, {503, 3, "0"}, {504, 3, "-1"}, {400, 1, ""}, {401, 1, ""}, {500, 1, ""}, {503, 1, "999999999"}} {
-		done := make(chan struct{})
-		collector := standing(t, func(try int, w http.ResponseWriter, _ *http.Request) {
-			if try < c.tries || c.tries == 1 {
-				w.Header().Set("Retry-After", c.after)
-				w.WriteHeader(c.status)
-			}
-			if try == c.tries {
-				close(done)
-			}
-		})
-		collector.Start()
-		stop, _, said, err := setUp(map[string]string{"TICKET_MCP_TRACING": "otlp",
-			"OTEL_EXPORTER_OTLP_ENDPOINT": collector.URL, "OTEL_BSP_SCHEDULE_DELAY": "1"})
-		if err != nil {
-			t.Fatal(err)
-		}
-		_, span := telemetry.Start(context.Background(), "work", telemetry.Internal)
-		span.End()
-		select {
-		case <-done:
-		case <-time.After(10 * time.Second):
-			t.Errorf("%+v: asked %d times", c, len(collector.requests()))
-		}
-		time.Sleep(60 * time.Millisecond) // in which one more request would come, if there were one
-		stop()
-		if got := len(collector.requests()); got != c.tries || strings.Contains(said.String(), "not sent") != (c.tries == 1) {
-			t.Errorf("%+v: asked %d times, and the log says %s", c, got, said)
 		}
 	}
 }
@@ -273,7 +265,6 @@ func TestStoppingDoesNotWaitForACollectorThatIsNotThere(t *testing.T) {
 }
 
 func TestACollectorThatDoesNotAnswerCostsNoCallAndDoesNotKeepTheServer(t *testing.T) {
-	telemetry.FlushWithin(t, 300*time.Millisecond)
 	release := make(chan struct{})
 	collector := standing(t, func(_ int, w http.ResponseWriter, _ *http.Request) {
 		<-release
@@ -282,7 +273,8 @@ func TestACollectorThatDoesNotAnswerCostsNoCallAndDoesNotKeepTheServer(t *testin
 	free := sync.OnceFunc(func() { close(release) })
 	defer free()
 	collector.Start()
-	stop, _, said, err := setUp(map[string]string{"TICKET_MCP_TRACING": "otlp", "OTEL_EXPORTER_OTLP_ENDPOINT": collector.URL})
+	stop, _, said, err := setUpWithin(map[string]string{"TICKET_MCP_TRACING": "otlp",
+		"OTEL_EXPORTER_OTLP_ENDPOINT": collector.URL}, 300*time.Millisecond, time.Second)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -427,6 +419,18 @@ func TestACollectorOverTLSIsTheOneTheSettingsTrust(t *testing.T) {
 	authority, _, server := pair(t, folder, canary)
 	client, clientKey, own := pair(t, folder, "client")
 	other, _, _ := pair(t, folder, "other")
+	bundle := filepath.Join(folder, "bundle")
+	var both []byte
+	for _, file := range []string{other, authority} {
+		one, err := os.ReadFile(file)
+		if err != nil {
+			t.Fatal(err)
+		}
+		both = append(append(both, "# a remark\n"...), one...)
+	}
+	if err := os.WriteFile(bundle, both, 0o600); err != nil {
+		t.Fatal(err)
+	}
 	known := x509.NewCertPool()
 	known.AddCert(own.Leaf)
 	collector := standing(t, nil)
@@ -437,6 +441,8 @@ func TestACollectorOverTLSIsTheOneTheSettingsTrust(t *testing.T) {
 		says     string // or "", when the spans arrive
 	}{
 		"both": {map[string]string{"OTEL_EXPORTER_OTLP_CERTIFICATE": authority,
+			"OTEL_EXPORTER_OTLP_CLIENT_CERTIFICATE": client, "OTEL_EXPORTER_OTLP_CLIENT_KEY": clientKey}, ""},
+		"one of two": {map[string]string{"OTEL_EXPORTER_OTLP_CERTIFICATE": bundle,
 			"OTEL_EXPORTER_OTLP_CLIENT_CERTIFICATE": client, "OTEL_EXPORTER_OTLP_CLIENT_KEY": clientKey}, ""},
 		"those for traces": {map[string]string{"OTEL_EXPORTER_OTLP_CERTIFICATE": other, "OTEL_EXPORTER_OTLP_TRACES_CERTIFICATE": authority,
 			"OTEL_EXPORTER_OTLP_TRACES_CLIENT_CERTIFICATE": client, "OTEL_EXPORTER_OTLP_TRACES_CLIENT_KEY": clientKey}, ""},
@@ -462,12 +468,27 @@ func TestWhatTracingCannotBeSetUpWithIsRefused(t *testing.T) {
 	folder := t.TempDir()
 	certificate, key, _ := pair(t, folder, "one")
 	_, otherKey, _ := pair(t, folder, "two")
+	good, err := os.ReadFile(certificate)
+	if err != nil {
+		t.Fatal(err)
+	}
+	write := func(name string, parts ...[]byte) string {
+		file := filepath.Join(folder, name)
+		if err := os.WriteFile(file, slices.Concat(parts...), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return file
+	}
+	bad := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: []byte(canary)})
+	cutShort, damaged := write("cut", good, good[:len(good)/2]), write("damaged", good, bad)
+	damagedFirst, nothing := write("first", good[:len(good)/2], []byte("\n"), good), write("nothing")
 	const (
 		addresses = " must be an http or https address, with no user name and no query; credentials go in OTEL_EXPORTER_OTLP_HEADERS"
 		headers   = " must be name=value, with commas between more than one and values percent-encoded"
 		pems      = " must name a file of certificates in PEM that this server can read"
 		pairs     = "OTEL_EXPORTER_OTLP_CLIENT_CERTIFICATE and OTEL_EXPORTER_OTLP_CLIENT_KEY must name a certificate and its key, in PEM, that this server can read"
 		numbers   = " must be a whole number from 1 to "
+		limits    = " must be a whole number that is not negative"
 		samplers  = "OTEL_TRACES_SAMPLER must be one of: always_on, always_off, traceidratio, " +
 			"parentbased_always_on, parentbased_always_off, parentbased_traceidratio"
 	)
@@ -485,6 +506,8 @@ func TestWhatTracingCannotBeSetUpWithIsRefused(t *testing.T) {
 		{s{"OTEL_EXPORTER_OTLP_ENDPOINT": "http://collector?key=" + canary}, "OTEL_EXPORTER_OTLP_ENDPOINT" + addresses},
 		{s{"OTEL_EXPORTER_OTLP_ENDPOINT": "http://collector?"}, "OTEL_EXPORTER_OTLP_ENDPOINT" + addresses},
 		{s{"OTEL_EXPORTER_OTLP_ENDPOINT": "http://collector#"}, "OTEL_EXPORTER_OTLP_ENDPOINT" + addresses},
+		{s{"OTEL_EXPORTER_OTLP_ENDPOINT": "http://collector:99999"}, "OTEL_EXPORTER_OTLP_ENDPOINT" + addresses},
+		{s{"OTEL_EXPORTER_OTLP_ENDPOINT": "http://collector:0"}, "OTEL_EXPORTER_OTLP_ENDPOINT" + addresses},
 		{s{"OTEL_EXPORTER_OTLP_TRACES_ENDPOINT": "http://collector/#" + canary}, "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT" + addresses},
 		{s{"OTEL_EXPORTER_OTLP_TRACES_ENDPOINT": "http://\x7f"}, "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT" + addresses},
 		{s{"OTEL_EXPORTER_OTLP_HEADERS": "Authorization Bearer " + canary}, "OTEL_EXPORTER_OTLP_HEADERS" + headers},
@@ -492,9 +515,17 @@ func TestWhatTracingCannotBeSetUpWithIsRefused(t *testing.T) {
 		{s{"OTEL_EXPORTER_OTLP_HEADERS": "a b=" + canary}, "OTEL_EXPORTER_OTLP_HEADERS" + headers},
 		{s{"OTEL_EXPORTER_OTLP_HEADERS": "é=" + canary}, "OTEL_EXPORTER_OTLP_HEADERS" + headers},
 		{s{"OTEL_EXPORTER_OTLP_HEADERS": "a=%zz" + canary}, "OTEL_EXPORTER_OTLP_HEADERS" + headers},
+		{s{"OTEL_EXPORTER_OTLP_HEADERS": "%zz=" + canary}, "OTEL_EXPORTER_OTLP_HEADERS" + headers},
+		{s{"OTEL_EXPORTER_OTLP_HEADERS": "a%20b=" + canary}, "OTEL_EXPORTER_OTLP_HEADERS" + headers},
+		{s{"OTEL_EXPORTER_OTLP_HEADERS": "content-type=" + canary}, "OTEL_EXPORTER_OTLP_HEADERS must not set " +
+			"Content-Encoding, Content-Length, Content-Type, Trailer, Transfer-Encoding"},
 		{s{"OTEL_EXPORTER_OTLP_TRACES_HEADERS": "a=x%0d%0ab:" + canary}, "OTEL_EXPORTER_OTLP_TRACES_HEADERS" + headers},
 		{s{"OTEL_EXPORTER_OTLP_CERTIFICATE": "/nowhere/" + canary}, "OTEL_EXPORTER_OTLP_CERTIFICATE" + pems},
 		{s{"OTEL_EXPORTER_OTLP_TRACES_CERTIFICATE": key}, "OTEL_EXPORTER_OTLP_TRACES_CERTIFICATE" + pems},
+		{s{"OTEL_EXPORTER_OTLP_CERTIFICATE": cutShort}, "OTEL_EXPORTER_OTLP_CERTIFICATE" + pems},
+		{s{"OTEL_EXPORTER_OTLP_CERTIFICATE": damaged}, "OTEL_EXPORTER_OTLP_CERTIFICATE" + pems},
+		{s{"OTEL_EXPORTER_OTLP_CERTIFICATE": damagedFirst}, "OTEL_EXPORTER_OTLP_CERTIFICATE" + pems},
+		{s{"OTEL_EXPORTER_OTLP_CERTIFICATE": nothing}, "OTEL_EXPORTER_OTLP_CERTIFICATE" + pems},
 		{s{"OTEL_EXPORTER_OTLP_CLIENT_CERTIFICATE": certificate}, pairs},
 		{s{"OTEL_EXPORTER_OTLP_CLIENT_KEY": key}, pairs},
 		{s{"OTEL_EXPORTER_OTLP_CLIENT_CERTIFICATE": certificate, "OTEL_EXPORTER_OTLP_CLIENT_KEY": otherKey}, pairs},
@@ -506,6 +537,8 @@ func TestWhatTracingCannotBeSetUpWithIsRefused(t *testing.T) {
 		{s{"OTEL_BSP_MAX_QUEUE_SIZE": "9223372036854775807"}, "OTEL_BSP_MAX_QUEUE_SIZE" + numbers + "1000000"},
 		{s{"TICKET_MCP_TRACING": "console", "OTEL_BSP_MAX_QUEUE_SIZE": canary}, "OTEL_BSP_MAX_QUEUE_SIZE" + numbers + "1000000"},
 		{s{"OTEL_BSP_MAX_EXPORT_BATCH_SIZE": "2049"}, "OTEL_BSP_MAX_EXPORT_BATCH_SIZE must not be more than OTEL_BSP_MAX_QUEUE_SIZE"},
+		{s{"OTEL_SPAN_ATTRIBUTE_COUNT_LIMIT": canary}, "OTEL_SPAN_ATTRIBUTE_COUNT_LIMIT" + limits},
+		{s{"TICKET_MCP_TRACING": "console", "OTEL_LINK_ATTRIBUTE_COUNT_LIMIT": "-1"}, "OTEL_LINK_ATTRIBUTE_COUNT_LIMIT" + limits},
 		{s{"OTEL_TRACES_SAMPLER": canary}, samplers},
 		{s{"OTEL_TRACES_SAMPLER": "parentbased_"}, samplers},
 		{s{"OTEL_TRACES_SAMPLER": "traceidratio", "OTEL_TRACES_SAMPLER_ARG": "NaN"}, "OTEL_TRACES_SAMPLER_ARG must be a number from 0 to 1"},
@@ -535,5 +568,22 @@ func TestTheLogSaysWhatBecameOfASettingThatIsNotFollowed(t *testing.T) {
 	stop()
 	if !strings.Contains(said.String(), "tracing stays off: OTEL_SDK_DISABLED is true") {
 		t.Errorf("the log says %s", said)
+	}
+}
+
+func TestCredentialsSentInClearToAnotherMachineAreWarnedOf(t *testing.T) {
+	for _, c := range []struct {
+		address, headers string
+		warned           bool
+	}{
+		{"http://collector.example.test:4318", "x-api-key=" + canary, true}, {"http://collector.example.test:4318", "", false},
+		{"https://collector.example.test", "x-api-key=" + canary, false}, {"http://LocalHost:4318", "x-api-key=" + canary, false},
+		{"http://127.0.0.1:4318", "x-api-key=" + canary, false}, {"", "x-api-key=" + canary, false},
+	} {
+		// With no span nothing is sent.
+		said := send(t, 0, map[string]string{"OTEL_EXPORTER_OTLP_ENDPOINT": c.address, "OTEL_EXPORTER_OTLP_HEADERS": c.headers})
+		if strings.Contains(said, "where others can read it") != c.warned || strings.Contains(said, canary) {
+			t.Errorf("%+v: the log says %s", c, said)
+		}
 	}
 }

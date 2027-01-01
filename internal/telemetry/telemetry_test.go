@@ -8,6 +8,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"go.opentelemetry.io/otel"
 
@@ -109,8 +110,13 @@ func (l *logs) String() string {
 }
 
 func setUp(settings map[string]string) (stop func(), console, said *logs, err error) {
+	return setUpWithin(settings, 5*time.Second, time.Second) // as SetUp
+}
+
+// setUpWithin has other times for the last spans, and before the first new try.
+func setUpWithin(settings map[string]string, flush, again time.Duration) (stop func(), console, said *logs, err error) {
 	console, said = &logs{}, &logs{}
-	stop, err = telemetry.SetUp(env(settings), console, slog.New(slog.NewTextHandler(said, nil)))
+	stop, err = telemetry.SetUpWithin(env(settings), console, slog.New(slog.NewTextHandler(said, nil)), flush, again)
 	return stop, console, said, err
 }
 

@@ -6,16 +6,22 @@ package telemetry
 // that name the variable and never what it holds.
 
 import (
+	"bytes"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/pem"
 	"net/http"
 	"net/url"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
 
 	sdk "go.opentelemetry.io/otel/sdk/trace"
+
+	"github.com/NandoSerrano85/permission-aware-MCP-server/internal/domain"
+	"github.com/NandoSerrano85/permission-aware-MCP-server/internal/outbound"
 )
 
 const defaultCollector = "http://localhost:4318"
@@ -60,7 +66,7 @@ func (get settings) endpoint() (string, error) {
 	}
 	address, err := url.Parse(given)
 	if err != nil || (address.Scheme != "http" && address.Scheme != "https") || address.Hostname() == "" ||
-		address.User != nil || strings.ContainsAny(given, "?#") {
+		address.User != nil || strings.ContainsAny(given, "?#") || !isPort(address.Port()) {
 		return "", ConfigError(name + " must be an http or https address, with no user name and no query; " +
 			"credentials go in OTEL_EXPORTER_OTLP_HEADERS")
 	}
@@ -69,6 +75,15 @@ func (get settings) endpoint() (string, error) {
 	}
 	return given, nil
 }
+
+// isPort reports whether an address may have this port, or none.
+func isPort(text string) bool {
+	number, err := strconv.ParseUint(text, 10, 16)
+	return text == "" || (err == nil && number > 0)
+}
+
+// Headers that say how a request is made, which is not for a setting to say.
+var ownHeaders = []string{"Content-Encoding", "Content-Length", "Content-Type", "Trailer", "Transfer-Encoding"}
 
 // headers are sent with every request: name=value, with commas between them and the
 // values percent-encoded. They are where a collector's credentials are.
@@ -80,10 +95,13 @@ func (get settings) headers() (http.Header, error) {
 			continue
 		}
 		key, value, found := strings.Cut(one, "=")
-		key = strings.TrimSpace(key)
-		value, err := url.PathUnescape(strings.TrimSpace(value))
-		if !found || err != nil || !isToken(key) || strings.ContainsFunc(value, isControl) {
+		key, err := url.PathUnescape(strings.TrimSpace(key))
+		value, wrong := url.PathUnescape(strings.TrimSpace(value))
+		if !found || err != nil || wrong != nil || !isToken(key) || strings.ContainsFunc(value, isControl) {
 			return nil, ConfigError(name + " must be name=value, with commas between more than one and values percent-encoded")
+		}
+		if slices.Contains(ownHeaders, http.CanonicalHeaderKey(key)) {
+			return nil, ConfigError(name + " must not set " + strings.Join(ownHeaders, ", "))
 		}
 		headers.Set(key, value)
 	}
@@ -104,8 +122,7 @@ func (get settings) trust() (*tls.Config, error) {
 	made := &tls.Config{MinVersion: tls.VersionTLS12}
 	if name, file := get.either("OTEL_EXPORTER_OTLP_TRACES_CERTIFICATE", "OTEL_EXPORTER_OTLP_CERTIFICATE"); file != "" {
 		content, err := os.ReadFile(file)
-		made.RootCAs = x509.NewCertPool()
-		if err != nil || !made.RootCAs.AppendCertsFromPEM(content) {
+		if made.RootCAs = authorities(content); err != nil || made.RootCAs == nil {
 			return nil, ConfigError(name + " must name a file of certificates in PEM that this server can read")
 		}
 	}
@@ -122,8 +139,30 @@ func (get settings) trust() (*tls.Config, error) {
 	return made, nil
 }
 
+// authorities are the certificates in a file, or nil if there is none, or any one of them
+// cannot be read: the library would leave that one out without a word.
+func authorities(content []byte) *x509.CertPool {
+	pool, begun := x509.NewCertPool(), bytes.Count(content, []byte("-----BEGIN "))
+	for range begun {
+		block, rest := pem.Decode(content) // which skips one that is damaged, so that fewer are found
+		if block == nil || block.Type != "CERTIFICATE" {
+			return nil
+		}
+		one, err := x509.ParseCertificate(block.Bytes)
+		if err != nil {
+			return nil
+		}
+		pool.AddCert(one)
+		content = rest
+	}
+	if begun == 0 {
+		return nil
+	}
+	return pool
+}
+
 // collector is the one that the settings describe.
-func (get settings) collector() (*collector, error) {
+func (get settings) collector(within time.Duration) (*collector, error) {
 	address, err := get.endpoint()
 	if err != nil {
 		return nil, err
@@ -137,15 +176,55 @@ func (get settings) collector() (*collector, error) {
 		return nil, err
 	}
 	name, given := get.either("OTEL_EXPORTER_OTLP_TRACES_TIMEOUT", "OTEL_EXPORTER_OTLP_TIMEOUT")
-	within, err := whole(name, given, 10_000, longestTime)
+	each, err := whole(name, given, 10_000, longestTime)
 	if err != nil {
 		return nil, err
 	}
 	name, compression := get.either("OTEL_EXPORTER_OTLP_TRACES_COMPRESSION", "OTEL_EXPORTER_OTLP_COMPRESSION")
+	compression = strings.ToLower(compression)
 	if compression != "" && compression != "none" && compression != "gzip" {
 		return nil, ConfigError(name + " must be gzip or none")
 	}
-	return newCollector(address, headers, compression == "gzip", trusted, time.Duration(within)*time.Millisecond), nil
+	made := &collector{
+		address: address, headers: headers, host: headers.Get("Host"), zip: compression == "gzip",
+		client: newClient(trusted, min(within, time.Duration(each)*time.Millisecond)),
+		within: within, ending: make(chan struct{}),
+	}
+	headers.Set("Content-Type", protobuf)
+	if headers.Get("User-Agent") == "" {
+		headers.Set("User-Agent", "ticket-mcp/"+domain.Version)
+	}
+	if made.zip {
+		headers.Set("Content-Encoding", "gzip")
+	}
+	return made, nil
+}
+
+// inClear reports whether headers, which may be a collector's credentials, are sent over
+// plain http to another machine.
+func (get settings) inClear() bool {
+	_, headers := get.either("OTEL_EXPORTER_OTLP_TRACES_HEADERS", "OTEL_EXPORTER_OTLP_HEADERS")
+	given, _ := get.endpoint()
+	address, err := url.Parse(given)
+	return err == nil && headers != "" && address.Scheme == "http" && !outbound.ThisMachine(address.Hostname())
+}
+
+// limits checks the limits on what a span holds. The library reads them itself, and goes on
+// with its usual ones when it cannot.
+func (get settings) limits() error {
+	for _, name := range []string{
+		"OTEL_ATTRIBUTE_COUNT_LIMIT", "OTEL_ATTRIBUTE_VALUE_LENGTH_LIMIT",
+		"OTEL_SPAN_ATTRIBUTE_COUNT_LIMIT", "OTEL_SPAN_ATTRIBUTE_VALUE_LENGTH_LIMIT",
+		"OTEL_SPAN_EVENT_COUNT_LIMIT", "OTEL_SPAN_LINK_COUNT_LIMIT",
+		"OTEL_EVENT_ATTRIBUTE_COUNT_LIMIT", "OTEL_LINK_ATTRIBUTE_COUNT_LIMIT",
+	} {
+		if value := get(name); value != "" {
+			if number, err := strconv.Atoi(value); err != nil || number < 0 {
+				return ConfigError(name + " must be a whole number that is not negative")
+			}
+		}
+	}
+	return nil
 }
 
 // batches is how spans wait to be sent and how many go at once.
@@ -173,8 +252,8 @@ func (get settings) batches() (made batches, err error) {
 
 // sampler is which traces are recorded: every one, unless the operator says otherwise. A
 // traceparent can say that its caller does not record the trace. That is followed only when
-// the operator has chosen a sampler that asks its parent: a caller does not decide what this
-// server records.
+// the operator has chosen a sampler that asks its parent. A ratio goes by the trace's id, so
+// that every server picks the same traces, and a caller can choose the id.
 func (get settings) sampler() (sdk.Sampler, error) {
 	const name, argument = "OTEL_TRACES_SAMPLER", "OTEL_TRACES_SAMPLER_ARG"
 	given := strings.ToLower(strings.TrimSpace(get(name)))

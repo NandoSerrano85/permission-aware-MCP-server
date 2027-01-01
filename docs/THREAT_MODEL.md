@@ -168,8 +168,8 @@ over an API with different ways to get them wrong. Both use one integration acco
 | I | An approval token, a credential or the ServiceNow address in a span | Never set as an attribute; ServiceNow spans name the table only, Slack spans the method (C24) |
 | I | Who did what readable by everyone with the collector | Spans carry the random session id and audit sequence numbers, never user or operator names (C24) |
 | T | A caller picks its own trace id through `_meta` or `traceparent` | Accepted, as W3C intends; it joins spans to a trace and changes nothing else. The audit log stays the record |
-| I | A collector, or whoever answers in its place, sends the server elsewhere or has its answer logged, and the key for the collector goes with it | The Go server follows no redirect, and logs the status of an answer and never its words or the address. A certificate or header setting it cannot use stops it at startup (C24) |
-| D | A collector that is slow, gone or hostile holds up calls or fills memory or the log | Spans wait in a queue of limited length and are dropped and counted when it is full; an answer is read to 64 KiB; stopping waits 5 seconds at most (C24) |
+| I | A collector, or whoever answers in its place, sends the server elsewhere or has its answer logged, and the key for the collector goes with it | The Go server follows no redirect, and logs the status of an answer and never its words or the address. A certificate or header setting it cannot use stops it at startup, and headers sent over plain http to another machine are warned of (C24) |
+| D | A collector that is slow, gone or hostile holds up calls or fills memory or the log | Spans wait in a queue of limited length and are dropped and counted when it is full; an answer is read to 64 KiB; a wait the collector asks for is 10 minutes at most; stopping takes 5 seconds at most (C24) |
 
 **7. Release → user (supply chain).**
 

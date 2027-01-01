@@ -121,10 +121,15 @@ func TestARequestThatPanicsIsMarked(t *testing.T) {
 		t.Fatal(err)
 	}
 	caller := &httpcall.Caller{System: "Example", Base: "https://site.example", Client: httpcall.NewClient(broken), Sign: httpcall.Bearer(word)}
+	chat := slack.NewClient(word, broken)
 	for name, call := range map[string]func(){
 		"ServiceNow GET incident": func() { _, _ = backend.GetTicket(context.Background(), "INC0010001") },
 		"Example GET ticket": func() {
 			_, _ = caller.JSON(context.Background(), "ticket", "GET", "/", nil, nil, false)
+		},
+		"Slack chat.postMessage": func() { _ = chat.Post(context.Background(), "C0", domain.Object{}) },
+		"Slack response_url": func() {
+			_ = chat.Respond(context.Background(), "https://hooks.slack.com/actions/T0/1/x", domain.Object{})
 		},
 	} {
 		func() {
