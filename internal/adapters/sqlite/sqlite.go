@@ -644,6 +644,15 @@ func (s *State) Approve(changeID, fingerprint, tokenHash string, tokenExpiresAt 
 		tokenHash, tokenExpiresAt, approvedBy, changeID, fingerprint))
 }
 
+// GiveBack undoes the Approve that left this hash, unless the change was used since.
+func (s *State) GiveBack(changeID, tokenHash string) (bool, error) {
+	s.turn.Lock()
+	defer s.turn.Unlock()
+	return changedOne(s.db.Exec(
+		"UPDATE pending SET token_hash = NULL, token_expires_at = NULL, approved_by = NULL "+
+			"WHERE change_id = ? AND token_hash = ? AND used_at IS NULL AND outcome IS NULL", changeID, tokenHash))
+}
+
 // MarkUsed claims the change for one commit. The WHERE clause makes this single-use.
 func (s *State) MarkUsed(changeID string, at float64) (bool, error) {
 	s.turn.Lock()

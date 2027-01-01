@@ -1,6 +1,9 @@
 package ports
 
 import (
+	"slices"
+	"strings"
+
 	"github.com/NandoSerrano85/permission-aware-MCP-server/internal/domain"
 )
 
@@ -21,6 +24,20 @@ type Member struct {
 	Name     string `json:"name"`
 	Kind     string `json:"kind"` // "person" or "agent"
 	Approver bool   `json:"approver"`
+	Role     string `json:"role"` // viewer, member, approver or owner; "" for an agent
+	// Ended is somebody whose access was ended. History still names them.
+	Ended bool `json:"ended"`
+	// Projects are the ones both this member and whoever asked can open, by key. There are
+	// none once access has ended.
+	Projects []string `json:"projects"`
+}
+
+// MayHold reports whether an issue in a project can be this member's to do. An agent
+// takes an issue by claiming it, so it is a person's, and only of a role known to edit: one
+// this server has not heard of holds nothing.
+func (m Member) MayHold(project string) bool {
+	return m.Kind == "person" && !m.Ended && slices.Contains([]string{"member", "approver", "owner"}, m.Role) &&
+		slices.Contains(m.Projects, project)
 }
 
 // Project is one project of a workspace.
@@ -29,7 +46,8 @@ type Project struct {
 	Name string `json:"name"`
 }
 
-// Team is a workspace as one of its members sees it.
+// Team is a workspace as one of its members sees it. Projects are only those they can
+// open: the tracker names no other to them.
 type Team struct {
 	Workspace struct {
 		Slug string `json:"slug"`
@@ -38,6 +56,23 @@ type Team struct {
 	Me       Member    `json:"me"`
 	Members  []Member  `json:"members"`
 	Projects []Project `json:"projects"`
+}
+
+// Missing reports a tracker from before roles and project access: it does not say which
+// projects a member can open, which is not the same as none.
+func (t Team) Missing() bool {
+	return len(t.Members) == 0 || t.Me.Projects == nil || slices.ContainsFunc(t.Members, func(m Member) bool { return m.Projects == nil })
+}
+
+// Opens reports whether Me can open a project.
+func (t Team) Opens(project string) bool {
+	return slices.ContainsFunc(t.Projects, func(p Project) bool { return p.Key == project })
+}
+
+// ProjectOf is the project of an issue, from its key.
+func ProjectOf(issue string) string {
+	project, _, _ := strings.Cut(issue, "-")
+	return project
 }
 
 // IssueRow is an issue in a list.
@@ -49,7 +84,9 @@ type IssueRow struct {
 	AssigneeID *string  `json:"assignee_id"`
 	BlockedBy  []string `json:"blocked_by"`
 	ClaimedBy  *string  `json:"claimed_by"`
-	Waiting    bool     `json:"waiting"`
+	// HiddenBlockers counts open issues this one waits on that whoever asked cannot open.
+	HiddenBlockers int  `json:"hidden_blockers"`
+	Waiting        bool `json:"waiting"`
 }
 
 // Blocker is an issue another waits on.
@@ -105,6 +142,18 @@ type Approved struct {
 	Expect     domain.IssueFields `json:"expect"`
 }
 
+// OldTracker is what is said of a tracker from before roles and project access. It was
+// reached, so nobody is told that it was not.
+const OldTracker = BackendError("the tracker is older than this server needs: it does not say which projects each member can open. Update the tracker first")
+
+// Written is what the tracker has on record of a proposal: whether it was written, and then
+// in which issue and by whose approval.
+type Written struct {
+	Written    bool   `json:"written"`
+	Issue      string `json:"issue"`
+	ApprovedBy string `json:"approved_by"`
+}
+
 // Tracker is the Zentik tracker. agent is always the agent's subject, as the tracker
 // knows it. Its methods return a *TrackerRefusal when the tracker refuses, a BackendError
 // when it cannot be asked, and a *RateLimitedError when it says to slow down.
@@ -126,6 +175,12 @@ type Tracker interface {
 	// Apply writes a change a person approved. approver is that person's own sign-in
 	// token, which the tracker checks itself; this server never reads it.
 	Apply(agent, approver string, change Approved) (Issue, error)
+	// IssueFor is one issue as that person reads it. It is nobody else's request: an agent's
+	// claim runs on while people look.
+	IssueFor(token, workspace, key string) (Issue, error)
+	// Look asks, as that person, whether a proposal was written. It writes nothing. A
+	// proposal in a project they cannot open reads as not written.
+	Look(token, workspace, proposalID string) (Written, error)
 	// Person is a workspace as the person whose sign-in token this is sees it. The tracker
 	// refuses a token that is not a member's.
 	Person(token, workspace string) (Team, error)

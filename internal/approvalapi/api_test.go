@@ -14,6 +14,7 @@ import (
 	"github.com/NandoSerrano85/permission-aware-MCP-server/internal/adapters/sqlite"
 	"github.com/NandoSerrano85/permission-aware-MCP-server/internal/approvalapi"
 	"github.com/NandoSerrano85/permission-aware-MCP-server/internal/domain"
+	"github.com/NandoSerrano85/permission-aware-MCP-server/internal/ports"
 	"github.com/NandoSerrano85/permission-aware-MCP-server/internal/service"
 )
 
@@ -202,5 +203,21 @@ func TestATrackerThatCannotBeReachedIsNotReportedAsADecision(t *testing.T) {
 	a.tracker.FailWith = "the tracker cannot be reached"
 	if status, out := a.do("POST", inbox+"/"+id+"/approve", a.ana, ""); status != 502 || out["error"].(map[string]any)["code"] != "unavailable" {
 		t.Errorf("%d %v", status, out)
+	}
+	if !strings.Contains(a.logged.String(), "the tracker cannot be reached") {
+		t.Errorf("whoever runs the server reads %s", a.logged)
+	}
+	// Nobody was writing, so nobody is told to look whether it was written.
+	said := func() string {
+		_, out := a.do("GET", inbox, a.ana, "")
+		return out["error"].(map[string]any)["message"].(string)
+	}
+	if got := said(); !strings.Contains(got, "cannot be shown") || strings.Contains(got, "written") {
+		t.Errorf("the list says %q", got)
+	}
+	// One from before roles was reached, and says so.
+	a.tracker.FailWith = string(ports.OldTracker)
+	if got := said(); !strings.Contains(got, "update the tracker") || strings.Contains(got, "could not be reached") {
+		t.Errorf("of an older tracker the list says %q", got)
 	}
 }

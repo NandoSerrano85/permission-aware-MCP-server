@@ -149,7 +149,19 @@ func (c *Client) forAgent(method, path string, query url.Values, agent string, b
 func issuePath(key, rest string) string { return "/issues/" + url.PathEscape(key) + rest }
 
 func (c *Client) Team(agent string) (team ports.Team, err error) {
-	return team, c.forAgent(http.MethodGet, "/me", nil, agent, nil, &team)
+	if err = c.forAgent(http.MethodGet, "/me", nil, agent, nil, &team); err == nil {
+		err = current(team)
+	}
+	return team, err
+}
+
+// current refuses to go on with a tracker that does not say who can open what. Every rule
+// about projects here rests on its word, and guessing would blame the agent or the person.
+func current(team ports.Team) error {
+	if team.Missing() {
+		return ports.OldTracker
+	}
+	return nil
 }
 
 type rows struct {
@@ -204,11 +216,47 @@ func (c *Client) Apply(agent, approver string, change ports.Approved) (issue por
 	return issue, c.send(http.MethodPost, "/v1/agent/changes", nil, agent, "", approver, wire(change), &issue)
 }
 
+// IssueFor reads one issue as a person, with their own token and not the server's secret.
+func (c *Client) IssueFor(token, workspace, key string) (issue ports.Issue, err error) {
+	if token == "" {
+		return issue, &ports.TrackerRefusal{Code: "unauthenticated", Message: "Sign in first."}
+	}
+	return issue, c.send(http.MethodGet, "/v1/workspaces/"+url.PathEscape(workspace)+issuePath(key, ""), nil, "", token, "", nil, &issue)
+}
+
+// Look asks as a person whether a proposal was written.
+func (c *Client) Look(token, workspace, proposalID string) (found ports.Written, err error) {
+	if token == "" {
+		return found, &ports.TrackerRefusal{Code: "unauthenticated", Message: "Sign in first."}
+	}
+	var out struct {
+		Written    *bool  `json:"written"`
+		Issue      string `json:"issue"`
+		ApprovedBy string `json:"approved_by"`
+	}
+	path := "/v1/workspaces/" + url.PathEscape(workspace) + "/proposals/" + url.PathEscape(proposalID)
+	if err = c.send(http.MethodGet, path, nil, "", token, "", nil, &out); err != nil {
+		return found, err
+	}
+	// "Not written" is acted on, so it has to have been said.
+	if out.Written == nil {
+		return found, ports.BackendError("the tracker did not say whether the change was written")
+	}
+	found = ports.Written{Written: *out.Written, ApprovedBy: domain.Truncate(domain.CleanText(out.ApprovedBy), 200)}
+	if key, bad := domain.IssueKey(out.Issue); bad == nil {
+		found.Issue = key
+	}
+	return found, nil
+}
+
 func (c *Client) Person(token, workspace string) (team ports.Team, err error) {
 	if token == "" {
 		return team, &ports.TrackerRefusal{Code: "unauthenticated", Message: "Sign in first."}
 	}
-	return team, c.send(http.MethodGet, "/v1/workspaces/"+url.PathEscape(workspace), nil, "", token, "", nil, &team)
+	if err = c.send(http.MethodGet, "/v1/workspaces/"+url.PathEscape(workspace), nil, "", token, "", nil, &team); err == nil {
+		err = current(team)
+	}
+	return team, err
 }
 
 // wire is a change as the tracker reads it: no priority and nobody assigned are null

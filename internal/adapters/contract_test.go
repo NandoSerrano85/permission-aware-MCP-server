@@ -285,6 +285,20 @@ var contract = []struct {
 		want.TokenHash, want.TokenExpiresAt, want.ApprovedBy = &hash, number(1_300), text("operator")
 		same(t, found(t, s, "chg_1"), &want)
 	}},
+	{"an approval is given back only as itself, and only before the change is used", func(t *testing.T, s store, _ place) {
+		first, second := strings.Repeat("a", 64), strings.Repeat("b", 64)
+		must(t, s.AddPending(pending("chg_1", 2_000)))
+		no(t)(s.GiveBack("chg_1", first))
+		yes(t)(s.Approve("chg_1", printed, first, 1_300, "operator"))
+		no(t)(s.GiveBack("chg_1", second))
+		yes(t)(s.GiveBack("chg_1", first))
+		want := pending("chg_1", 2_000)
+		same(t, found(t, s, "chg_1"), &want)
+		yes(t)(s.Approve("chg_1", printed, second, 1_300, "operator"))
+		no(t)(s.GiveBack("chg_1", first))
+		yes(t)(s.MarkUsed("chg_1", 1_100))
+		no(t)(s.GiveBack("chg_1", second))
+	}},
 	{"a commit outcome is kept once and only after a claim", func(t *testing.T, s store, _ place) {
 		must(t, s.AddPending(pending("chg_1", 2_000)))
 		no(t)(s.RecordOutcome("chg_1", `{"result":{}}`))
