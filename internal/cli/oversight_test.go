@@ -3,6 +3,7 @@ package cli
 import (
 	databaseSQL "database/sql"
 	"errors"
+	"flag"
 	"fmt"
 	"maps"
 	"os"
@@ -198,11 +199,14 @@ func TestReviewsWithoutAnyoneFlagged(t *testing.T) {
 	}
 }
 
-// masked takes out what differs from run to run, as scripts/sync_readme.py does.
+// masked takes out what differs from run to run.
 func masked(out string) string {
 	out = regexp.MustCompile(`chg_[A-Za-z0-9_-]{16}`).ReplaceAllString(out, "chg_XXXXXXXXXXXXXXXX")
 	return regexp.MustCompile(`args [0-9a-f]{10}`).ReplaceAllString(out, "args xxxxxxxxxx")
 }
+
+// updateReadme makes the test below write what it finds into the README: see `make readme`.
+var updateReadme = flag.Bool("update-readme", false, "write the demo's output into README.md")
 
 func TestTheDemoIsWhatTheReadmeShows(t *testing.T) {
 	readme, err := os.ReadFile("../../README.md")
@@ -219,8 +223,14 @@ func TestTheDemoIsWhatTheReadmeShows(t *testing.T) {
 		"TICKET_MCP_TENANT": "acme", "TICKET_MCP_STATE_URL": "postgresql://x@127.0.0.1:1/y", "TICKET_MCP_READ_ONLY": "1"}
 	path := filepath.Join(t.TempDir(), "folder", "demo.sqlite")
 	code, out, said := oversightApp(t, env, "demo", "--state", path)
+	if *updateReadme && code == exitOK && masked(out) != block {
+		if err := os.WriteFile("../../README.md", []byte(strings.Replace(string(readme), block, masked(out), 1)), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		block = masked(out)
+	}
 	if code != exitOK || said != "" || masked(out) != block {
-		t.Errorf("%d %q\n%s", code, said, out)
+		t.Errorf("run make readme if this is as it should be: %d %q\n%s", code, said, out)
 	}
 	if strings.Contains(out, "APPROVED-BY-ADMIN") {
 		t.Error("the injected token was echoed")

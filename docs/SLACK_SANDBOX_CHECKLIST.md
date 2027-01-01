@@ -1,9 +1,7 @@
 # Checking Slack approvals against a test workspace
 
 **Status: not yet run.** Approving in Slack was built from Slack's published reference and
-is tested against stand-ins. The tests show that the Go server posts the message the
-Python server posts and answers a press as the Python server answers it. They do not show
-that Slack accepts that message, shows it as intended, signs a press the way the tests
+is tested against stand-ins. The tests do not show that Slack accepts the message, shows it as intended, signs a press the way the tests
 sign one, or delivers the private answer. This list is how to find out. **Run it before
 Slack approvals are switched on for a server that matters: until it has been run and
 recorded, treat the channel as untried.**
@@ -28,9 +26,7 @@ workspace your operators work in.
   (their member ids) and `may_approve = true`. Leave a third person in the workspace out.
   For section 4, name a state in `high_risk_states`.
 - Start the server in remote mode with the four Slack settings, as the README's
-  "Approving in Slack" says. Run the list once for the Go server (`make go-build`) and,
-  while the Python server is still in use, once for it: the two are meant to behave
-  alike.
+  "Approving in Slack" says.
 
 ## 1. Starting
 
@@ -100,6 +96,6 @@ hour.
 
 ## What to record
 
-Write the date, which server (Go or Python) and its commit, and for each row whether it
+Write the date, the server's version or commit, and for each row whether it
 went as expected. For a row that did not, write what happened instead, without ids,
 tokens or ticket text. Then change the status line at the top of this file.

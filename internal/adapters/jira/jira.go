@@ -432,7 +432,7 @@ func (b *Backend) transitionTo(ctx context.Context, target domain.Ticket, state 
 	}
 	to := "to '" + domain.Visible(state) + "'"
 	if len(matches) == 0 {
-		return "", ports.BackendError("this ticket has no transition " + to + " now")
+		return "", ports.ChangeRefused("this ticket has no transition " + to + " now")
 	}
 	sortedShown := func(names []string) string {
 		all := make([]string, len(names))
@@ -449,11 +449,11 @@ func (b *Backend) transitionTo(ctx context.Context, target domain.Ticket, state 
 		for i, match := range matches {
 			names[i] = match.name
 		}
-		return "", ports.BackendError("several transitions lead " + to + " (" + sortedShown(names) +
+		return "", ports.ChangeRefused("several transitions lead " + to + " (" + sortedShown(names) +
 			"); whoever runs this server must name one in JIRA_TRANSITIONS")
 	}
 	if len(matches[0].required) > 0 {
-		return "", ports.BackendError("the transition " + to + " needs fields this server does not fill: " +
+		return "", ports.ChangeRefused("the transition " + to + " needs fields this server does not fill: " +
 			sortedShown(matches[0].required) + ". Make this change in Jira.")
 	}
 	return matches[0].id, nil

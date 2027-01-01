@@ -3,7 +3,7 @@ PY := .venv/bin/python
 BIN := .venv/bin
 GO ?= go
 
-.PHONY: setup demo serve test lint check eval eval-gate quality quality-full agent-eval agent-eval-claude readme tools-snapshot tracker-tool-list live-check clean go-build go-check go-fuzz release
+.PHONY: setup demo serve test lint check eval eval-python eval-gate quality quality-full agent-eval agent-eval-claude readme tools-snapshot tracker-tool-list live-check clean go-build go-check go-fuzz release
 
 .venv/.installed: pyproject.toml
 	python3 -m venv .venv
@@ -32,8 +32,14 @@ lint: setup
 	$(BIN)/ruff format --check .
 	$(BIN)/mypy
 
-## Run the labelled scenarios through a real MCP client. Fails unless every case passes.
-eval: setup
+## Run the labelled scenarios against the server through a real MCP client. Fails unless
+## every case passes.
+eval: setup go-build
+	$(PY) -m evals run --server "$(GO_TEST_SERVER)" --out results/eval/go.jsonl --summary results/eval/go.md
+	$(PY) -m evals gate --candidate results/eval/go.jsonl
+
+## The same against the Python server, whose source is about to go.
+eval-python: setup
 	$(PY) -m evals run --out results/eval/run.jsonl --summary results/eval/run.md
 	$(PY) -m evals gate --candidate results/eval/run.jsonl
 	$(PY) -m evals run --server "$(PY) -m evals.testserver" --out results/eval/process.jsonl --summary results/eval/process.md
@@ -63,23 +69,26 @@ agent-eval-claude: setup go-build
 	$(BIN)/pip install -q -e ".[agent]"
 	$(PY) -m evals agents --server "$(GO_TEST_SERVER)" --agent claude --model $(or $(MODEL),claude-opus-5-5) --effort $(or $(EFFORT),medium) --out results/agents/claude.jsonl --summary results/agents/claude.md
 
-## The Go port: the server, and the test build the eval drives (never shipped).
+## The server, and the test build that the eval drives (never shipped).
 GO_TEST_SERVER := $(CURDIR)/build/ticket-mcp-testserver
 
 go-build:
 	$(GO) build -o build/ticket-mcp ./cmd/ticket-mcp
 	$(GO) build -tags testserver -o $(GO_TEST_SERVER) ./internal/testserver
 
-## The Go port's gate: its tests, every eval case, and one state store shared with Python.
-## The PostgreSQL half runs only with TICKET_MCP_TEST_POSTGRES_URL set, as CI does.
+## The server's tests, every eval case, and one state store shared with Python. The PostgreSQL
+## tests run only with TICKET_MCP_TEST_POSTGRES_URL set. With it, and always in CI (GitHub sets
+## CI), every test that docs/controls.toml rests on must have passed and not been skipped.
+## Without -count=1, Go would show an old result after a change to a document, which it does
+## not see.
 ## The tests of the benchmark and the agent eval need this server too: `make test` skips them.
-go-check: setup go-build
+go-check: eval
 	test -z "$$(gofmt -l cmd internal)"
 	$(GO) vet ./...
 	$(GO) vet -tags testserver ./...
-	$(GO) test ./...
-	$(PY) -m evals run --server "$(GO_TEST_SERVER)" --out results/eval/go.jsonl --summary results/eval/go.md
-	$(PY) -m evals gate --candidate results/eval/go.jsonl
+	mkdir -p results
+	$(GO) test -count=1 -json ./... > results/go-test.json || { $(PY) scripts/go_failures.py results/go-test.json; exit 1; }
+	$(if $(CI)$(TICKET_MCP_TEST_POSTGRES_URL),TICKET_MCP_TEST_RESULTS="$(CURDIR)/results/go-test.json" $(GO) test -count=1 -run TestEveryPieceOfEvidencePassed ./internal/repository)
 	TICKET_MCP_TEST_GO_SERVER="$(GO_TEST_SERVER)" $(BIN)/pytest -rs tests/test_go_port.py tests/test_go_protocol.py tests/test_go_remote.py tests/test_go_servicenow.py tests/test_go_jira_zendesk.py tests/test_go_approval_page.py tests/test_go_slack.py tests/test_go_push.py tests/test_go_tenants.py tests/test_go_checkpoints.py tests/test_go_tracing.py tests/test_go_oversight.py tests/test_quality_eval.py
 
 ## Each Go fuzz target in turn, FUZZTIME apiece.
@@ -96,23 +105,27 @@ release:
 	rm -rf build/dist build/image
 	$(GO) run ./internal/release --out build/dist --image build/image $(if $(CHANGES),--allow-changes)
 
-## Everything CI runs, except the release's files on other systems.
-check: lint test eval quality agent-eval go-check
+## Most of what CI runs. Not here: go-fuzz, govulncheck, pip-audit, release and eval-gate.
+check: lint test eval-python quality agent-eval go-check
 
-readme: setup
-	$(PY) scripts/sync_readme.py
+## Put what the demo prints now into README.md.
+readme:
+	$(GO) test ./internal/cli -run TestTheDemoIsWhatTheReadmeShows -update-readme
 
 ## Rewrite docs/tool-list.json after a deliberate change to a tool's definition.
-tools-snapshot: setup
-	$(BIN)/ticket-mcp tools --json > docs/tool-list.json
+tools-snapshot:
+	$(GO) run ./cmd/ticket-mcp tools --json > docs/tool-list.json
 
 ## Rewrite docs/tracker-tool-list.json after a deliberate change to a tracker tool's definition.
 tracker-tool-list:
 	TICKET_MCP_BACKEND=tracker go run ./cmd/ticket-mcp tools --json > docs/tracker-tool-list.json
 
-## Read-only checks against YOUR ServiceNow instance. Needs the three SERVICENOW_ variables.
-live-check: setup
-	$(PY) scripts/live_check.py
+## Read-only checks against YOUR ServiceNow instance, or the system TICKET_MCP_BACKEND names, or
+## that of the tenant TICKET_MCP_TENANT names. For an exit status that tells a check that needs
+## attention (1) from one that could not be made (2), run build/ticket-mcp live-check.
+live-check:
+	@if [ -z "$$TICKET_MCP_TENANT" ]; then export TICKET_MCP_BACKEND="$${TICKET_MCP_BACKEND:-servicenow}"; fi; \
+	  $(GO) run ./cmd/ticket-mcp live-check
 
 clean:
 	rm -rf state results .pytest_cache .mypy_cache .ruff_cache .coverage

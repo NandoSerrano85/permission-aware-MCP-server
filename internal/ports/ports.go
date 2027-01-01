@@ -15,6 +15,21 @@ type BackendError string
 
 func (e BackendError) Error() string { return string(e) }
 
+// ChangeRefused is a BackendError that answers what was asked: the ticket cannot take this
+// change as it stands.
+type ChangeRefused string
+
+func (e ChangeRefused) Error() string { return string(e) }
+
+// As makes it the BackendError that it is to everyone who does not ask which.
+func (e ChangeRefused) As(target any) bool {
+	failed, asked := target.(*BackendError)
+	if asked {
+		*failed = BackendError(e)
+	}
+	return asked
+}
+
 // RateLimitedError means the ticketing system refused a request for coming too fast. It
 // asked the caller to wait RetryAfter seconds, and nothing the request asked for was done.
 type RateLimitedError struct{ RetryAfter float64 }

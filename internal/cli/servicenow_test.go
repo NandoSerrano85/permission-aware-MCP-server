@@ -43,6 +43,7 @@ type standIn struct {
 	wait    string   // the Retry-After of that 429; 120 when empty
 	broken  error    // fail every request with this
 	status  int      // or answer every request with this status, and a body that says too much
+	wrote   []string // each request to a table that was not a read
 }
 
 func (s *standIn) RoundTrip(request *http.Request) (*http.Response, error) {
@@ -53,6 +54,9 @@ func (s *standIn) RoundTrip(request *http.Request) (*http.Response, error) {
 	}
 	if request.URL.Host != "dev00000.service-now.com" || request.URL.Scheme != "https" {
 		return nil, fmt.Errorf("a request to %s", request.URL.Host)
+	}
+	if request.URL.Path != "/oauth_token.do" && request.Method != http.MethodGet {
+		s.wrote = append(s.wrote, request.Method+" "+request.URL.Path)
 	}
 	if s.broken != nil {
 		return nil, s.broken

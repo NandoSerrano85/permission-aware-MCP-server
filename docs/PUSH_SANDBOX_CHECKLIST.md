@@ -2,9 +2,7 @@
 
 **Status: not yet run.** Approving by push was built from OpenID Connect CIBA, RFC 9396
 and Auth0's published reference, and is tested against a stand-in identity provider. The
-tests show that the Go server and the Python server ask the same thing and take each
-answer the same way. They do not show that a real provider accepts the request, that an
-operator's phone shows what was sent, or what the provider answers when a request is
+tests do not show that a real provider accepts the request, that an operator's phone shows what was sent, or what the provider answers when a request is
 rejected or ignored. This list is how to find out. **Run it before push approvals are
 switched on for a server that matters: until it has been run and recorded, treat the
 channel as untried.**
@@ -25,8 +23,7 @@ Run it in a tenant or realm made for testing, with users made for testing.
 - Edit a copy of `config/scopes.toml`. Give both users `subject`, `may_approve = true` and
   `push_approvals = true`. For section 4, name a state in `high_risk_states`.
 - Start the server in remote mode as the README's "Approving by push" says, at first
-  without `TICKET_MCP_CIBA_SHOWS_DETAILS`. Run the list once for the Go server
-  (`make go-build`) and, while the Python server is still in use, once for it.
+  without `TICKET_MCP_CIBA_SHOWS_DETAILS`.
 
 ## 1. Starting
 
@@ -55,8 +52,8 @@ Run it in a tenant or realm made for testing, with users made for testing.
 | Reject on the phone | The change is closed, and a commit says an operator rejected it. No push goes out for that requester for ten minutes |
 | Ignore a push until it runs out | The audit log says `push-expired`, not `refused`. The change can still be approved on the page |
 | Approve on the page while the phone is still asking, then approve on the phone | The page's token is the one that works. The phone's answer changes nothing |
-| Go server only: approve on the page while the phone is still asking, do not commit, wait a minute, then reject on the phone | Within one interval the change is closed, and a commit with the page's token says an operator rejected it. The audit log says the "no" overrules the approval |
-| Go server only: reject on the phone in the last half minute before the push runs out | The audit log says `refused`, not `push-expired`. In the very last interval it may say `push-expired`: the server does not ask again |
+| Approve on the page while the phone is still asking, do not commit, wait a minute, then reject on the phone | Within one interval the change is closed, and a commit with the page's token says an operator rejected it. The audit log says the "no" overrules the approval |
+| Reject on the phone in the last half minute before the push runs out | The audit log says `refused`, not `push-expired`. In the very last interval it may say `push-expired`: the server does not ask again |
 | Stop the server while a phone is asking, start it, then approve on the phone | Nothing is approved. The change still waits for the page |
 
 ## 4. Showing the whole change
@@ -73,15 +70,14 @@ Only if the operators' app displays `authorization_details`. Register the type
 ## 5. What only a real provider can tell
 
 - [ ] What it answers when an operator **ignores** a request until it runs out:
-      `expired_token`, or `access_denied`, which Auth0's reference gives for both. The Go
+      `expired_token`, or `access_denied`, which Auth0's reference gives for both. The
       server takes an `access_denied` for a rejection until three seconds before the time to
       answer is over (the `expires_in` the provider named, or the time asked for if that is
-      less), and for an ignored request after that. The Python server draws the line one
-      interval earlier. If the provider sends it before its own time is over, an ignored
+      less), and for an ignored request after that. If the provider sends it before its own time is over, an ignored
       push closes the change and pauses pushes for ten minutes.
 - [ ] What it answers when the operator **approves** and the provider's own sign-in policy
       then refuses, if it has such policies. An `access_denied` counts as the operator's
-      "no": the audit log says that they rejected the change, and in the Go server it
+      "no": the audit log says that they rejected the change, and it
       overrules an approval given elsewhere.
 - [ ] The `interval` and `expires_in` it answers with, and whether it ever says
       `slow_down`. The server learns of an answer only when it next asks, so a rejection
@@ -89,7 +85,7 @@ Only if the operators' app displays `authorization_details`. Register the type
       it is a minute or more, do not rely on rejections by push. One given after the
       last time the server asks is not heard at all.
 - [ ] Whether the ID token's `aud` is the push client's id, its `sub` the user's subject,
-      and its algorithm the one the server accepts; and, for the Go server, whether its
+      and its algorithm the one the server accepts; and whether its
       `iat` is no earlier than the push and its `azp`, if it has one, the push client's id.
       If not, the audit log has a `refused` line and the server's log says why.
 - [ ] How long it takes to answer the request that starts a push. A preview waits for it,
@@ -97,7 +93,7 @@ Only if the operators' app displays `authorization_details`. Register the type
 
 ## What to record
 
-Write the date, the kind of provider, which server (Go or Python) and its commit, and for
+Write the date, the kind of provider, the server's version or commit, and for
 each row whether it went as expected. For a row that did not, write what happened
 instead, without addresses, subjects, tokens or ticket text. Then change the status line
 at the top of this file.
