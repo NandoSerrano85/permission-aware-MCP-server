@@ -19,7 +19,7 @@ import (
 func check(t *testing.T, kind, group, states string, settings map[string]string, network http.RoundTripper) (int, string) {
 	t.Helper()
 	path := filepath.Join(t.TempDir(), "scopes.toml")
-	scopes := fmt.Sprintf("[users.alice]\ntools = [\"get_ticket\"]\nassignment_groups = [%q]\nmay_set_states = [%s]\n"+
+	scopes := fmt.Sprintf("[users.alice]\ntools = [\"get_ticket\", \"search_knowledge\"]\nassignment_groups = [%q]\nmay_set_states = [%s]\n"+
 		"servicenow_user = \"alice.n\"\n[users.nobody]\ntools = []\n", group, states)
 	if err := os.WriteFile(path, []byte(scopes), 0o600); err != nil {
 		t.Fatal(err)
@@ -95,7 +95,7 @@ func TestTheLiveCheckReadsJiraAndSaysWhichStatesATicketCouldTake(t *testing.T) {
 		"  internal notes returned: yes (no is expected only if it has none)", "  customer-visible comments returned: no",
 		"  to 'Open': possible", "  to 'Resolved': this ticket has no transition to 'Resolved' now",
 		"  to 'In Progress': several transitions lead to 'In Progress' (Reopen and start, Start); whoever runs this "+
-			"server must name one in JIRA_TRANSITIONS", "search_knowledge: 1 returned", "live read checks passed")
+			"server must name one in JIRA_TRANSITIONS", "search_knowledge: 1 returned", "  title: filled in 1 of 1", "live read checks passed")
 }
 
 func TestTheLiveCheckReadsZendesk(t *testing.T) {
@@ -181,7 +181,13 @@ func TestTheLiveCheckOfServiceNowOrZendeskFails(t *testing.T) {
 }
 
 func TestTheLiveCheckIsOfOneTenantWithItsOwnSettings(t *testing.T) {
-	site := &desk{status: "Open", comments: []map[string]any{}}
+	desk := &desk{status: "Open", comments: []map[string]any{}}
+	site := func(seen standin.Sent) *standin.Answer {
+		if strings.Contains(seen.Path, "knowledgebase") { // no user may search it, and the site has none
+			t.Error("it asked for", seen.Path)
+		}
+		return desk.jira(seen)
+	}
 	settings := twoTenants(t, map[string]string{"TICKET_MCP_TENANT": "acme", "TENANT_ACME__TICKET_MCP_BACKEND": "jira"})
 	for name, value := range jiraAccount {
 		settings["TENANT_ACME__"+name] = value
@@ -195,12 +201,12 @@ func TestTheLiveCheckIsOfOneTenantWithItsOwnSettings(t *testing.T) {
 		code   int
 		says   string
 	}{
-		{nil, exitOK, "live read checks passed"},
+		{nil, exitOK, "search_knowledge: NOT CHECKED, no user of the scope file has it\nlive read checks passed"},
 		{[]string{"TICKET_MCP_TENANT", ""}, exitError, "set TICKET_MCP_TENANT to the tenant this is for"},
 		{[]string{"JIRA_EMAIL", "bot@example.com"}, exitError, "JIRA_EMAIL"}, // what is wrong, and not that there is no backend
 	} {
 		app, out, said := tenantApp(with(settings, c.change...))
-		app.Transport = &standin.System{Handle: site.jira}
+		app.Transport = &standin.System{Handle: site}
 		app.Wait = func(time.Duration) bool { return false }
 		code := app.Run([]string{"live-check"})
 		if shown := out.String() + said.String(); code != c.code || !strings.Contains(shown, c.says) || strings.Contains(shown, "set TICKET_MCP_BACKEND") {
@@ -241,6 +247,8 @@ func TestTheLiveCheckFails(t *testing.T) {
 		{"transitions not to be read", "jira", jiraAccount, instead("/rest/api/2/issue/101/transitions", 403, `{}`), exitBroken, "  to 'In Progress': FAILED, "},
 		{"a search that is refused", "jira", jiraAccount, instead("/rest/api/2/search/jql", 500, `{}`), exitError, "the check stopped: "},
 		{"articles that are refused", "jira", jiraAccount, instead("/rest/servicedeskapi/knowledgebase/article", 500, `{}`), exitError, "the check stopped: "},
+		{"no article", "jira", jiraAccount, instead("/rest/servicedeskapi/knowledgebase/article", 200, `{"values":[],"isLastPage":true}`), exitBroken, "  its articles: NOT CHECKED, nothing found"},
+		{"articles with no title", "jira", jiraAccount, instead("/rest/servicedeskapi/knowledgebase/article", 200, `{"values":[{"excerpt":"Turn it off"}],"isLastPage":true}`), exitBroken, "  title: filled in 0 of 1"},
 		{"a project that is not there", "jira", jiraAccount, instead("/rest/api/2/project/ITS", 404, `{}`), exitError, "the scope file does not fit Jira"},
 		{"no account", "jira", with(jiraAccount, "JIRA_API_TOKEN", ""), nil, exitError, "JIRA_EMAIL and JIRA_API_TOKEN must both be set"},
 		{"a word that cannot be searched for", "jira", with(jiraAccount, "LIVE_CHECK_WORD", "a^b"), nil, exitError, "LIVE_CHECK_WORD: "},

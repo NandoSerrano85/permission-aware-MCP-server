@@ -3,7 +3,7 @@
 #
 # internal/repository/repository_test.go fails if a row names a test or eval case that does
 # not exist, so a control cannot outlive its evidence. In CI it also fails if such a test was
-# skipped. Those of C18, C29 and C33 that need PostgreSQL are skipped on a machine where
+# skipped, for want of a database or of anything else. Those of C18, C29 and C33 that need PostgreSQL are skipped on a machine where
 # TICKET_MCP_TEST_POSTGRES_URL is not set. C28 was for rules in Cedar, which
 # only the Python server had. Framework references:
 #   owasp_mcp  OWASP MCP Top 10 (MCP01..MCP10)
@@ -14,7 +14,7 @@
 [[control]]
 id = "C01"
 threat = "Prompt injection through ticket text makes the agent change a ticket."
-control = "A write needs a one-time token minted for a human operator outside the MCP connection; ticket text is returned as labelled data."
+control = "A write needs a human operator's approval of that exact change, given outside the MCP connection, except for a low-risk change while an operator has automatic approval on; ticket text is returned as labelled data."
 owasp_mcp = ["MCP06"]
 owasp_asi = ["ASI01", "ASI06"]
 cosai = ["T4"]
@@ -157,7 +157,7 @@ evidence = [
 [[control]]
 id = "C11"
 threat = "A looping agent floods the ticketing system, replicas multiply a per-process limit, or one user trips the ticketing system's own limit and every process keeps retrying on the shared account."
-control = "Call limits per user and for all users together, counted in the state store that every process shares; refused and malformed calls count and are logged, and refusals say how long to wait. A ServiceNow 429 holds the account it was made with until its Retry-After, capped at ten minutes, and calls on a held account are refused without being sent."
+control = "Call limits per user and for all users together, counted in the state store that every process shares; refused and malformed calls count and are logged, but for those refused while an account is held, which are only logged, and refusals say how long to wait. A ServiceNow 429 holds the account it was made with until its Retry-After, capped at ten minutes, and calls on a held account are refused without being sent."
 owasp_mcp = []
 owasp_asi = ["ASI08"]
 cosai = ["T10"]

@@ -90,6 +90,9 @@ type State struct {
 	// There is one connection, and database/sql gives it to a waiting caller picked at
 	// random, so that one call could lose out to every later one. A mutex takes them in turn.
 	turn sync.Mutex
+	// clean says that no deleted text is left in the file or its log, as far as this process
+	// knows. What an earlier one left behind it does not know, so it begins without.
+	clean bool
 }
 
 var _ ports.StateStore = (*State)(nil)
@@ -444,18 +447,54 @@ func (s *State) Pending(changeID string) (*domain.PendingChange, error) {
 	return &p, nil
 }
 
-// PurgePending deletes changes that expired before the given time, with their approvals.
+// PurgePending deletes changes that expired before the given time, with their approvals, and
+// sees to it that their text leaves the file.
 func (s *State) PurgePending(expiredBefore float64) error {
 	s.turn.Lock()
 	defer s.turn.Unlock()
-	return s.transaction(func(c conn) error {
+	err := s.transaction(func(c conn) error {
 		if _, err := c.exec("DELETE FROM approvals WHERE change_id IN "+
 			"(SELECT change_id FROM pending WHERE expires_at < ?)", expiredBefore); err != nil {
 			return err
 		}
-		_, err := c.exec("DELETE FROM pending WHERE expires_at < ?", expiredBefore)
-		return err
+		gone, err := c.exec("DELETE FROM pending WHERE expires_at < ?", expiredBefore)
+		if err != nil {
+			return err
+		}
+		if rows, err := gone.RowsAffected(); err != nil || rows > 0 {
+			s.clean = false
+		}
+		return nil
 	})
+	if err != nil || s.clean {
+		return err
+	}
+	s.clean, err = s.checkpoint()
+	return err
+}
+
+// checkpoint writes what the log beside the file holds to the file, and empties the log.
+// Until then a page with a deleted note in it is still in the file as it was, and the note
+// still in the log. It hardly waits for a process that is reading, and then says that it is
+// not done: the caller's own call does not depend on it.
+func (s *State) checkpoint() (done bool, err error) {
+	held, err := s.db.Conn(context.Background())
+	if err != nil {
+		return false, err
+	}
+	defer func() { _ = held.Close() }()
+	c := conn{held}
+	if _, err := c.exec("PRAGMA busy_timeout = 100"); err != nil {
+		return false, err
+	}
+	var busy, pages, written int
+	err = c.row("PRAGMA wal_checkpoint(TRUNCATE)").Scan(&busy, &pages, &written)
+	var failed *driver.Error
+	if errors.As(err, &failed) && failed.Code()&0xff == sqliteBusy {
+		busy, err = 1, nil
+	}
+	_, restored := c.exec(fmt.Sprintf("PRAGMA busy_timeout = %d", busyTimeout.Milliseconds()))
+	return busy == 0 && err == nil, errors.Join(err, restored)
 }
 
 // AddApproval records one approval of the change stored with this fingerprint, and returns

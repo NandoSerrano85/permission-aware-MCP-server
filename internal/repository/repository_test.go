@@ -211,8 +211,15 @@ var (
 	aKey = regexp.MustCompile(`sk-ant-[A-Za-z0-9_-]{8,}|sk-(?:proj-)?[A-Za-z0-9]{32,}|gh[pousr]_[A-Za-z0-9]{20,}|` +
 		`github_pat_[A-Za-z0-9_]{20,}|AKIA[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{35}|xox[abeoprs]-[0-9A-Za-z-]{10,}|` +
 		`xapp-[0-9]-[0-9A-Za-z-]{10,}|ATATT[0-9A-Za-z_=-]{20,}|eyJ[\w-]{10,}\.eyJ[\w-]{10,}\.[\w-]{10,}|` +
-		`-----BEGIN [A-Z ]*PRIVATE KEY-----\s+[A-Za-z0-9+/=]{40,}`)
-	aSite = regexp.MustCompile(`(?i)\b[a-z0-9][a-z0-9-]*\.(?:service-now\.com|atlassian\.net|zendesk\.com)\b`)
+		// A line of a PEM file can be written \n, as in JSON, and an encrypted key has lines of
+		// its own before the key.
+		`-----BEGIN [A-Z ]*PRIVATE KEY-----(?:\s|\\+[nr]|(?:Proc-Type|DEK-Info): [\w,-]+)+[A-Za-z0-9+/=]{40,}`)
+	aSite = regexp.MustCompile(`(?i)\b[a-z0-9][a-z0-9-]*\.(?:service-?now\.com|atlassian\.net|zendesk\.com)\b`)
+	// ServiceNow's own pages, which are nobody's instance.
+	vendors = regexp.MustCompile(`(?i)^(?:www|docs|developer)\.servicenow\.com$`)
+	// A setting of the example file with a value: nothing at all may follow the first "=",
+	// but for the two that are no secret and say what to begin with.
+	setting = regexp.MustCompile(`(?m)^[#\s]*(?:export\s+)?([A-Z][A-Z0-9_]*)[ \t]*=[ \t]*(\S.*)$`)
 
 	// The made-up sites, and what is left of one that a test spells with an escape in it.
 	madeUp = map[string]bool{"example": true, "dev00000": true, "other": true,
@@ -225,17 +232,41 @@ func TestASecretAndASiteAreRecognised(t *testing.T) {
 	a := func(n int) string { return strings.Repeat("a", n) }
 	for _, key := range []string{"sk-ant-" + a(20), "sk-proj-" + a(40), "ghp_" + a(36), "gho_" + a(36), "github_pat_" + a(60),
 		"AKIA" + strings.Repeat("A", 16), "AIza" + a(35), "xoxb-" + a(30), "xapp-1-" + a(30), "ATATT" + a(60),
-		"eyJ" + a(20) + ".eyJ" + a(20) + "." + a(30), "-----BEGIN " + "PRIVATE KEY-----\n" + a(64)} {
+		"eyJ" + a(20) + ".eyJ" + a(20) + "." + a(30), "-----BEGIN " + "PRIVATE KEY-----\n" + a(64),
+		"-----BEGIN " + "PRIVATE KEY-----" + `\n` + a(64), "-----BEGIN RSA " + "PRIVATE KEY-----" + `\\n` + a(64),
+		"-----BEGIN RSA " + "PRIVATE KEY-----\nProc-Type: 4,ENCRYPTED\nDEK-Info: AES-256-CBC,00FF\n\n" + a(64)} {
 		if aKey.FindString("x = '"+key+"'") == "" {
 			t.Errorf("%.12s... is not taken for a key", key)
 		}
 	}
 	for _, site := range []string{"dev12345", "Acme", "acme-sandbox"} {
-		for _, of := range []string{".service-now.com", ".atlassian.net", ".zendesk.com"} {
+		for _, of := range []string{".service-now.com", ".servicenow.com", ".atlassian.net", ".zendesk.com"} {
 			if aSite.FindString("https://"+site+of+"/x") == "" {
 				t.Errorf("%s%s is not taken for a site", site, of)
 			}
 		}
+	}
+}
+
+// valued are the settings of an example file that carry a value and should not.
+func valued(text string) (names []string) {
+	for _, match := range setting.FindAllStringSubmatch(text, -1) {
+		if match[1] != "TICKET_MCP_USER" && match[1] != "TICKET_MCP_BACKEND" {
+			names = append(names, match[1])
+		}
+	}
+	return names
+}
+
+func TestAValueInTheExampleFileIsFound(t *testing.T) {
+	for _, line := range []string{"JIRA_API_TOKEN=YWJjZA==", "JIRA_API_TOKEN==", "SLACK_SIGNING_SECRET=x", "TICKET_MCP_CIBA_CLIENT_SECRET=x",
+		"TICKET_MCP_TRACKER_SECRET='x'", "TICKET_MCP_STATE_URL=postgresql://x", "export ZENDESK_CLIENT_SECRET=x", "#  JIRA_EMAIL = x", "\tANYTHING=1"} {
+		if got := valued("TICKET_MCP_USER=alice\n" + line + "\nJIRA_CLOUD_ID=\n"); len(got) != 1 {
+			t.Errorf("%s: %v", line, got)
+		}
+	}
+	if got := valued("# Status=Transition\n# TICKET_MCP_BACKEND=jira (x)\nJIRA_EMAIL=\n\n# JIRA_CLOUD_ID=  \nNEXT=\n"); got != nil {
+		t.Error(got)
 	}
 }
 
@@ -255,7 +286,7 @@ func TestNoSecretAndNoInstanceAddressIsTracked(t *testing.T) {
 			}
 		}
 		for _, found := range aSite.FindAll(data, -1) {
-			if name, _, _ := strings.Cut(string(found), "."); !madeUp[strings.ToLower(name)] {
+			if name, _, _ := strings.Cut(string(found), "."); !madeUp[strings.ToLower(name)] && !vendors.Match(found) {
 				t.Errorf("%s names what looks like a real site", path)
 			}
 		}
@@ -269,11 +300,8 @@ func TestNoSecretAndNoInstanceAddressIsTracked(t *testing.T) {
 			t.Errorf(".gitignore does not have %s", entry)
 		}
 	}
-	for line := range strings.Lines(read(t, ".env.example")) {
-		line = strings.TrimSpace(strings.TrimLeft(line, "# "))
-		if regexp.MustCompile(`^(SERVICENOW|JIRA|ZENDESK)_[A-Z_]+=`).MatchString(line) && !strings.HasSuffix(line, "=") {
-			t.Errorf("the example file carries a value for %s", strings.SplitN(line, "=", 2)[0])
-		}
+	for _, name := range valued(read(t, ".env.example")) {
+		t.Errorf("the example file carries a value for %s", name)
 	}
 }
 
@@ -290,11 +318,12 @@ func documents(t *testing.T) []string {
 
 var (
 	fenced = regexp.MustCompile("(?ms)^ *```.*?^ *```")
-	// Each way to write a link: [x](y), [x](<y>), [x](y "title"), [x]: y, <a href="y">, <img src="y">.
-	link = regexp.MustCompile(`\]\((?:<([^>]+)>|([^)\s]+))(?:\s+["'(][^)]*)?\)|(?m:^ {0,3}\[[^\]]+\]:\s*<?([^>\s]+))|(?i:<(?:a|img)\b[^>]*?\b(?:href|src)=["']([^"']+))`)
-	// A link of the other kind, [x][y], needs a line that says where y is.
+	// Each way to write a link: [x](y), [x](<y>), [x](y "title"), [x]: y, <a href="y">, <img src=y>.
+	link = regexp.MustCompile(`\]\(\s*(?:<([^>]+)>|([^)\s]+))(?:\s+["'(][^)]*)?\s*\)|(?m:^ {0,3}\[[^\]]+\]:\s*<?([^>\s]+))|(?i:<(?:a|img)\b[^>]*?\b(?:href|src)\s*=\s*["']?([^"'\s>]+))`)
+	// A link of the other kind, [x][y] or [y][], needs a line that says where y is.
 	// Two numbers, as in [1][2], are two sources.
 	reference = regexp.MustCompile(`\[[^\]]*[^\]\d][^\]]*\]\[([^\]]+)\]`)
+	collapsed = regexp.MustCompile(`\[([^\]]+)\]\[\]`)
 	code      = regexp.MustCompile("`[^`\n]*`")
 	heading   = regexp.MustCompile(`(?m)^#+ +(.+?) *$`)
 	dropped   = regexp.MustCompile(`[^\p{L}\p{N} _-]`)
@@ -313,8 +342,9 @@ func anchors(text string) map[string]bool {
 	return found
 }
 
-// here is this repository's own address for a file of its main branch.
-var here = regexp.MustCompile(`^https://github\.com/NandoSerrano85/permission-aware-MCP-server/(?:blob|tree|raw)/main/`)
+// here is this repository's own address for a file of its main branch, in each way to write it.
+var here = regexp.MustCompile(`^(?i:https?://(?:www\.)?(?:github\.com/NandoSerrano85/permission-aware-MCP-server/(?:blob|tree|raw)|` +
+	`raw\.githubusercontent\.com/NandoSerrano85/permission-aware-MCP-server))/(?:refs/heads/)?(?:main|HEAD)/`)
 
 // broken says what is wrong with each link of a document. Files are as git has them: one that
 // is only on this machine, or is there in another letter case, is not there for others.
@@ -349,7 +379,8 @@ func broken(document, text string, files []string, other func(path string) strin
 			wrong = append(wrong, to+" has no such heading")
 		}
 	}
-	for _, match := range reference.FindAllStringSubmatch(code.ReplaceAllString(text, ""), -1) {
+	plain := code.ReplaceAllString(text, "")
+	for _, match := range append(reference.FindAllStringSubmatch(plain, -1), collapsed.FindAllStringSubmatch(plain, -1)...) {
 		if !strings.Contains(strings.ToLower(text), "\n["+strings.ToLower(match[1])+"]:") {
 			wrong = append(wrong, match[0]+" is explained nowhere")
 		}
@@ -372,13 +403,15 @@ func TestABrokenLinkIsFoundHoweverItIsWritten(t *testing.T) {
 		return broken("docs/X.md", "# Top\n\n"+line+"\n", append(files, "docs/X.md"), func(string) string { return "# There\n" })
 	}
 	main := "https://github.com/NandoSerrano85/permission-aware-MCP-server/blob/main/"
-	for _, line := range []string{"[x](A.md)", `[x](A.md "title")`, "[x](<a b.md>)", "[x](a%20b.md)", "[x][y]\n\n[y]: A.md", `<a href="A.md">`, `<img alt="p" src="../README.md">`,
+	for _, line := range []string{"[x](A.md)", `[x](A.md "title")`, "[x](<a b.md>)", "[x](a%20b.md)", "[x][y]\n\n[y]: A.md", "[y][]\n\n[y]: A.md", `<a href="A.md">`, "<a href=A.md>", "[x](\nA.md)", `<img alt="p" src="../README.md">`,
 		"[x](" + main + "docs/A.md#there)", "[x](#top)", "[x](../docs)", "[x](https://other.example/docs/NO.md)", "`a[b][c]`"} {
 		if wrong := check(line); wrong != nil {
 			t.Errorf("%s: %v", line, wrong)
 		}
 	}
-	for _, line := range []string{"[x](NO.md)", `[x](NO.md "title")`, "[x](<n o.md>)", "[x][y]", "[x][y]\n\n[y]: NO.md", `<a href="NO.md">`, `<img alt="p" src="NO.png">`,
+	for _, line := range []string{"[x](NO.md)", `[x](NO.md "title")`, "[x](<n o.md>)", "[x][y]", "[x][y]\n\n[y]: NO.md", "[y][]", "[y][]\n\n[y]: NO.md", `<a href="NO.md">`, "<a href=NO.md>", "<a class=x href = 'NO.md'>", "[x](\nNO.md)",
+		"[x](" + strings.Replace(main, "main", "HEAD", 1) + "NO.md)", "[x](" + strings.Replace(main, "github", "GitHub", 1) + "NO.md)",
+		"[x](https://raw.githubusercontent.com/NandoSerrano85/permission-aware-MCP-server/main/docs/NO.md)", `<img alt="p" src="NO.png">`,
 		"[x](" + main + "docs/NO.md)", "[x](#no)", "[x](A.md#no)", "[x](a.md)", "[x](../../README.md)"} {
 		if wrong := check(line); len(wrong) != 1 {
 			t.Errorf("%s: %v", line, wrong)
@@ -412,11 +445,39 @@ func TestEveryTestCaseAndControlTheDocumentsNameExists(t *testing.T) {
 			}
 		}
 	}
-	named := regexp.MustCompile("`((?:Test|Fuzz)[A-Z]\\w+|(?:read|tools|write|inject|audit|limits|switch|page)-\\d+)`|\\b(C\\d\\d)\\b")
-	for _, document := range []string{"README.md", "SECURITY.md", "docs/REFERENCE.md", "docs/THREAT_MODEL.md", "docs/SCALING.md", "evals/README.md"} {
+	named := regexp.MustCompile("`(?:eval:|[\\w./]+(?:\\.|::))?((?:Test|Fuzz)[A-Z]\\w+|(?:read|tools|write|inject|audit|limits|switch|page)-\\d+)`|\\b(C\\d\\d)\\b")
+	for _, document := range documents(t) {
+		if document == "CHANGELOG.md" { // it is of earlier versions, too
+			continue
+		}
 		for _, match := range named.FindAllStringSubmatch(read(t, document), -1) {
 			if name := match[1] + match[2]; !known[name] {
 				t.Errorf("%s names %s, which does not exist", document, name)
+			}
+		}
+	}
+}
+
+// The README counts the eval cases, and shows some of them in a table.
+func TestTheNumbersOfEvalCasesAreRight(t *testing.T) {
+	all := len(cases(t))
+	text := read(t, "README.md")
+	shown := len(regexp.MustCompile("(?m)^\\| \\d+ \\| `[a-z]+-\\d+`").FindAllString(text, -1))
+	for _, count := range []struct {
+		of   *regexp.Regexp
+		want int
+		in   string
+	}{
+		{regexp.MustCompile(`\b(\d+) (?:labelled )?scenarios`), all, text + read(t, "evals/README.md")},
+		{regexp.MustCompile(`The other (\d+) cover`), all - shown, text},
+	} {
+		found := count.of.FindAllStringSubmatch(count.in, -1)
+		if len(found) == 0 {
+			t.Errorf("%s is nowhere", count.of)
+		}
+		for _, match := range found {
+			if match[1] != fmt.Sprint(count.want) {
+				t.Errorf("%q, and there are %d", match[0], count.want)
 			}
 		}
 	}

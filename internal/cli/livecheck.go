@@ -139,11 +139,34 @@ func (l *live) read(word string) error {
 			return err
 		}
 	}
+	return l.knowledge(ctx, word)
+}
+
+func (l *live) knowledge(ctx context.Context, word string) error {
+	wanted := false
+	for _, scope := range l.policy.Users {
+		wanted = wanted || slices.Contains(scope.Tools, "search_knowledge")
+	}
+	if !wanted { // and a site need not have a knowledge base
+		l.say(true, "search_knowledge: NOT CHECKED, no user of the scope file has it")
+		return nil
+	}
 	articles, err := l.backend.SearchKnowledge(ctx, word, 5)
 	if err != nil {
 		return err
 	}
 	l.say(true, "search_knowledge: %d returned", len(articles))
+	if len(articles) == 0 {
+		l.say(false, "  its articles: NOT CHECKED, nothing found; set LIVE_CHECK_WORD to a word in one's title")
+		return nil
+	}
+	filled := 0
+	for _, article := range articles {
+		if article.Title != "" {
+			filled++
+		}
+	}
+	l.say(filled > 0, "  title: filled in %d of %d", filled, len(articles))
 	return nil
 }
 

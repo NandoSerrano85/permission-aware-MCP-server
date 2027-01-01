@@ -18,9 +18,11 @@ change what tools return.
 - A scope file with a section, or a key under a user, that the server does not know stops it at
   startup. It was ignored, so that a misspelled `[approvals]` was no rule at all.
 - The text of a change is deleted when a server starts too, not only at the next preview, and
-  SQLite writes over it in the file.
+  leaves SQLite's file and the log beside it then. What an earlier version deleted can still be
+  in the free parts of an existing file: stop every server and run
+  `sqlite3 state/ticketmcp.sqlite VACUUM` once, with the path of your state file.
 - `make eval` runs the eval cases on the Go server. `make check` no longer shows an old test
-  result, and with a PostgreSQL to test against it fails if a test that a control in
+  result, and with a PostgreSQL to test against, and always in CI, it fails if a test that a control in
   `docs/controls.toml` rests on was skipped.
 - `serve --http` no longer warns at startup that the Python server has more parts.
 

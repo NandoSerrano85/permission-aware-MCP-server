@@ -36,7 +36,7 @@ that evidence disappears.
 | S | The model replays another user's search cursor, or forges one | Cursors are random, stored only as hashes, bound to the user and search term, and expire; a refusal is audited (C14) |
 | T | Arguments shaped to break a query or the approval screen | Validators refuse before any backend call; property tests search for bypasses (C06, C08) |
 | T | One message to a proxy or log that splits on newlines is several to the server | Only a newline ends a message over stdio; a carriage return is white space, as in JSON |
-| R | A refused or crashed call leaves no trace | Every call with an id to answer is logged and counted against the rate limit, including unknown tools, bad arguments, crashes, and calls refused as malformed, for the wrong protocol version or before the handshake (C09). Messages that are not calls it can answer are listed under "Out of scope" |
+| R | A refused or crashed call leaves no trace | Every call with an id to answer is logged, and counted against the rate limit unless it is refused because the ticketing system asked for a pause, including unknown tools, bad arguments, crashes, and calls refused as malformed, for the wrong protocol version or before the handshake (C09). Messages that are not calls it can answer are listed under "Out of scope" |
 | I | Learning which hidden tickets exist | Same answer for hidden and missing; search filters before the limit, and pages are filled with in-scope tickets only (C03, C14) |
 | D | A loop floods the backend | Per-user and all-users call limits counted in the shared state store, so replicas cannot multiply them (C11) |
 | E | The model approves its own change | Approval happens where the model cannot reach: in a terminal, on the approval page, in Slack or on the operator's phone. A token crosses this boundary only for a low-risk change while an operator has automatic approval on (C01, C04, C21) |
@@ -47,7 +47,7 @@ that evidence disappears.
 | | Threat | Answer |
 |---|---|---|
 | T | Instructions hidden in invisible characters | Stripped before the model sees them (C07) |
-| E | Instructions that talk the model into a write | A write still needs an operator's token for the exact change (C01) |
+| E | Instructions that talk the model into a write | A write still needs an operator's approval of the exact change, except for a low-risk one while an operator has automatic approval on (C01, C21) |
 
 **3. Operator ↔ state file (approval).**
 

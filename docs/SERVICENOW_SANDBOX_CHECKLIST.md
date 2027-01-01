@@ -114,7 +114,7 @@ the person `TICKET_MCP_USER` names. Unset it before `serve --http`, which does n
 | 6.2 | As the first user, ask for an incident only the second user's roles can read, with the group in the first user's scope | Not found. ServiceNow's own access rules applied, as well as the scope file's |
 | 6.3 | A write, as in section 3 | The incident's history names the first user's sandbox account as the one who changed it |
 | 6.4 | Map a user to a sandbox user that does not exist, and call a tool as them | `ticketing system would not issue a token for this user (HTTP ...)`. Record the status |
-| 6.5 | Leave one user of the scope file without `servicenow_user` | The server does not start, and names that user |
+| 6.5 | Leave the user whom `TICKET_MCP_USER` names without `servicenow_user` | The server does not start, and names that user. Over stdio it looks at no other; with `serve --http` it looks at every user with a `subject` |
 | 6.6 | Record the `expires_in` of a token (the token list shows when it expires) | A number of seconds well above 60. The server asks for a new token 60 seconds before that |
 | 6.7 | Revoke the first user's token in the instance, then call a tool as them | The call succeeds: the server is refused once, exchanges one new token and tries once more |
 | 6.8 | Set the server's clock a few minutes wrong, if you can do so safely | Record whether the instance still issues a token. The assertion's `iat` is the server's time |
