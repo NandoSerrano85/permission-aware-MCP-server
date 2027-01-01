@@ -7,7 +7,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
-// Options of a connection URL that libpq, and so the Python server before this one, takes and this driver
+// Options of a connection URL that libpq, and so the Python server, takes and this driver
 // does not. It would pass them to the database, which refuses them without saying much.
 // Each comes with what to do instead. None is quietly dropped: some are there for safety.
 var unknownOptions = map[string]string{

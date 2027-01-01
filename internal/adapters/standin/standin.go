@@ -1,5 +1,6 @@
 // Package standin is a stand-in ticketing system for the adapters' tests, and the replay
-// of what the Python server's adapters sent and read (recorded/vectors.json). It is used by tests only, and reaches no network.
+// of what the Python server's adapters sent and read (recorded/vectors.json).
+// It is used by tests only, and reaches no network.
 package standin
 
 import (

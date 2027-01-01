@@ -1,7 +1,8 @@
 package domain
 
 // What is hashed: the audit chain, call arguments, what an approval is bound to and
-// search cursors. Each must give the same digest as the Python server.
+// search cursors. Each must go on giving the digest that it gave in the Python server, or
+// existing logs would no longer verify.
 
 import (
 	"crypto/rand"
