@@ -124,6 +124,13 @@ change what tools return.
 
 ### Changed
 
+- Go server: `mode` without an argument, and `approve`, no longer make a state file that is
+  not there. They say so and exit 2, as `audit` does. **A script that runs `mode` before the
+  server's first start must set a mode (`mode normal`) instead.** The same now holds for an
+  empty file, and no command or server adds its tables to another program's database.
+
+- Go server: an error from the state file names the file.
+
 - Where `TICKET_MCP_TENANTS` is set, `approve`, `mode`, `reviews`, `auto-approve`,
   `audit`, `policy compile` and `policy check` need `TICKET_MCP_TENANT` to say which tenant
   they are for. Set it to `default` for state from before tenants.

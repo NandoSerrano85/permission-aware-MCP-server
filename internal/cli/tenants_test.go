@@ -370,11 +370,20 @@ func TestACommandForATenantSetUpAsATrackerLeavesItsStoreAsItWas(t *testing.T) {
 			t.Errorf("%v: %d %s", command, code, said)
 		}
 	}
-	for _, command := range [][]string{{"auto-approve", "on"}, {"auto-approve"}, {"reviews"}} {
-		app, out, said := tenantApp(env)
-		if code := app.Run(command); code != exitError || out.String() != "" ||
-			said.String() != "error: "+command[0]+" is for a ticket server, and TENANT_ACME__TICKET_MCP_BACKEND is tracker\n" {
-			t.Errorf("%v: %d %s%s", command, code, out, said)
+	// Whatever else is wrong with its settings.
+	for _, change := range []map[string]string{{}, {"TENANT_ACME__TICKET_MCP_SCOPES": ""}, {"TICKET_MCP_BACKEND": "tracker"}, {"TENANT_ACME__FOO": "x"}} {
+		changed := maps.Clone(env)
+		for name, value := range change {
+			if changed[name] = value; value == "" {
+				delete(changed, name)
+			}
+		}
+		for _, command := range [][]string{{"auto-approve", "on"}, {"auto-approve"}, {"reviews"}} {
+			app, out, said := tenantApp(changed)
+			if code := app.Run(command); code != exitError || out.String() != "" ||
+				said.String() != "error: "+command[0]+" is for a ticket server, and TENANT_ACME__TICKET_MCP_BACKEND is tracker\n" {
+				t.Errorf("%v with %v: %d %s%s", command, change, code, out, said)
+			}
 		}
 	}
 	env["TENANT_ACME__TICKET_MCP_BACKEND"], env["TICKET_MCP_TENANT"] = "fake", ""

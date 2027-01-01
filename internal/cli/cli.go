@@ -158,7 +158,7 @@ under /t/NAME/ and with its own settings behind its prefix, such as TENANT_ACME_
 approve, mode, auto-approve, reviews and audit act on the one tenant that TICKET_MCP_TENANT
 names, and are refused without it where TICKET_MCP_TENANTS is set.
 
-This is the Go port, which is not complete. Settings come from TICKET_MCP_* environment variables.
+This is the Go server, which has no Cedar policies. Settings come from TICKET_MCP_* environment variables.
 `
 
 // Run runs one command and returns its exit code.
@@ -182,6 +182,11 @@ func (a *App) Run(args []string) int {
 	case errors.As(err, &known):
 		fmt.Fprintf(a.Stderr, "error: %s\n", known)
 		return exitError
+	}
+	if sqlite.Failed(err) {
+		if path, unknown := a.statePath(); unknown == nil {
+			err = unusable(path, err)
+		}
 	}
 	fmt.Fprintf(a.Stderr, "error: %v\n", err)
 	return exitError
@@ -296,7 +301,7 @@ func (a *App) run(args []string) error {
 		}
 		path, given := p.options["--state"]
 		if !given {
-			path = "state/demo.sqlite"
+			path = demoFile
 		}
 		return a.demo(path)
 	case "state":
@@ -457,11 +462,34 @@ func (a *App) openStore() (stateStore, error) {
 	if err != nil {
 		return nil, err
 	}
+	if err := isFile(path); err != nil {
+		return nil, err
+	}
+	// Opening it would add a state store's tables to whatever is in it.
+	if seen, err := sqlite.Peek(path, servesKey); err == nil && !seen.Empty && !seen.State {
+		return nil, unusable(path, errors.New("it is the database of another program"))
+	}
 	state, err := sqlite.Open(path)
 	if err != nil {
 		return nil, unusable(path, err)
 	}
 	return state, nil
+}
+
+// isFile refuses a path that is there and is not a file, and one that names a folder: the
+// first could be waited on without end, and the second would be made.
+func isFile(path string) error {
+	_, name := filepath.Split(path)
+	found, err := os.Stat(path)
+	switch {
+	case name == "" || name == "." || name == ".." || err == nil && found.IsDir():
+		return unusable(path, errors.New("it is a folder"))
+	case err == nil && !found.Mode().IsRegular():
+		return unusable(path, errors.New("it is not a regular file"))
+	case err != nil && !errors.Is(err, fs.ErrNotExist):
+		return unusable(path, err)
+	}
+	return nil
 }
 
 // unusable says which state file cannot be used, and why, in characters that print.
@@ -470,10 +498,7 @@ func unusable(path string, err error) error {
 	if errors.As(err, &at) {
 		err = at.Err
 	}
-	if found, missing := os.Stat(path); missing == nil && found.IsDir() {
-		err = errors.New("it is a folder") // SQLite has no word for it
-	}
-	return problem("cannot use the state file %s: %s", domain.Visible(path), domain.Visible(err.Error()))
+	return problem("cannot use the state file %s: %s", domain.Visible(path), domain.Visible(sqlite.Reason(err)))
 }
 
 // What a state store is marked with once a tracker server, or the demo, has used it.
@@ -639,14 +664,13 @@ func (a *App) pushSettings() (*ciba.Settings, error) {
 	return &made, nil
 }
 
-// unportedServer refuses the server's settings for parts that are not ported yet.
+// unportedServer refuses the settings for parts of the Python server that this one does not have.
 func (a *App) unportedServer() error {
 	if domain.Strip(a.Getenv("TICKET_MCP_CEDAR_POLICIES")) != "" {
-		return problem("TICKET_MCP_CEDAR_POLICIES is set, and the Go server does not have it yet: use the Python server")
+		return problem("TICKET_MCP_CEDAR_POLICIES is set, and the Go server has no Cedar policies: the scope file alone decides")
 	}
 	if engine := a.Getenv("TICKET_MCP_POLICY_ENGINE"); engine != "" && engine != "scopes" {
-		return problem("the Go server has only the scopes policy engine yet: use the Python server for " +
-			"TICKET_MCP_POLICY_ENGINE")
+		return problem("TICKET_MCP_POLICY_ENGINE is set, and the Go server has only the scopes engine")
 	}
 	return nil
 }
@@ -1112,7 +1136,7 @@ func (a *App) turn(change func(state stateStore, operator string) (string, error
 	a.noteUnserved()
 	if missing {
 		path, _ := a.statePath()
-		fmt.Fprintf(a.Stderr, "note: there was no state file %s, so it was made; if a server is running, it uses another one\n",
+		fmt.Fprintf(a.Stderr, "note: there was no state in the file %s before; if a server is running, it uses another one\n",
 			domain.Visible(path))
 	}
 	return nil

@@ -15,7 +15,7 @@ import pytest
 from conftest import World, call, client_for, run
 
 from ticketmcp.cli import main
-from ticketmcp.operator import ApprovalError, approve, set_mode
+from ticketmcp.operator import ApprovalError, approve, set_auto_approval, set_mode
 from ticketmcp.server import build_server
 from ticketmcp.service import Denied, TicketService
 
@@ -129,6 +129,16 @@ def test_only_known_modes_can_be_set(world: World) -> None:
     with pytest.raises(ApprovalError, match="normal, read-only, paused"):
         set_mode(world.state, "off", "operator", world.clock)
     assert world.state.audit_entries() == []
+
+
+def test_what_a_switch_replaced_is_logged_visibly(world: World) -> None:
+    world.state.set_setting("mode", "a\x1b[2J")
+    world.state.set_setting("auto_approve", "b\x1b[2J")
+    set_mode(world.state, "read-only", "dana", world.clock)
+    set_auto_approval(world.state, True, "dana", world.clock)
+    first, second = world.state.audit_entries()
+    assert first.detail == r"a\x1b[2J -> read-only"
+    assert second.detail == r"b\x1b[2J -> on"
 
 
 def test_a_mode_change_is_logged_with_who_and_what(world: World) -> None:

@@ -66,12 +66,13 @@ def test_a_switch_set_by_one_is_obeyed_and_shown_by_the_other(
         assert said[first] == said[second]
         assert "off -> on" in said[first][1]
         code, shown = pair.same("audit", "show")
-        entries = [line.split("auto-approve")[1] for line in shown.splitlines()]
+        entries = [line.split(maxsplit=2)[2] for line in shown.splitlines()]  # not seq and time
         assert (code, len(entries)) == (0, 6), shown
         assert entries[:3] == entries[3:], "the same entries, argument hashes too"
+        assert all(entry.split()[:3] == ["operator", "dana", "auto-approve"] for entry in entries)
         assert pair.same("audit", "verify")[0] == 0
 
-    with_pair(tmp_path, body, settings)
+    with_pair(tmp_path, body, settings | {"LOGNAME": "dana"})
 
 
 def _reviews(state: StateStore, rng: random.Random, now: float) -> None:
@@ -127,12 +128,14 @@ def test_both_run_the_same_demo(tmp_path: Path) -> None:
             out = re.sub(r"chg_[A-Za-z0-9_-]{16}", "chg_X", out)
             said[language] = code, re.sub(r"args [0-9a-f]{10}", "args x", out)
             pair.settings["TICKET_MCP_STATE"] = str(path)
-            assert pair.same("audit", "verify")[0] == 0
+            go, python = (pair.operate(reader, "audit", "verify") for reader in ("go", "python"))
+            note = "note: this is the demo's log, with made-up approvals in it\n"
+            assert go == (0, python[1] + (note if language == "go" else ""))
         assert said["go"] == said["python"]
         assert said["go"][1].count("REFUSED") == 5
         # The Go demo leaves a file alone that it did not make, and a server one it did.
         code, words = pair.operate("go", "demo", "--state", str(tmp_path / "python.sqlite"))
-        assert (code, "is not a file of the demo" in words) == (2, True), words
+        assert (code, "is not a file that this demo made" in words) == (2, True), words
         pair.settings["TICKET_MCP_STATE"] = str(tmp_path / "go.sqlite")
         code, words = pair.operate("go", "mode")
         assert (code, "this state store is the demo's" in words) == (2, True), words
