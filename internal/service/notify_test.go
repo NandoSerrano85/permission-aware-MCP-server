@@ -1,7 +1,7 @@
 package service_test
 
-// Telling operators that a change awaits them (what the service does
-// with a notifier, whatever the notifier is).
+// Telling operators that a change awaits them (what the service does with a notifier,
+// whatever the notifier is).
 
 import (
 	"context"

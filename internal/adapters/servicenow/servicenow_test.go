@@ -1,8 +1,9 @@
 package servicenow_test
 
-// The ServiceNow adapter against a stand-in transport. The cases of recorded/vectors.json are
-// what the Python server's adapter sends and reads: this one must do the same. The rest are
-// what a list of requests cannot hold. None of it shows that a live instance accepts these requests.
+// The ServiceNow adapter against a stand-in transport. The cases of recorded/vectors.json
+// are what the Python server's adapter sends and reads: this one must do the same. The
+// rest are what a list of requests cannot hold. None of it shows that a live instance
+// accepts these requests.
 
 import (
 	"context"

@@ -1,8 +1,8 @@
 package adapters_test
 
-// Every state store keeps the same promises: SQLite, and PostgreSQL when a test database is
-// given in TICKET_MCP_TEST_POSTGRES_URL.
-// Each PostgreSQL test runs in a schema of its own, created and dropped around it.
+// Every state store keeps the same promises: SQLite, and PostgreSQL when a test database
+// is given in TICKET_MCP_TEST_POSTGRES_URL. Each PostgreSQL test runs in a schema of its
+// own, created and dropped around it.
 
 import (
 	"context"

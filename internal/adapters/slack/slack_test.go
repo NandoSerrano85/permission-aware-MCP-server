@@ -1,8 +1,8 @@
 package slack_test
 
-// The Slack channel's message, signature and client. What the Python server cut, posted and
-// took for Slack's is replayed
-// from recorded/vectors.json; what a replay cannot show has tests of its own below.
+// The Slack channel's message, signature and client. What the Python server cut, posted
+// and took for Slack's is replayed from recorded/vectors.json; what a replay cannot show
+// has tests of its own below.
 
 import (
 	"bytes"

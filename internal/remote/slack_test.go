@@ -1,8 +1,9 @@
 package remote_test
 
-// Approving in Slack. What the Python server's endpoint answered, and what it then sent to Slack, is replayed from
-// recorded/vectors.json; what a replay cannot show has tests of its own below. Slack is a
-// stand-in that records what it is sent: no test here reaches the network.
+// Approving in Slack. What the Python server's endpoint answered, and what it then sent to
+// Slack, is replayed from recorded/vectors.json; what a replay cannot show has tests of
+// its own below. Slack is a stand-in that records what it is sent: no test here reaches
+// the network.
 
 import (
 	"context"

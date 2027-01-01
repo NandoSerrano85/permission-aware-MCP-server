@@ -1,8 +1,8 @@
 package push
 
 // Approval by push. What the Python server pushed, how long it waited and what it recorded
-// is replayed from
-// recorded/vectors.json; what a replay cannot show has tests of its own below.
+// is replayed from recorded/vectors.json; what a replay cannot show has tests of its own
+// below.
 
 import (
 	"cmp"
