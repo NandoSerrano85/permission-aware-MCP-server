@@ -414,3 +414,15 @@ func TestAnArticleKeepsNothingOfAScriptHoweverItsTagIsWritten(t *testing.T) {
 		}
 	}
 }
+
+func TestATokenThatLastsLongerThanANumberHoldsIsNotKept(t *testing.T) {
+	system := &standin.System{Handle: func(standin.Sent) *standin.Answer {
+		answer := standin.OK(`{"access_token":"tok-1","expires_in":1` + strings.Repeat("0", 400) + `}`)
+		return &answer
+	}}
+	_, err := withClient(t, system).GetTicket(context.Background(), "1234")
+	refused(t, err, "ticketing system returned an unexpected response")
+	if count(system.Sent(), "/oauth/tokens") != len(system.Sent()) {
+		t.Error("the token was used")
+	}
+}

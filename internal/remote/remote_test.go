@@ -1317,3 +1317,50 @@ func TestWithAnAccountForEachPersonACallIsMadeAsWhoeverItsTokenIsFor(t *testing.
 	}
 	equal(t, stand.seen(), sent)
 }
+
+// A body of 2026-07-28 that this server could only read in part is not read at all. The
+// Python server took these, so no recording has them.
+func TestABodyThatCannotBeReadWholeIsRefusedAndLogged(t *testing.T) {
+	r := newRig(t, "")
+	const meta = `"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}`
+	deep := strings.Repeat("[", 250) + strings.Repeat("]", 250)
+	digits := strings.Repeat("9", 5000)
+	header := func(method string) map[string]string {
+		of := map[string]string{"Content-Type": "application/json", "Accept": "application/json, text/event-stream",
+			"Mcp-Protocol-Version": "2026-07-28", "Mcp-Method": method, "Authorization": "Bearer " + token(alice, readWrite)}
+		if method == "tools/call" {
+			of["Mcp-Name"] = "get_ticket"
+		}
+		return of
+	}
+	call := func(arguments string) string {
+		return `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"get_ticket","arguments":{` + arguments + `},` + meta + `}}`
+	}
+	if got := r.send("POST", "/mcp", call(`"number":"INC0010001"`), header("tools/call")); got.status != 200 {
+		t.Fatal("the same request with nothing wrong:", got)
+	}
+	logged := len(r.audit())
+	for name, arguments := range map[string]string{
+		"half a pair":              `"number":"\ud800"`,
+		"half a pair in a name":    `"number":"INC0010001","\udc00":1`,
+		"the halves the other way": `"number":"\udc00\ud800"`,
+		"nested too deep":          `"number":"x","x":` + deep,
+		"a fraction too long":      `"number":` + digits + `.5`,
+		"an exponent too long":     `"number":` + digits + `e1`,
+	} {
+		got := r.send("POST", "/mcp", call(arguments), header("tools/call"))
+		if got.status != 400 || !strings.Contains(got.body, `"code":-32700`) {
+			t.Errorf("%s: %d %.200s", name, got.status, got.body)
+		}
+		if logged++; len(r.audit()) != logged {
+			t.Fatalf("%s: %d entries, want %d", name, len(r.audit()), logged)
+		}
+		if detail := r.last("alice", "get_ticket", "denied"); detail != "refused before reaching a tool: Parse error" {
+			t.Errorf("%s: %s", name, detail)
+		}
+	}
+	ping := `{"jsonrpc":"2.0","id":1,"method":"ping","params":{"x":"\ud800",` + meta + `}}`
+	if got := r.send("POST", "/mcp", ping, header("ping")); got.status != 400 || !strings.Contains(got.body, `"code":-32700`) || len(r.audit()) != logged {
+		t.Errorf("a ping: %d %.200s, %d entries", got.status, got.body, len(r.audit()))
+	}
+}

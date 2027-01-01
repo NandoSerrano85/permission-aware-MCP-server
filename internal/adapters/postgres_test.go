@@ -28,7 +28,8 @@ import (
 
 // A database that has run a script does not run it again, so an edit would make new databases
 // differ from old ones. These were all released, by the Python server too. To change the
-// schema, add a script, and here its checksum.
+// schema, add a script, and here its checksum. roles.sql is left out: it says what the server's
+// role may do now, runs again with each migration, and TestTheServerRoleHasOnlyItsGrants tries it.
 func TestAMigrationIsNeverEdited(t *testing.T) {
 	released := map[string]string{
 		"001_initial.sql":         "8617166471ac5dd13792c00956d03901022b97eaebc6a6c4b7cc42ba3e2f6933",

@@ -1051,3 +1051,25 @@ func TestTheSigningKeyMustBePrivateRSAAndLongEnough(t *testing.T) {
 		})
 	}
 }
+
+func TestOddFieldsAreReadAsNothingOrRefused(t *testing.T) {
+	with := func(field string) *servicenow.Backend {
+		return shared(t, &instance{answers: []answer{ok(`{"result":[` + row[:len(row)-1] + `,` + field + `}]}`)}})
+	}
+	// What Python takes for false is shown as nothing, and not as "False" or "0".
+	for _, shown := range []string{`null`, `""`, `false`, `0`} {
+		found, err := with(`"priority":{"display_value":`+shown+`}`).GetTicket(context.Background(), "INC0010001")
+		if err != nil || found == nil || found.Priority != "" {
+			t.Errorf("%s: %+v %v", shown, found, err)
+		}
+	}
+	// Work notes that cannot be read do not pass for work notes without ours.
+	_, err := with(`"work_notes":["chg_1"]`).ReadBack(context.Background(), domain.Ticket{SysID: "abc123"}, "chg_1")
+	refused(t, err, "ticketing system returned an unexpected response")
+	// A change of nothing is an empty record.
+	stand := &instance{answers: []answer{ok(`{"result":` + row + `}`)}}
+	if _, err := shared(t, stand).UpdateTicket(context.Background(), domain.Ticket{SysID: "abc123"}, domain.Change{}); err != nil {
+		t.Fatal(err)
+	}
+	equal(t, stand.sent()[0].Body, "{}")
+}

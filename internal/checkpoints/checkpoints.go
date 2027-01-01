@@ -8,7 +8,7 @@
 // for a signature.
 //
 // The signed bytes are the checkpoint's fields as canonical JSON (sorted keys, no spaces),
-// without the signature. The Python server makes and reads the same files.
+// without the signature. The Python server made the same files.
 package checkpoints
 
 import (

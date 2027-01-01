@@ -246,7 +246,7 @@ class ClaudeAgent:
                 import anthropic
             except ImportError as exc:  # pragma: no cover - depends on the environment
                 raise AgentTaskError(
-                    "the claude agent needs the anthropic package: pip install -e '.[agent]'"
+                    "the claude agent needs the anthropic package: pip install 'anthropic>=1'"
                 ) from exc
             client = anthropic.AsyncAnthropic()
         self._client = client

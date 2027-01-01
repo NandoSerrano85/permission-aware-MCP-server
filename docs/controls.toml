@@ -28,7 +28,7 @@ evidence = [
 [[control]]
 id = "C02"
 threat = "Over-broad access: the agent sees or changes more than its user may."
-control = "Default-deny scopes per user: tools, assignment groups, note and state permissions. Tools outside scope are not even listed."
+control = "Default-deny scopes per user: tools, assignment groups, note and state permissions, checked on every call and again at commit. Tools outside scope are not even listed."
 owasp_mcp = ["MCP02", "MCP07"]
 owasp_asi = ["ASI03"]
 cosai = ["T2", "T9"]
@@ -39,6 +39,7 @@ evidence = [
   "internal/mcpserver/server_test.go::TestAUserIsShownOnlyTheToolsInTheirScope",
   "internal/domain/vectors_test.go::TestScopeFitVectors",
   "internal/domain/scopes_test.go::TestNothingIsAllowedThatTheScopeFileDoesNotGrant",
+  "internal/service/vendor_test.go::TestScopeIsCheckedAgainAtTheCommit",
   "internal/domain/scopes_test.go::TestAScopeFileThatIsWrongIsRefusedAndSaysWhere",
 ]
 
@@ -562,6 +563,8 @@ evidence = [
   "internal/adapters/zendesk/zendesk_more_test.go::TestCredentialsAreOnlyEverSentToAZendeskHostOverTLS",
   "internal/cli/shared_test.go::TestWithJiraAChangeIsPreviewedApprovedWrittenAndReadBack",
   "internal/cli/shared_test.go::TestWithZendeskAChangeIsPreviewedApprovedWrittenAndReadBack",
+  "internal/service/vendor_test.go::TestANoteThatReachedTheCustomerIsReportedAndNotOfferedAgain",
+  "internal/service/vendor_test.go::TestTheSystemsOwnRulesAreAskedAtThePreview",
 ]
 
 [[control]]
@@ -580,6 +583,7 @@ evidence = [
   "internal/adapters/zendesk/zendesk_more_test.go::TestTheRequestForATokenFollowsNoRedirectEither",
   "internal/adapters/zendesk/zendesk_more_test.go::TestCallsRefusedAtTheSameTimeFetchOneNewToken",
   "internal/cli/shared_test.go::TestAtStartupASiteInPassingTroubleIsAskedAgain",
+  "internal/service/vendor_test.go::TestTheSystemsOwnRulesAreAskedAtThePreview",
   "internal/cli/realstack_test.go::TestNoFailureOfTheRealHTTPStackNamesTheSiteOrTheAccount",
 ]
 

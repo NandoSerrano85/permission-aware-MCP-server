@@ -146,3 +146,24 @@ func TestWhatCannotWorkIsRefusedInThePythonServersWords(t *testing.T) {
 		})
 	}
 }
+
+// The log that a Python server left reads here as it read there, and so does a change that
+// waits for approval.
+func TestWhatAPythonServerLeftIsShownAsItShowedIt(t *testing.T) {
+	left, path := recorded.StateFile(t)
+	for _, c := range []struct {
+		command []string
+		want    string
+	}{
+		{[]string{"audit", "show"}, strings.Join(left.Log, "\n")},
+		{[]string{"audit", "verify"}, left.Verify},
+		{[]string{"approve", left.Waiting}, strings.Join(left.Screen, "\n")}, // and nobody types yes
+	} {
+		app, out, said := tenantApp(map[string]string{"TICKET_MCP_STATE": path,
+			"TICKET_MCP_SCOPES": "../../config/scopes.toml", "LOGNAME": "operator"})
+		app.Clock = func() float64 { return left.Now }
+		if code := app.Run(c.command); code != exitOK || strings.TrimRight(out.String(), "\n") != strings.TrimRight(c.want, "\n") {
+			t.Errorf("%v: %d %s\n%s\nand not\n%s", c.command, code, said, out, c.want)
+		}
+	}
+}

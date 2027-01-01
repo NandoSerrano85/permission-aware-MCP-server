@@ -9,8 +9,7 @@
 // secret and fetch its own.
 //
 // It is built from Zendesk's API reference and tested against a stand-in transport, not a
-// live account, and sends what the Python server's adapter sends: recorded/vectors.json holds
-// the requests of both.
+// live account, and sends what the Python server's adapter sent, as recorded/vectors.json holds it.
 //
 // Credentials are passed in by the caller, which reads them from the environment. They are
 // in no log line, no error and nothing a value of this package prints as.

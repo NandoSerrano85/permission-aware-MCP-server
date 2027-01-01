@@ -60,8 +60,8 @@ func (c *recordedToken) signed(t *testing.T) string {
 	return text + "." + base64.RawURLEncoding.EncodeToString(must(rsa.SignPKCS1v15(nil, key, crypto.SHA256, sum[:])))
 }
 
-// Requests in each version of the protocol, well formed and not, with every header and token
-// that could be wrong. The answers are the Python server's, and so is what it logged.
+// Requests in each version of the protocol, well formed and not, with headers, tokens, bodies
+// and paths that are wrong in many ways; README.md there says which are left out. The answers are the Python server's, and so is what it logged.
 func TestEveryRequestIsAnsweredAsThePythonServerAnsweredIt(t *testing.T) {
 	type request struct {
 		Send    string

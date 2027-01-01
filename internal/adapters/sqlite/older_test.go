@@ -14,7 +14,10 @@ import (
 func TestAnOlderStateFileIsCarriedOn(t *testing.T) {
 	const noRisk = "ALTER TABLE pending DROP COLUMN risk; ALTER TABLE pending DROP COLUMN approvals_needed; "
 	const noOutcome = "ALTER TABLE pending DROP COLUMN outcome; "
-	for version, older := range []string{"DROP TABLE audit_head; " + noRisk + noOutcome, noRisk + noOutcome, noRisk} {
+	// The first version had changes and the log, and no more.
+	const noTables = "DROP TABLE settings; DROP TABLE cursors; DROP TABLE rate_windows; DROP TABLE holds; DROP TABLE approvals; DROP TABLE reviews; "
+	for version, older := range []string{
+		"DROP TABLE audit_head; " + noTables + noRisk + noOutcome, noTables + noRisk + noOutcome, "DROP TABLE reviews; " + noRisk} {
 		path := filepath.Join(t.TempDir(), "state.sqlite")
 		ok := func(err error) {
 			t.Helper()
@@ -74,7 +77,14 @@ func TestAnOlderStateFileIsCarriedOn(t *testing.T) {
 		ok(err)
 		var columns string
 		ok(db.QueryRow("SELECT group_concat(name) FROM pragma_table_info('pending')").Scan(&columns))
+		// It has what a new file has.
+		var tables int
+		ok(db.QueryRow("SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name IN " +
+			"('pending', 'approvals', 'audit', 'audit_head', 'settings', 'cursors', 'rate_windows', 'holds', 'reviews')").Scan(&tables))
 		ok(db.Close())
+		if tables != 9 {
+			t.Errorf("version %d has %d of 9 tables", version, tables)
+		}
 		for _, column := range []string{"outcome", "risk", "approvals_needed"} {
 			if !strings.Contains(columns, column) {
 				t.Errorf("version %d has no %s", version, column)

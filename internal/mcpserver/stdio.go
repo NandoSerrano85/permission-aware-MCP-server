@@ -241,8 +241,8 @@ func failure(id any, fault domain.Object) domain.Object {
 }
 
 // replaceInvalid puts one U+FFFD in place of each broken UTF-8 sequence, as Python's
-// decoder does. Go's would put one in place of each byte, and the two servers would then
-// count, keep and hash different text.
+// decoder does. Go's would put one in place of each byte, and the text would be counted, kept
+// and hashed otherwise than the Python server did.
 func replaceInvalid(line []byte) []byte {
 	if utf8.Valid(line) {
 		return line

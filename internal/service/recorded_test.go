@@ -4,7 +4,6 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
-	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -15,40 +14,10 @@ import (
 	"github.com/NandoSerrano85/permission-aware-MCP-server/internal/service"
 )
 
-// pythonState is a state file that a Python server left, and what that server said of it.
-type pythonState struct {
-	Now                        float64
-	Note                       string
-	Written, Approved, Waiting string
-	Token, Screen, Log         []string
-	Verify                     string
-	Version                    int `json:"user_version"`
-	SQL                        []string
-}
-
-func python(t *testing.T) (pythonState, string) {
-	t.Helper()
-	var left pythonState
-	recorded.Load(t, "state.json", &left)
-	path := filepath.Join(t.TempDir(), "state.sqlite")
-	db, err := sql.Open("sqlite", path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() { _ = db.Close() }()
-	db.SetMaxOpenConns(1) // the statements are one transaction
-	for _, statement := range append(left.SQL, fmt.Sprintf("PRAGMA user_version = %d", left.Version)) {
-		if _, err := db.Exec(statement); err != nil {
-			t.Fatalf("%s: %v", statement, err)
-		}
-	}
-	return left, path
-}
-
 // Whoever ran the Python server keeps what it stored: the log goes on as one chain, a change
 // that was approved can be written, and one that waits can be approved.
 func TestAStateFileOfThePythonServerIsCarriedOn(t *testing.T) {
-	left, path := python(t)
+	left, path := recorded.StateFile(t)
 	w := newWorld(t)
 	state, err := sqlite.Open(path)
 	if err != nil {
@@ -73,19 +42,28 @@ func TestAStateFileOfThePythonServerIsCarriedOn(t *testing.T) {
 		t.Errorf("the head is %s, and not as in %q", want, left.Verify)
 	}
 
+	if note := w.pending(left.Approved).Change.WorkNote; note == nil || *note != left.Note {
+		t.Errorf("the note that was approved is not %q", left.Note)
+	}
 	if result, err := w.commit(left.Approved, strings.Join(left.Token, "")); err != nil {
 		t.Errorf("the change that was approved: %v", err)
 	} else if text(t, result, "written") != "true" || text(t, result, "confirmed") != "true" {
 		t.Errorf("the change that was approved: %v", result)
 	}
-	if got := w.pending(left.Written); got.ChangeID != left.Written || got.User != "alice" {
-		t.Errorf("the change that was written: %+v", got)
+	// An agent that asks again about the change the Python server wrote gets its answer. Its
+	// token was not recorded, so it is given one that is known.
+	written, notes := w.pending(left.Written), len(w.fake.Notes(w.pending(left.Written).TicketNumber))
+	w.sql("UPDATE pending SET token_hash = ? WHERE change_id = ?", domain.HashToken("known", written.Fingerprint), left.Written)
+	if result, err := w.commit(left.Written, "known"); err != nil {
+		t.Errorf("the change that was written: %v", err)
+	} else if text(t, result, "repeat") != "true" || text(t, result, "written") != "true" || text(t, result, "confirmed") != "true" ||
+		text(t, result, "change_id") != left.Written || len(w.fake.Notes(written.TicketNumber)) != notes || w.last().Outcome != "repeated" {
+		t.Errorf("the change that was written: %s", domain.Result.Encode(result))
 	}
 
 	pending := w.pending(left.Waiting)
-	shown := strings.Split(service.Describe(pending, nil), "\n")
-	if want := left.Screen[:len(shown)]; !slices.Equal(shown, want) {
-		t.Errorf("the screen is\n%s\nand not\n%s", strings.Join(shown, "\n"), strings.Join(want, "\n"))
+	if pending.User != "alice" || pending.TokenHash != nil {
+		t.Errorf("the change that waits: %+v", pending)
 	}
 	token, err := service.Approve(context.Background(), state, left.Waiting, "bob", w.policy.Limits, w.clock)
 	if err != nil {
@@ -102,7 +80,7 @@ func TestAStateFileOfThePythonServerIsCarriedOn(t *testing.T) {
 
 // A new file has the tables of the Python server's, under the same version.
 func TestANewStateFileIsThePythonServers(t *testing.T) {
-	_, theirs := python(t)
+	_, theirs := recorded.StateFile(t)
 	w := newWorld(t)
 	schema := func(path string) []string {
 		db, err := sql.Open("sqlite", path)

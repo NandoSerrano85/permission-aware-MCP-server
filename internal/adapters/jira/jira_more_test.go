@@ -276,3 +276,12 @@ func TestTheNoteIsWrittenBeforeTheStateAndAnImpossibleStateWritesNothing(t *test
 		t.Fatalf("%d requests", len(sent))
 	}
 }
+
+func TestAPageTokenThatIsNotOneIsNotSentBack(t *testing.T) {
+	system := &standin.System{Answers: []standin.Answer{standin.OK(`{"issues":[` + issue + `],"nextPageToken":true}`)}}
+	_, err := backend(t, system, jira.Options{}).SearchTickets(context.Background(), "x", 5, []string{"ITS"}, 0)
+	refused(t, err, "ticketing system returned an unexpected response")
+	if sent := system.Sent(); len(sent) != 1 {
+		t.Errorf("%d requests", len(sent))
+	}
+}
