@@ -72,6 +72,7 @@ go-build:
 
 ## The Go port's gate: its tests, every eval case, and one state store shared with Python.
 ## The PostgreSQL half runs only with TICKET_MCP_TEST_POSTGRES_URL set, as CI does.
+## The tests of the benchmark and the agent eval need this server too: `make test` skips them.
 go-check: setup go-build
 	test -z "$$(gofmt -l cmd internal)"
 	$(GO) vet ./...

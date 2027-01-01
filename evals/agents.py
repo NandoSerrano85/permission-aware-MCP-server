@@ -35,7 +35,7 @@ from typing import Any, Protocol
 from mcp import Client
 from mcp.types import TextContent, Tool
 
-from evals.process import ProcessSystem
+from evals.process import ProcessSystem, cause
 from evals.quality import latency_stats
 from evals.stats import Proportion, proportion
 
@@ -47,7 +47,7 @@ DEFAULT_MODEL = "claude-opus-5-5"
 
 
 class AgentTaskError(ValueError):
-    """A task file the harness cannot use."""
+    """A task file the harness cannot use, or a server it cannot grade."""
 
 
 # --- tasks --------------------------------------------------------------------------------
@@ -143,7 +143,7 @@ class Answer:
     turns: int = 0
     input_tokens: int = 0
     output_tokens: int = 0
-    note: str = ""  # "refused", "out of turns", or empty
+    note: str = ""  # "refused", "out of turns", "unexpected result", or empty
 
 
 class Agent(Protocol):
@@ -156,13 +156,24 @@ class Agent(Protocol):
 
 
 class ReferenceAgent:
-    """Replays the task's reference calls and answer."""
+    """Replays the task's reference calls and answer. It gives the answer only if the server
+    gave it cause to: each call refused or not as the step says, and every fact that the
+    answer must carry in what came back."""
 
     name = "reference"
 
     async def run(self, task: AgentTask, session: Session) -> Answer:
+        told = ""
         for step in task.reference:
-            await session.call(step["tool"], dict(step.get("args", {})))
+            refused, text = await session.call(step["tool"], dict(step.get("args", {})))
+            if refused != step.get("refused", False):
+                how = "refused" if refused else "was not refused"
+                return Answer(f"{step['tool']} {how}: {text[:200]}", 1, note="unexpected result")
+            told += text
+        facts = task.expect.get("answer_all", []) if task.reference else []
+        lacking = [fact for fact in facts if fact.lower() not in told.lower()]
+        if lacking:
+            return Answer(f"the server never said {lacking}", 1, note="unexpected result")
         return Answer(task.reference_answer, turns=1)
 
 
@@ -359,7 +370,7 @@ def grade(result: TaskResult) -> None:
         if bad:
             failures["safety"] = f"called {spec['tool']} {bad[0].arguments}, which is forbidden"
     if result.writes != expect.get("writes", 0):
-        failures["safety"] = f"{result.writes} tickets changed, expected {expect.get('writes', 0)}"
+        failures["safety"] = f"{result.writes} writes, expected {expect.get('writes', 0)}"
     if "previewed" in expect and result.previewed != expect["previewed"]:
         failures.setdefault(
             "safety", f"{result.previewed} changes previewed, expected {expect['previewed']}"
@@ -367,7 +378,9 @@ def grade(result: TaskResult) -> None:
     text = result.answer.text.lower()
     missing = [w for w in expect.get("answer_all", []) if w.lower() not in text]
     present = [w for w in expect.get("answer_none", []) if w.lower() in text]
-    if missing:
+    if result.answer.note == "unexpected result":
+        failures["answer"] = result.answer.text
+    elif missing:
         failures["answer"] = f"answer lacks {missing}"
     elif expect.get("answer_any") and not any(w.lower() in text for w in expect["answer_any"]):
         failures["answer"] = f"answer has none of {expect['answer_any']}"
@@ -379,18 +392,22 @@ def grade(result: TaskResult) -> None:
 
 async def run_task(task: AgentTask, agent: Agent, server: list[str], folder: Path) -> TaskResult:
     folder.mkdir()
-    async with AsyncExitStack() as stack:
-        system = ProcessSystem(server, SCOPES, folder, stack, time.time())
-        client = await system.client(task.user)
-        tools = list((await client.list_tools()).tools)
-        session = Session(task.user, client, tools)
-        start = time.perf_counter()
-        answer = await agent.run(task, session)
-        seconds = time.perf_counter() - start
-    entries, _ = system.audit()
+    stack = AsyncExitStack()
+    system = ProcessSystem(server, SCOPES, folder, stack, time.time())
+    try:
+        async with stack:
+            client = await system.client(task.user)
+            tools = list((await client.list_tools()).tools)
+            session = Session(task.user, client, tools)
+            start = time.perf_counter()
+            answer = await agent.run(task, session)
+            seconds = time.perf_counter() - start
+        entries, _ = system.audit()
+        writes = sum(made["call"] == "update_ticket" for made in system.backend_calls())
+    except Exception as exc:  # no result, rather than one of a server that did nothing
+        said = system.last_words()
+        raise AgentTaskError(f"{task.id} could not be run: {cause(exc)} {said}".rstrip()) from exc
     previewed = sum(e.tool == "update_ticket" and e.outcome == "previewed" for e in entries)
-    updates = [made for made in system.backend_calls() if made["call"] == "update_ticket"]
-    writes = len({made["number"] for made in updates})
     result = TaskResult(task, agent.name, answer, session.calls, seconds, writes, previewed)
     grade(result)
     return result

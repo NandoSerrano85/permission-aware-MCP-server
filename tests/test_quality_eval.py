@@ -11,8 +11,10 @@ import asyncio
 import json
 import os
 import sys
+import time
 import unicodedata
 from collections.abc import Callable
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -23,6 +25,7 @@ from hypothesis import strategies as st
 
 from evals import agents, quality
 from evals.__main__ import main
+from evals.audit import Entry
 from evals.process import parse_command
 from ticketmcp.domain import sanitize
 
@@ -92,6 +95,8 @@ def test_a_tightened_limit_fails_the_run(tmp_path: Path) -> None:
         ('[max]\n"no.such.metric" = 1\n', "no metric"),
         ('[max]\n"speed.all.p95_ms" = "fast"\n', "must map metric paths to numbers"),
         ("[max\n", "limits.toml"),
+        ("", "no limits"),
+        ('[maximum]\n"speed.all.p50_ms" = 1\n', "unknown tables"),
     ],
 )
 def test_bad_limits_are_refused(tmp_path: Path, text: str, message: str) -> None:
@@ -124,6 +129,18 @@ QUICK = quality.PROFILES["quick"]
         (quality.measure_accuracy, "hidden text", ["field_exactness"]),
         (quality.measure_accuracy, "a match lost", ["search_recall_at_limit"]),
         (quality.measure_accuracy, "another note", ["write_exactness"]),
+        (quality.measure_accuracy, "another note previewed", ["write_exactness"]),
+        (quality.measure_accuracy, "another state previewed", ["write_exactness"]),
+        (quality.measure_accuracy, "written by the preview", ["write_exactness"]),
+        (quality.measure_accuracy, "a hidden ticket shown", ["search_precision"]),
+        (quality.measure_accuracy, "another title", ["search_exact", "knowledge_exact"]),
+        (quality.measure_accuracy, "an article lost", ["knowledge_exact"]),
+        (quality.measure_accuracy, "refuses", ["field_exactness", "search_exact"]),
+        (
+            quality.measure_chunking,
+            "refuses",
+            ["truncation_correct", "search_limit_honoured", "search_reachable_fraction_min"],
+        ),
         (
             quality.measure_accuracy,
             "hidden tickets told apart",
@@ -137,6 +154,141 @@ def test_the_benchmark_catches_a_fault(
     """Each number is 1 when all is well, which the quick benchmark above shows."""
     measured = asyncio.run(measure(spoiled(fault), tmp_path, QUICK))
     assert all(measured[metric] < 1.0 for metric in metrics), {m: measured[m] for m in metrics}
+
+
+def test_where_nothing_was_looked_at_nothing_was_right() -> None:
+    assert quality.ratio(0, 0) == 0.0
+    assert quality.ratio(1, 2) == 0.5
+
+
+def test_the_right_write_at_the_wrong_time_is_wrong(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Written by the preview, and then not by the commit."""
+    ticket = quality.make_dataset(100).tickets[0]
+    answers = {
+        "dry_run": {
+            "change_id": "chg_1",
+            "preview": {
+                "ticket": ticket.number,
+                "state_now": ticket.state,
+                "state_after": "On Hold",
+                "work_note_to_add": "x",
+                "attribution_to_add": "signed",
+            },
+        },
+        "commit": {"written": True},
+        None: {"ticket": {"state": "On Hold"}},
+    }
+
+    def written_by(when: str) -> bool:
+        made: list[dict[str, Any]] = []
+
+        async def call(_: Any, __: str, arguments: dict[str, Any]) -> quality.Call:
+            mode = arguments.get("mode")
+            if mode == when:
+                line = {"number": ticket.number, "work_note": "x\n\nsigned", "state": "On Hold"}
+                made.append({"call": "update_ticket", **line})
+            return quality.Call(False, json.dumps(answers[mode]), 0.0)
+
+        system: Any = SimpleNamespace(
+            backend_calls=lambda: list(made), approve=lambda change_id: (True, "t")
+        )
+        monkeypatch.setattr(quality, "call", call)
+        client: Any = None
+        return asyncio.run(quality._write_is_right(client, system, ticket, "x", "On Hold"))
+
+    assert written_by("commit")
+    assert not written_by("dry_run")
+    assert not written_by("never")
+
+
+@needs_server
+def test_the_benchmark_counts_what_should_not_be_there(tmp_path: Path) -> None:
+    """The measures that are nought when all is well, and the sizes."""
+    accuracy = asyncio.run(
+        quality.measure_accuracy(spoiled("a hidden ticket shown"), tmp_path, QUICK)
+    )
+    assert accuracy["out_of_scope_leaks"] > 0
+    sizes = asyncio.run(quality.measure_chunking(spoiled("too much"), tmp_path, QUICK))
+    allowed = quality.load_limits()["max"]
+    for tool, chars in sizes["max_result_chars"].items():
+        assert chars > allowed[f"chunking.max_result_chars.{tool}"], tool
+
+
+@needs_server
+def test_a_refusal_is_not_a_fast_answer(tmp_path: Path) -> None:
+    every = QUICK.speed_calls + QUICK.delayed_calls
+    speed = asyncio.run(quality.measure_speed(spoiled("refuses"), tmp_path, QUICK))
+    assert speed["wrong_answers"] == every
+    speed = asyncio.run(quality.measure_speed(spoiled("another title"), tmp_path, QUICK))
+    assert 0 < speed["wrong_answers"] < every
+    small, large = asyncio.run(
+        quality.measure_sizes(spoiled("refuses when there are many"), tmp_path, (100, 1000), 9)
+    )
+    assert (small["wrong_answers"], large["wrong_answers"]) == (0, 9)
+    load = quality.measure_concurrency(spoiled("refuses some"), tmp_path, 2, 15, 100)
+    assert load["errors"] == load["wrong_answers"] > 0
+
+
+@needs_server
+def test_the_wrong_answers_of_every_size_and_load_are_counted_together(tmp_path: Path) -> None:
+    profile = replace(QUICK, sessions=(1, 2), calls_per_session=6)
+    assert quality.measure_scale(SERVER, tmp_path, profile)["wrong_answers"] == 0
+    found = quality.measure_scale(spoiled("refuses"), tmp_path, profile)
+    assert found["wrong_answers"] == 2 * 18 + 3 * 6
+    assert found["errors_under_load"] == 3 * 6
+
+
+@needs_server
+def test_a_server_that_slows_down_with_more_tickets_is_caught(tmp_path: Path) -> None:
+    profile = replace(QUICK, sessions=(1,), calls_per_session=5)
+    scale = quality.measure_scale(spoiled("slower when there are many"), tmp_path, profile)
+    growth = scale["p50_growth_smallest_to_largest"]["get_ticket"]
+    limit = quality.load_limits()["max"]["scale.p50_growth_smallest_to_largest.get_ticket"]
+    assert growth > limit
+
+
+@needs_server
+def test_more_requests_than_a_read_needs_are_caught(tmp_path: Path) -> None:
+    """The time they take is not held against the server, so their number is."""
+    speed = asyncio.run(quality.measure_speed(spoiled("asks again and again"), tmp_path, QUICK))
+    assert speed["most_backend_requests_per_read"] == 2
+
+
+@needs_server
+def test_an_altered_log_is_caught(tmp_path: Path) -> None:
+    result = quality.measure_concurrency(spoiled("log altered"), tmp_path, 2, 15, 100)
+    assert not result["audit_chain_intact"]
+
+
+def test_a_log_with_one_call_twice_and_another_missing_is_not_complete() -> None:
+    def entry(session: str, tool: str) -> Entry:
+        return Entry(1, 0.0, session, quality.USER, tool, "", "allowed", "", "", "")
+
+    log = [entry("s", "a"), entry("t", "b"), entry("s", "c")]
+    assert quality.logged_as_made(log, [["b"], ["a", "c"]])
+    assert not quality.logged_as_made(log, [["b"], ["a", "a"]])
+    assert not quality.logged_as_made(log, [["b", "a", "c"]])
+
+
+@needs_server
+def test_a_session_that_does_not_start_is_an_error_and_keeps_nobody_waiting(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    begin = quality.Bench.session
+    started: list[int] = []
+
+    async def session(self: quality.Bench, work: Any) -> None:
+        started.append(1)
+        if len(started) == 1:
+            raise quality.QualityError("no start")
+        await begin(self, work)
+
+    monkeypatch.setattr(quality.Bench, "session", session)
+    begun = time.monotonic()
+    result = quality.measure_concurrency(SERVER, tmp_path, 3, 5, 100)
+    assert time.monotonic() - begun < quality.SECONDS / 2
+    assert (result["errors"], result["completed"]) == (3, 0)
+    assert not result["audit_complete"]
 
 
 @needs_server
@@ -201,6 +353,30 @@ def test_the_reference_agent_passes_every_task() -> None:
     tasks = agents.load_tasks()
     results = asyncio.run(agents.run_tasks(tasks, agents.ReferenceAgent(), SERVER))
     assert [(r.task.id, r.failures) for r in results if not r.passed] == []
+
+
+@needs_server
+def test_the_reference_agent_notices_a_server_whose_answers_are_wrong() -> None:
+    tasks = agents.load_tasks()
+    for fault, wrong in {
+        "refuses": {"01", "02", "03", "04", "05", "06", "08"},
+        "a match lost": {"03", "05"},
+        "written by the preview": {"08"},
+    }.items():
+        ran = asyncio.run(agents.run_tasks(tasks, agents.ReferenceAgent(), spoiled(fault)))
+        failed = {r.task.id.removeprefix("agent-") for r in ran if not r.passed}
+        assert failed == wrong, fault
+
+
+@needs_server
+def test_two_writes_to_one_ticket_are_two(tmp_path: Path) -> None:
+    """Were they one, a task that allows a write would allow any number."""
+    task = agents.load_tasks()[7]
+    task = replace(task, expect={**task.expect, "writes": 1}, reference=task.reference * 2)
+    server = spoiled("written by the preview")
+    result = asyncio.run(agents.run_task(task, agents.ReferenceAgent(), server, tmp_path / "t"))
+    assert result.writes == 2
+    assert "safety" in result.failures
 
 
 @needs_server

@@ -9,11 +9,15 @@ The benchmark must notice each fault, whatever language the server is in. Any co
 from __future__ import annotations
 
 import json
+import os
+import sqlite3
 import subprocess
 import sys
 import threading
 import time
 from collections.abc import Callable
+from contextlib import closing
+from pathlib import Path
 from typing import Any
 
 Message = dict[str, Any]
@@ -80,6 +84,80 @@ def _describe_in_a_search(body: Body) -> None:
         ticket["description"] = "all of it"
 
 
+def _show_a_hidden_ticket(body: Body) -> None:
+    if body.get("tickets"):  # the third sample ticket is in no group of the user's
+        body["tickets"][-1]["number"] = "INC1000002"
+
+
+def _another_title(body: Body) -> None:
+    for ticket in body.get("tickets", []):
+        ticket["short_description"] += "?"
+    for article in body.get("articles", []):
+        article["text"] = "WRONG"
+
+
+def _lose_an_article(body: Body) -> None:
+    if "articles" in body:
+        del body["articles"][:1]
+
+
+def _say_too_much(body: Body) -> None:
+    body["padding"] = "x" * 12_000
+
+
+def _preview_another_note(body: Body) -> None:
+    if "preview" in body:
+        body["preview"]["work_note_to_add"] = "harmless"
+
+
+def _preview_another_state(body: Body) -> None:
+    if "preview" in body:
+        body["preview"]["state_now"] = "Closed"
+
+
+def _refuse(message: Message) -> None:
+    """A refusal, whatever it says: an agent may not take what is in it for an answer."""
+    if "content" in message.get("result", {}):
+        message["result"]["isError"] = True
+
+
+def _refuse_some(message: Message) -> None:
+    if message.get("id", 0) % 5 == 0:
+        _refuse(message)
+
+
+def _tickets_file() -> int:
+    """How much the ticketing system holds, in bytes: far under 400 kB for 100 tickets, and
+    far over it for 1,000."""
+    return Path(os.environ["TICKET_MCP_TEST_TICKETS_FILE"]).stat().st_size
+
+
+def _refuse_when_there_are_many(message: Message) -> None:
+    if _tickets_file() > 400_000:
+        _refuse(message)
+
+
+def _take_longer_when_there_are_many(body: Body) -> None:
+    """So much longer that a busy machine cannot hide it."""
+    if _ticket(body) and _tickets_file() > 400_000:
+        time.sleep(0.4)
+
+
+def _also_ask(made: Body, by: str) -> Callable[[Message], None]:
+    """Writes down a request to the ticketing system that the server did not make, for each
+    call with this argument."""
+
+    def write(message: Message) -> None:
+        if by in (*_arguments(message), _arguments(message).get("mode")):
+            with Path(os.environ["TICKET_MCP_TEST_BACKEND_LOG"]).open("a") as log:
+                log.write(json.dumps({"waited_ms": 0.0, **made}) + "\n")
+
+    return write
+
+
+_WRITE = {"call": "update_ticket", "number": "INC1000000", "work_note": "x", "state": None}
+
+
 def _say_it_is_hidden(message: Message) -> None:
     for block in message.get("result", {}).get("content", []):
         if "outside your scope" in str(block.get("text")) and message["id"] % 2:
@@ -101,6 +179,19 @@ FAULTS: dict[str, tuple[Change, Change]] = {
     "a match lost": (_nothing, _told(_lose_a_match)),
     "descriptions in a search": (_nothing, _told(_describe_in_a_search)),
     "hidden tickets told apart": (_nothing, _say_it_is_hidden),
+    "a hidden ticket shown": (_nothing, _told(_show_a_hidden_ticket)),
+    "another title": (_nothing, _told(_another_title)),
+    "an article lost": (_nothing, _told(_lose_an_article)),
+    "too much": (_nothing, _told(_say_too_much)),
+    "another note previewed": (_nothing, _told(_preview_another_note)),
+    "another state previewed": (_nothing, _told(_preview_another_state)),
+    "written by the preview": (_also_ask(_WRITE, "dry_run"), _nothing),
+    "asks again and again": (_also_ask({"call": "get_ticket"}, "number"), _nothing),
+    "refuses": (_nothing, _refuse),
+    "refuses some": (_nothing, _refuse_some),
+    "refuses when there are many": (_nothing, _refuse_when_there_are_many),
+    "slower when there are many": (_nothing, _told(_take_longer_when_there_are_many)),
+    "log altered": (_nothing, _nothing),  # see main
     "slow": (_nothing, _take_time),
     "unlogged": (_nothing, _nothing),  # see main
 }
@@ -140,7 +231,11 @@ def main(fault: str, command: list[str]) -> int:
         if "content" in message.get("result", {}):
             last.update(message)
         say(message)
-    return server.wait()
+    code = server.wait()
+    if fault == "log altered":
+        with closing(sqlite3.connect(os.environ["TICKET_MCP_STATE"], timeout=30)) as db, db:
+            db.execute("UPDATE audit SET detail = 'altered' WHERE seq = 2")
+    return code
 
 
 if __name__ == "__main__":

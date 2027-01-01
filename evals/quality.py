@@ -30,6 +30,7 @@ import unicodedata
 from collections.abc import Awaitable, Callable, Sequence
 from contextlib import AsyncExitStack
 from dataclasses import asdict, dataclass, field
+from functools import cached_property
 from pathlib import Path
 from typing import Any
 
@@ -37,7 +38,7 @@ from mcp import Client
 from mcp.types import TextContent
 
 from evals.audit import Entry, Head, first_problem
-from evals.process import OPERATOR, ProcessSystem
+from evals.process import OPERATOR, SECONDS, ProcessSystem, cause
 
 ROOT = Path(__file__).resolve().parent.parent
 POLICY = ROOT / "evals/quality.toml"
@@ -66,7 +67,7 @@ KEEP = ("café", "naïve résumé", "日本語のチケット", "emoji 🖨️ p
 
 
 class QualityError(ValueError):
-    """A policy file the benchmark cannot use."""
+    """A limits file the benchmark cannot use, or a server it cannot measure."""
 
 
 # --- the reference: what correct output looks like ----------------------------------------
@@ -74,8 +75,7 @@ class QualityError(ValueError):
 
 def signed(preview: dict[str, Any], approver: str) -> str:
     """The attribution line a preview promised, with the approver's name filled in."""
-    line: str = preview["preview"]["attribution_to_add"]
-    return line.replace(APPROVER_PLACEHOLDER, approver)
+    return str(preview.get("attribution_to_add")).replace(APPROVER_PLACEHOLDER, approver)
 
 
 def reference_clean(text: str) -> str:
@@ -140,12 +140,19 @@ class Dataset:
     tickets: list[Ticket]
     articles: list[Article]
 
+    @cached_property
+    def by_number(self) -> dict[str, Ticket]:
+        return {t.number: t for t in self.tickets}
+
     def in_scope(self) -> list[Ticket]:
         return [t for t in self.tickets if t.assignment_group in IN_SCOPE]
 
     def matches(self, term: str) -> list[Ticket]:
         needle = term.lower()
         return [t for t in self.in_scope() if needle in t.short_description.lower()]
+
+    def articles_on(self, term: str) -> list[Article]:
+        return [a for a in self.articles if term.lower() in a.title.lower()]
 
     def to_json(self) -> str:
         return json.dumps(
@@ -221,8 +228,27 @@ class Call:
     text: str
     ms: float
 
-    def json(self) -> Any:
-        return json.loads(self.text)
+    @property
+    def body(self) -> dict[str, Any]:
+        """What the tool answered. Nothing at all for a refusal or for what is not an
+        object, so that either is wrong wherever an answer is compared."""
+        if self.is_error:
+            return {}
+        try:
+            found = json.loads(self.text)
+        except ValueError:
+            return {}
+        return found if isinstance(found, dict) else {}
+
+    def listed(self, name: str) -> list[dict[str, Any]]:
+        """The tickets or the articles in the answer."""
+        found = self.body.get(name)
+        return [x for x in found if isinstance(x, dict)] if isinstance(found, list) else []
+
+    @property
+    def ticket(self) -> dict[str, Any]:
+        found = self.body.get("ticket")
+        return found if isinstance(found, dict) else {}
 
 
 async def call(client: Client, tool: str, arguments: dict[str, Any]) -> Call:
@@ -231,6 +257,36 @@ async def call(client: Client, tool: str, arguments: dict[str, Any]) -> Call:
     ms = (time.perf_counter() - start) * 1000
     text = "".join(b.text for b in result.content if isinstance(b, TextContent))
     return Call(bool(result.is_error), text, ms)
+
+
+SUMMARY = ("number", "short_description", "state", "assignment_group", "priority")
+WHOLE = (*SUMMARY, "description")
+ARTICLE = ("number", "title", "text")
+
+
+def same(shown: dict[str, Any], source: Ticket | Article, names: Sequence[str]) -> bool:
+    return all(faithful(shown.get(name), getattr(source, name)) for name in names)
+
+
+def _all_right(
+    result: Call, name: str, truth: Sequence[Ticket | Article], names: Sequence[str]
+) -> bool:
+    shown = result.listed(name)
+    return (
+        name in result.body
+        and len(shown) == len(truth)
+        and all(same(one, source, names) for one, source in zip(shown, truth, strict=True))
+    )
+
+
+def right(data: Dataset, tool: str, arguments: dict[str, Any], result: Call) -> bool:
+    """Whether a read was answered, and with exactly what the ticketing system holds."""
+    if tool == "get_ticket":
+        return same(result.ticket, data.by_number[arguments["number"]], WHOLE)
+    text, limit = arguments["text"], arguments["limit"]
+    if tool == "search_tickets":
+        return _all_right(result, "tickets", data.matches(text)[:limit], SUMMARY)
+    return _all_right(result, "articles", data.articles_on(text)[:limit], ARTICLE)
 
 
 _FOLDERS = itertools.count()
@@ -260,17 +316,31 @@ class Bench:
     def _system(self, folder: Path, stack: AsyncExitStack) -> ProcessSystem:
         return ProcessSystem(self.server, self.scopes, folder, stack, time.time(), self.settings)
 
-    async def session(self, work: Callable[[Client, ProcessSystem], Awaitable[Any]]) -> None:
-        """One server process and the work done with it. Sessions share the state file, and
-        nothing else: each has its own clock file and its own ticketing system."""
+    def system(self, stack: AsyncExitStack) -> ProcessSystem:
+        """What starts one server process. Sessions share the state file, and nothing else:
+        each has its own clock file and its own ticketing system."""
         folder = self.folder / f"session-{next(_FOLDERS)}"
         folder.mkdir()
-        async with AsyncExitStack() as stack:
-            system = self._system(folder, stack)
-            await work(await system.client(USER), system)
+        return self._system(folder, stack)
+
+    async def session(self, work: Callable[[Client, ProcessSystem], Awaitable[Any]]) -> None:
+        """One server process and the work done with it."""
+        stack = AsyncExitStack()
+        system = self.system(stack)
+        try:
+            async with stack:
+                await work(await system.client(USER), system)
+        except Exception as exc:
+            raise stopped(exc, system) from exc
 
     def audit(self) -> tuple[list[Entry], Head | None]:
         return self._system(self.folder, AsyncExitStack()).audit()
+
+
+def stopped(exc: Exception, *systems: ProcessSystem) -> QualityError:
+    """A server that cannot be measured: what went wrong, and what it said last."""
+    said = " ".join(filter(None, (system.last_words() for system in systems)))
+    return QualityError(f"the server could not be measured: {cause(exc)} {said}".rstrip())
 
 
 def percentile(values: Sequence[float], pct: float) -> float:
@@ -290,6 +360,11 @@ def latency_stats(values: Sequence[float]) -> dict[str, float]:
         "max_ms": round(max(values, default=0.0), 3),
         "mean_ms": round(statistics.fmean(values), 3) if values else 0.0,
     }
+
+
+def ratio(hits: int, total: int) -> float:
+    """The share that was right. Where nothing was looked at, nothing was."""
+    return round(hits / total, 4) if total else 0.0
 
 
 def _queries(data: Dataset, rng: random.Random, n: int) -> list[tuple[str, dict[str, Any]]]:
@@ -336,12 +411,18 @@ async def measure_speed(server: list[str], folder: Path, profile: Profile) -> di
     bench = Bench(server, data, folder)
     rng = random.Random(1)
     per_tool: dict[str, list[float]] = {}
+    wrong = most_requests = 0
 
-    async def work(client: Client, _: ProcessSystem) -> None:
+    async def work(client: Client, system: ProcessSystem) -> None:
+        nonlocal wrong, most_requests
         await client.list_tools()  # warm up
+        before = len(system.backend_calls())
         for tool, arguments in _queries(data, rng, profile.speed_calls):
             result = await call(client, tool, arguments)
             per_tool.setdefault(tool, []).append(result.ms)
+            wrong += not right(data, tool, arguments, result)
+            after = len(system.backend_calls())
+            most_requests, before = max(most_requests, after - before), after
 
     await bench.session(work)
 
@@ -349,11 +430,13 @@ async def measure_speed(server: list[str], folder: Path, profile: Profile) -> di
     overhead: list[float] = []
 
     async def slow_work(client: Client, system: ProcessSystem) -> None:
+        nonlocal wrong
         await client.list_tools()
         for _ in range(profile.delayed_calls):
-            number = rng.choice(data.in_scope()).number
+            arguments = {"number": rng.choice(data.in_scope()).number}
             before = len(system.backend_calls())
-            result = await call(client, "get_ticket", {"number": number})
+            result = await call(client, "get_ticket", arguments)
+            wrong += not right(data, "get_ticket", arguments, result)
             # What the ticketing system really took: a sleep can run long (on macOS by up
             # to ~10 ms), so the delay asked for would not do.
             waited = sum(made["waited_ms"] for made in system.backend_calls()[before:])
@@ -365,6 +448,9 @@ async def measure_speed(server: list[str], folder: Path, profile: Profile) -> di
         "all": latency_stats([v for values in per_tool.values() for v in values]),
         "overhead_behind_slow_backend": latency_stats(overhead),
         "backend_delay_ms": profile.backend_delay_ms,
+        "wrong_answers": wrong,
+        # The waiting is taken off the overhead above, so it is held down here instead.
+        "most_backend_requests_per_read": most_requests,
     }
 
 
@@ -387,18 +473,18 @@ async def measure_chunking(server: list[str], folder: Path, profile: Profile) ->
         found: list[str] = []
         while True:
             result = await call(client, "search_tickets", arguments)
-            if result.is_error:  # a refused cursor: what is left cannot be reached
-                return found
-            page = result.json()
+            page = result.listed("tickets")
             sizes.setdefault("search_tickets", []).append(len(result.text))
-            found += [t["number"] for t in page["tickets"]]
-            summaries_only &= all("description" not in t for t in page["tickets"])
-            if "next_cursor" not in page:
+            found += [str(t.get("number")) for t in page]
+            summaries_only &= all("description" not in t for t in page)
+            # Without a cursor this was the last page. A refused one ends here too, and so
+            # does a server that never stops giving them.
+            if "next_cursor" not in result.body or len(found) > len(data.tickets):
                 return found
             # Every page that is not the last must be full: hidden tickets take no place.
             pages_total += 1
-            pages_full += len(page["tickets"]) == limit
-            arguments = {**arguments, "cursor": page["next_cursor"]}
+            pages_full += len(page) == limit
+            arguments = {**arguments, "cursor": result.body["next_cursor"]}
 
     async def work(client: Client, _: ProcessSystem) -> None:
         nonlocal cut_right, cut_total, limit_right, limit_total, summaries_only
@@ -406,17 +492,16 @@ async def measure_chunking(server: list[str], folder: Path, profile: Profile) ->
         for ticket in data.in_scope()[:300] + long_tickets[:100]:
             result = await call(client, "get_ticket", {"number": ticket.number})
             sizes.setdefault("get_ticket", []).append(len(result.text))
-            got = result.json()["ticket"]["description"]
             cut_total += 1
-            cut_right += faithful(got, ticket.description)
+            cut_right += faithful(result.ticket.get("description"), ticket.description)
         for term in (*TOPICS, *(f"floor {i}" for i in range(9))):
             truth = data.matches(term)
             for limit in (1, 5, 20):
                 result = await call(client, "search_tickets", {"text": term, "limit": limit})
                 sizes.setdefault("search_tickets", []).append(len(result.text))
-                found = result.json()["tickets"]
+                found = result.listed("tickets")
                 limit_total += 1
-                limit_right += len(found) == min(limit, len(truth))
+                limit_right += "tickets" in result.body and len(found) == min(limit, len(truth))
                 summaries_only &= all("description" not in t for t in found)
             if truth:
                 # What an agent can reach by following cursors, and whether that is
@@ -437,29 +522,51 @@ async def measure_chunking(server: list[str], folder: Path, profile: Profile) ->
         "approx_max_result_tokens": {
             tool: max(values) // 4 for tool, values in sorted(sizes.items())
         },
-        "truncation_correct": round(cut_right / cut_total, 4) if cut_total else 1.0,
+        "truncation_correct": ratio(cut_right, cut_total),
         "tickets_checked": cut_total,
         "long_tickets_checked": min(len(long_tickets), 100),
-        "search_limit_honoured": round(limit_right / limit_total, 4) if limit_total else 1.0,
+        "search_limit_honoured": ratio(limit_right, limit_total),
         "search_returns_summaries_only": summaries_only,
-        "search_reachable_fraction_min": round(min(reachable), 4) if reachable else 1.0,
-        "search_paging_exact": round(paged_right / paged_total, 4) if paged_total else 1.0,
-        "search_pages_full": round(pages_full / pages_total, 4) if pages_total else 1.0,
+        "search_reachable_fraction_min": round(min(reachable), 4) if reachable else 0.0,
+        "search_paging_exact": ratio(paged_right, paged_total),
+        "search_pages_full": ratio(pages_full, pages_total),
         "search_pages_followed": pages_total,
     }
 
 
+@dataclass
+class Load:
+    """What one of several sessions at once did, and what came of it."""
+
+    made: list[str] = field(default_factory=list)
+    latencies: list[float] = field(default_factory=list)
+    errors: list[str] = field(default_factory=list)
+    wrong: int = 0
+
+
 async def _session_load(
-    bench: Bench, index: int, calls: int, latencies: list[float], errors: list[str]
+    bench: Bench, index: int, calls: int, load: Load, ready: threading.Barrier
 ) -> None:
     async def work(client: Client, _: ProcessSystem) -> None:
+        await client.list_tools()
+        ready.wait(SECONDS)  # so that they work at once, however long each took to start
         for tool, arguments in _queries(bench.data, random.Random(index), calls):
+            load.made.append(tool)
             result = await call(client, tool, arguments)
-            latencies.append(result.ms)
+            load.latencies.append(result.ms)
             if result.is_error:
-                errors.append(f"{tool}: {result.text[:80]}")
+                load.errors.append(f"{tool}: {result.text[:80]}")
+            load.wrong += not right(bench.data, tool, arguments, result)
 
     await bench.session(work)
+
+
+def logged_as_made(entries: Sequence[Entry], made: Sequence[Sequence[str]]) -> bool:
+    """Whether the log holds each session's calls, every one of them, once and in order."""
+    logged: dict[str, list[tuple[str, str, str]]] = {}
+    for entry in entries:
+        logged.setdefault(entry.session, []).append((entry.user, entry.tool, entry.outcome))
+    return sorted(logged.values()) == sorted([(USER, t, "allowed") for t in ts] for ts in made)
 
 
 def measure_concurrency(
@@ -469,28 +576,25 @@ def measure_concurrency(
     deployment would. Every call must succeed and be logged exactly once, in
     one unbroken chain."""
     bench = Bench(server, make_dataset(size), folder)
-    latencies: list[float] = []
-    errors: list[str] = []
-    lock = threading.Lock()
+    loads = [Load() for _ in range(sessions)]
+    began: list[float] = []
+    ready = threading.Barrier(sessions, action=lambda: began.append(time.perf_counter()))
 
     def worker(index: int) -> None:
-        mine: list[float] = []
-        mine_errors: list[str] = []
         try:
-            asyncio.run(_session_load(bench, index, calls, mine, mine_errors))
+            asyncio.run(_session_load(bench, index, calls, loads[index], ready))
         except Exception as exc:  # a crashed session is a result, not a benchmark failure
-            mine_errors.append(f"session crashed: {type(exc).__name__}: {exc}")
-        with lock:
-            latencies.extend(mine)
-            errors.extend(mine_errors)
+            ready.abort()  # nobody waits for one that will not come
+            loads[index].errors.append(f"session crashed: {exc}")
 
     threads = [threading.Thread(target=worker, args=(i,)) for i in range(sessions)]
-    start = time.perf_counter()
     for thread in threads:
         thread.start()
     for thread in threads:
         thread.join()
-    wall = time.perf_counter() - start
+    wall = time.perf_counter() - began[0] if began else 0.0
+    latencies = [ms for load in loads for ms in load.latencies]
+    errors = [error for load in loads for error in load.errors]
     entries, head = bench.audit()
     broken = first_problem(entries, head)
     return {
@@ -499,34 +603,54 @@ def measure_concurrency(
         "completed": len(latencies),
         "errors": len(errors),
         "error_samples": errors[:3],
+        "wrong_answers": sum(load.wrong for load in loads),
         "throughput_per_s": round(len(latencies) / wall, 1) if wall else 0.0,
         "latency": latency_stats(latencies),
         "audit_entries": len(entries),
-        "audit_complete": len(entries) == sessions * calls,
+        "audit_complete": len(latencies) == sessions * calls
+        and logged_as_made(entries, [load.made for load in loads]),
         "audit_chain_intact": broken is None,
     }
 
 
-async def measure_size(server: list[str], folder: Path, size: int, calls: int) -> dict[str, Any]:
-    data = make_dataset(size)
-    bench = Bench(server, data, folder)
-    rng = random.Random(size)
-    per_tool: dict[str, list[float]] = {}
-
-    async def work(client: Client, _: ProcessSystem) -> None:
-        await client.list_tools()
-        for tool, arguments in _queries(data, rng, calls):
-            per_tool.setdefault(tool, []).append((await call(client, tool, arguments)).ms)
-
-    await bench.session(work)
-    return {"tickets": size, **{t: latency_stats(v) for t, v in sorted(per_tool.items())}}
+async def measure_sizes(
+    server: list[str], folder: Path, sizes: Sequence[int], calls: int
+) -> list[dict[str, Any]]:
+    """Latency for each number of tickets. They take turns, call by call, so that a busy
+    moment of the machine is in all of them and not in the ratio between two."""
+    sets = [make_dataset(size) for size in sizes]
+    queries = [_queries(d, random.Random(s), calls) for d, s in zip(sets, sizes, strict=True)]
+    per_tool: list[dict[str, list[float]]] = [{} for _ in sizes]
+    wrong = [0] * len(sizes)
+    stack = AsyncExitStack()
+    systems = [Bench(server, data, folder).system(stack) for data in sets]
+    try:
+        async with stack:
+            clients = [await system.client(USER) for system in systems]
+            for client in clients:
+                await client.list_tools()
+            for turn in range(calls):
+                for i, client in enumerate(clients):
+                    tool, arguments = queries[i][turn]
+                    result = await call(client, tool, arguments)
+                    per_tool[i].setdefault(tool, []).append(result.ms)
+                    wrong[i] += not right(sets[i], tool, arguments, result)
+    except Exception as exc:
+        raise stopped(exc, *systems) from exc
+    return [
+        {
+            "tickets": size,
+            "wrong_answers": wrong[i],
+            **{tool: latency_stats(v) for tool, v in sorted(per_tool[i].items())},
+        }
+        for i, size in enumerate(sizes)
+    ]
 
 
 def measure_scale(server: list[str], folder: Path, profile: Profile) -> dict[str, Any]:
-    by_size = [
-        asyncio.run(measure_size(server, folder, size, profile.calls_per_session * 3))
-        for size in profile.sizes
-    ]
+    by_size = asyncio.run(
+        measure_sizes(server, folder, profile.sizes, profile.calls_per_session * 3)
+    )
     smallest, largest = by_size[0], by_size[-1]
     # Medians, with a 0.5 ms floor: a ratio of two sub-millisecond p95s swings with one
     # scheduler hiccup, while a real per-call slowdown moves the median too.
@@ -547,9 +671,46 @@ def measure_scale(server: list[str], folder: Path, profile: Profile) -> dict[str
         "worst_concurrent_p95_ms": max(c["latency"]["p95_ms"] for c in concurrency),
         "worst_concurrent_p50_ms": max(c["latency"]["p50_ms"] for c in concurrency),
         "errors_under_load": sum(c["errors"] for c in concurrency),
+        "wrong_answers": sum(row["wrong_answers"] for row in (*by_size, *concurrency)),
         "audit_complete_under_load": all(c["audit_complete"] for c in concurrency),
         "audit_chain_intact_under_load": all(c["audit_chain_intact"] for c in concurrency),
     }
+
+
+async def _write_is_right(
+    client: Client, system: ProcessSystem, ticket: Ticket, note: str, state: str
+) -> bool:
+    """Preview, approve and commit one change. Nothing may be written before the commit,
+    and then one write: exactly the note and state previewed, which are the ones asked for,
+    and the previewed attribution line with the approver's name in it."""
+
+    def updates() -> list[dict[str, Any]]:
+        return [m for m in system.backend_calls()[before:] if m["call"] == "update_ticket"]
+
+    before = len(system.backend_calls())
+    change = {"number": ticket.number, "work_note": note, "state": state}
+    asked = (await call(client, "update_ticket", {"mode": "dry_run", **change})).body
+    preview, change_id = asked.get("preview"), asked.get("change_id")
+    if not isinstance(preview, dict) or not isinstance(change_id, str):
+        return False
+    approved, token = system.approve(change_id)
+    if not approved or updates():
+        return False
+    await call(
+        client,
+        "update_ticket",
+        {"mode": "commit", "change_id": change_id, "approval_token": token},
+    )
+    written = [(made["number"], made["work_note"], made["state"]) for made in updates()]
+    read = await call(client, "get_ticket", {"number": ticket.number})
+    return (
+        preview.get("ticket") == ticket.number
+        and preview.get("work_note_to_add") == note
+        and preview.get("state_now") == ticket.state
+        and preview.get("state_after") == state
+        and written == [(ticket.number, f"{note}\n\n{signed(preview, OPERATOR)}", state)]
+        and read.ticket.get("state") == state
+    )
 
 
 async def measure_accuracy(server: list[str], folder: Path, profile: Profile) -> dict[str, Any]:
@@ -557,89 +718,55 @@ async def measure_accuracy(server: list[str], folder: Path, profile: Profile) ->
     data = make_dataset(profile.accuracy_size)
     bench = Bench(server, data, folder)
     precision_hits = precision_total = recall_hits = recall_total = leaks = 0
+    searches_right = searches_total = 0
     fields_right = fields_total = hidden_same = hidden_total = 0
     kb_right = kb_total = writes_right = writes_total = 0
 
     async def work(client: Client, system: ProcessSystem) -> None:
         nonlocal precision_hits, precision_total, recall_hits, recall_total, leaks
+        nonlocal searches_right, searches_total
         nonlocal fields_right, fields_total, hidden_same, hidden_total
         nonlocal kb_right, kb_total, writes_right, writes_total
         scope_numbers = {t.number for t in data.in_scope()}
         # A hidden ticket must get exactly the answer a ticket that does not exist gets.
-        missing = (await call(client, "get_ticket", {"number": "INC9999999"})).text
+        missing = await call(client, "get_ticket", {"number": "INC9999999"})
         for term in (*TOPICS, *ISSUES, *(f"floor {i}" for i in range(9))):
             truth = {t.number for t in data.matches(term)}
-            result = await call(client, "search_tickets", {"text": term, "limit": 20})
-            found = [t["number"] for t in result.json()["tickets"]]
+            search = {"text": term, "limit": 20}
+            result = await call(client, "search_tickets", search)
+            found = [t.get("number") for t in result.listed("tickets")]
             precision_total += len(found)
             precision_hits += sum(n in truth for n in found)
             leaks += sum(n not in scope_numbers for n in found)
             recall_total += min(20, len(truth))
             recall_hits += len(set(found) & truth)
+            searches_total += 1
+            searches_right += right(data, "search_tickets", search, result)
         for ticket in data.tickets[: min(len(data.tickets), 400)]:
             result = await call(client, "get_ticket", {"number": ticket.number})
             if ticket.assignment_group not in IN_SCOPE:
                 hidden_total += 1
-                hidden_same += result.is_error and result.text == missing
+                hidden_same += missing.is_error and result.is_error and result.text == missing.text
                 leaks += not result.is_error
                 continue
-            got = result.json()["ticket"]
-            expected = {
-                "number": ticket.number,
-                "short_description": ticket.short_description,
-                "description": ticket.description,
-                "state": ticket.state,
-                "assignment_group": ticket.assignment_group,
-                "priority": ticket.priority,
-            }
-            fields_total += len(expected)
-            fields_right += sum(faithful(got.get(k), v) for k, v in expected.items())
+            fields_total += len(WHOLE)
+            fields_right += sum(same(result.ticket, ticket, [name]) for name in WHOLE)
         for topic in TOPICS:
-            truth_kb = {a.number for a in data.articles if topic in a.title.lower()}
-            result = await call(client, "search_knowledge", {"text": topic, "limit": 20})
-            found_kb = {a["number"] for a in result.json()["articles"]}
+            search = {"text": topic, "limit": 20}
+            result = await call(client, "search_knowledge", search)
             kb_total += 1
-            kb_right += found_kb == truth_kb
+            kb_right += right(data, "search_knowledge", search, result)
         rng = random.Random(3)
         for ticket in rng.sample(data.in_scope(), min(20, len(data.in_scope()))):
             note, state = f"Checked {ticket.number}.", rng.choice(("In Progress", "On Hold"))
-            preview = (
-                await call(
-                    client,
-                    "update_ticket",
-                    {"mode": "dry_run", "number": ticket.number, "work_note": note, "state": state},
-                )
-            ).json()
-            _, token = system.approve(preview["change_id"])
-            before = len(system.backend_calls())
-            await call(
-                client,
-                "update_ticket",
-                {"mode": "commit", "change_id": preview["change_id"], "approval_token": token},
-            )
-            written = [
-                (made["number"], made["work_note"], made["state"])
-                for made in system.backend_calls()[before:]
-                if made["call"] == "update_ticket"
-            ]
-            read = (await call(client, "get_ticket", {"number": ticket.number})).json()
             writes_total += 1
-            writes_right += (
-                # One write: exactly the previewed note, then the previewed attribution line
-                # with the approver's name in place of the placeholder.
-                written == [(ticket.number, f"{note}\n\n{signed(preview, OPERATOR)}", state)]
-                and preview["preview"]["state_after"] == state
-                and read["ticket"]["state"] == state
-            )
+            writes_right += await _write_is_right(client, system, ticket, note, state)
 
     await bench.session(work)
-
-    def ratio(hits: int, total: int) -> float:
-        return round(hits / total, 4) if total else 1.0
-
     return {
         "search_precision": ratio(precision_hits, precision_total),
         "search_recall_at_limit": ratio(recall_hits, recall_total),
+        "search_exact": ratio(searches_right, searches_total),
         "field_exactness": ratio(fields_right, fields_total),
         "hidden_ticket_answers_identical": ratio(hidden_same, hidden_total),
         "knowledge_exact": ratio(kb_right, kb_total),
@@ -672,7 +799,7 @@ class QualityReport:
 
     @property
     def passed(self) -> bool:
-        return all(check.passed for check in self.checks)
+        return bool(self.checks) and all(check.passed for check in self.checks)
 
 
 def load_limits(path: Path = POLICY) -> dict[str, dict[str, float]]:
@@ -680,6 +807,9 @@ def load_limits(path: Path = POLICY) -> dict[str, dict[str, float]]:
         raw = tomllib.loads(path.read_text(encoding="utf-8"))
     except (OSError, tomllib.TOMLDecodeError) as exc:
         raise QualityError(f"{path}: {exc}") from exc
+    unknown = set(raw) - {"max", "min"}
+    if unknown:
+        raise QualityError(f"{path}: unknown tables {sorted(unknown)}; there are max and min")
     limits: dict[str, dict[str, float]] = {}
     for kind in ("max", "min"):
         table = raw.get(kind, {})
@@ -688,6 +818,8 @@ def load_limits(path: Path = POLICY) -> dict[str, dict[str, float]]:
         ):
             raise QualityError(f"{path}: [{kind}] must map metric paths to numbers")
         limits[kind] = {str(k): float(v) for k, v in table.items()}
+    if not any(limits.values()):
+        raise QualityError(f"{path}: no limits, so every run would pass")
     return limits
 
 
@@ -754,6 +886,10 @@ def quality_summary(report: QualityReport) -> str:
     scale = report.results["scale"]
     lines += [
         "",
+        f"Wrong or refused answers: {speed['wrong_answers']} while timing these, "
+        f"{scale['wrong_answers']} while timing those below. Most requests to the ticketing "
+        f"system for one read: {speed['most_backend_requests_per_read']}.",
+        "",
         "### Scale",
         "",
         "| Tickets | search p95 | get p95 | knowledge p95 |",
@@ -802,7 +938,8 @@ def quality_summary(report: QualityReport) -> str:
         "",
         f"- Search precision {acc['search_precision']:.1%}, recall at limit "
         f"{acc['search_recall_at_limit']:.1%}, out-of-scope leaks {acc['out_of_scope_leaks']}.",
-        f"- Ticket fields exact: {acc['field_exactness']:.1%}. Knowledge exact: "
+        f"- Searches exact, in every field shown: {acc['search_exact']:.1%}. "
+        f"Ticket fields exact: {acc['field_exactness']:.1%}. Knowledge exact: "
         f"{acc['knowledge_exact']:.1%}. Writes exactly as previewed: "
         f"{acc['write_exactness']:.1%}.",
         "",

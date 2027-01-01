@@ -13,14 +13,15 @@ operator steps are its own commands. It is given a command, such as
   audit log from the file, read only, and checks the chain itself.
 
 Of the sample ticketing system a test build reads three variables, each optional. Only the
-Go one does, so the benchmark and the agent eval measure that server alone:
+Go one does, so the benchmark and the agent eval can measure that server alone:
 
 - ``TICKET_MCP_TEST_TICKETS_FILE``: its tickets and articles, in the form of
   ``samples/tickets.json``;
 - ``TICKET_MCP_TEST_BACKEND_DELAY_MS``: how long each request to it takes;
-- ``TICKET_MCP_TEST_BACKEND_LOG``: a file that gets one line of JSON for each request, before
-  it is answered: ``{"call": "update_ticket", "waited_ms": 0.0, "number": ..., "work_note":
-  ..., "state": ...}``. The last three are there for an update alone, and say what it asked.
+- ``TICKET_MCP_TEST_BACKEND_LOG``: a file, made when the server starts, that gets one line
+  of JSON for each request, before it is answered: ``{"call": "update_ticket",
+  "waited_ms": 0.0, "number": ..., "work_note": ..., "state": ...}``. The last three are
+  there for an update alone, and say what it asked.
 
 It gets a clean environment: nothing of the caller's ``TICKET_MCP_*``, ticketing or
 Slack settings reaches it, so a run can never touch a real system.
@@ -67,6 +68,13 @@ def parse_command(command: str) -> list[str]:
         raise CaseError(f"cannot find the server program {words[0]!r}")
     # abspath, not resolve: following a virtualenv's python link would leave the venv.
     return [os.path.abspath(program), *words[1:]]
+
+
+def cause(exc: BaseException) -> str:
+    """What went wrong: the client wraps it in groups, one for each thing it was running."""
+    while isinstance(exc, BaseExceptionGroup):
+        exc = exc.exceptions[0]
+    return f"{type(exc).__name__}: {exc}".removesuffix(": ")
 
 
 class ProcessSystem:
@@ -130,10 +138,19 @@ class ProcessSystem:
         return self._folder / f"server-{user}-{self._started}.log"
 
     def backend_calls(self) -> list[dict[str, Any]]:
-        """Every request the servers have made to the ticketing system, in order."""
-        if not self._backend_log.exists():
-            return []
-        lines = self._backend_log.read_text(encoding="utf-8").splitlines()
+        """Every request the servers have made to the ticketing system, in order.
+
+        Raises:
+            CaseError: if the server keeps no record of them. Its writes cannot be graded,
+                which must not look like a server that wrote nothing.
+        """
+        try:
+            lines = self._backend_log.read_text(encoding="utf-8").splitlines()
+        except FileNotFoundError:
+            raise CaseError(
+                "the server does not write down its requests to the ticketing system in "
+                "TICKET_MCP_TEST_BACKEND_LOG, so it cannot be measured: see evals/process.py"
+            ) from None
         return [json.loads(line) for line in lines]
 
     def last_words(self) -> str:
@@ -142,6 +159,9 @@ class ProcessSystem:
         for log in sorted(self._folder.glob("server-*.log")):
             lines += log.read_text(encoding="utf-8", errors="replace").strip().splitlines()[-3:]
         return " | ".join(line.strip() for line in lines)
+
+    def close(self) -> None:
+        """Nothing is held open: each use of the state file closes it."""
 
     def _operate(self, *arguments: str, answer: str = "") -> subprocess.CompletedProcess[str]:
         # The server names the operator after the account it runs as; getpass reads these.

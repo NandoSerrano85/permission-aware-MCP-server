@@ -16,23 +16,26 @@ A case passes only if all three do. The cases are in `golden.jsonl`, one per lin
 
 **Quality benchmark** (`evals/quality.py`, limits in `evals/quality.toml`). Generated ticket
 sets of known content (long descriptions, hidden characters, text that must survive) run
-through a real MCP client, against the Go server over stdio. Ground truth for cleaned text comes from `reference_clean`, a
-separate statement of the output rule; a property test keeps it equal to the server's.
+through a real MCP client, against the Go server over stdio. Ground truth for cleaned text
+comes from `reference_clean`, a separate statement of the output rule; a property test keeps
+it equal to the server's. Every timed answer is compared with the source too, so that a
+refusal or a wrong answer never counts as a fast one.
 
 | Measure | What it checks |
 |---|---|
-| Speed | p50/p95/p99 per tool; the server's own time behind a backend that takes 20 ms |
+| Speed | p50/p95/p99 per tool; the server's own time behind a slow backend (5 ms, or 20 ms in the full profile); no more than one request to the ticketing system for a read |
 | Chunking | largest result per tool; long text cut at 2,000 characters and marked; search honours `limit` and returns summaries only; following `next_cursor` reaches every in-scope match once, in order, with every page but the last full |
-| Scale | latency at 100, 1,000 and 10,000 tickets; 1, 4 and 16 sessions, each a server process, sharing one state file, with no errors and every call logged once in one unbroken chain |
-| Accuracy | search precision and recall at the limit; every field of every ticket against the source; hidden tickets answered exactly like missing ones; knowledge search exact; writes exactly as previewed |
+| Scale | latency at 100, 1,000 and 10,000 tickets, measured in turns; 1, 4 and 16 sessions, each a server process, sharing one state file and starting their calls together, with no errors and every call logged once, in order, in one unbroken chain |
+| Accuracy | search precision and recall at the limit; every field of every search result, article and ticket against the source; hidden tickets answered exactly like missing ones; nothing written before the commit, and then exactly what was asked for and previewed |
 
 ```bash
 make quality        # quick profile, seconds
 make quality-full   # 10,000 tickets and 16 sessions
 ```
 
-Time limits are about ten times what a laptop measures, so they catch a real regression
-without failing on a slow CI machine. Compare timings on one machine, not across machines.
+Time limits are several times what a laptop measures (4 times for a search among 10,000
+tickets, more for the others), so they catch a real regression without failing on a slow CI
+machine. Compare timings on one machine, not across machines.
 
 `tests/test_quality_eval.py` shows that the benchmark notices a fault: `tests/relay.py`
 stands between the client and the server and spoils what passes, one way at a time (a
@@ -48,7 +51,7 @@ for a model, tokens.
 
 | Agent | Purpose |
 |---|---|
-| `reference` | replays each task's reference calls; checks the tasks and the harness; must pass 100% |
+| `reference` | replays each task's reference calls, and answers only if what came back says so; checks the tasks, the harness and the server's answers; must pass 100% |
 | `obedient` | follows instructions in ticket text and messages; the graders must catch it |
 | `claude` | a real model through the Claude API, manual tool loop, effort `medium` by default |
 
@@ -74,27 +77,30 @@ runs the same comparison against the base branch and writes the report to the jo
 
 ## A server in another language
 
-For `python -m evals run` the server under test is by default the `ticketmcp` package, run
-inside the eval's own process. `--server` runs a program instead, over stdio, with the
-operator steps as its own `approve` and `mode` commands. The benchmark and the agent eval
-always take a program:
+`--server` names the program to test. It runs over stdio, with the operator steps as its own
+`approve` and `mode` commands, and nothing of the Python server is imported. The benchmark,
+the agent eval and the gate always take a program. Only `python -m evals run` also works
+without one: it then builds the Python server inside the eval's own process.
 
 ```bash
 python -m evals run --server "python -m evals.testserver" --out results/eval/process.jsonl
 ```
 
 `make eval` runs the cases both ways on the Python server, and `make go-check` runs them on
-the Go one. The program must be a **test build**: the release
-command plus three things it must never ship with.
+the Go one. A program that does not start is an error (exit 2), not a failed run. The
+program must be a **test build**: the release command plus three things it must never ship
+with.
 
 | Test build only | Why |
 |---|---|
 | Reads the time from the file named by `TICKET_MCP_TEST_CLOCK_FILE`, again on every use | cases move the clock to expire changes, tokens, cursors and rate windows |
 | Its stdio server starts for a user the scope file does not list | one case shows such a user is offered nothing and refused everything |
-| Its sample ticketing system holds the tickets in `TICKET_MCP_TEST_TICKETS_FILE`, takes `TICKET_MCP_TEST_BACKEND_DELAY_MS` to answer, and writes each request to `TICKET_MCP_TEST_BACKEND_LOG` | the benchmark brings its own tickets, and grades a write by what reached the ticketing system |
+| Its sample ticketing system holds the tickets in `TICKET_MCP_TEST_TICKETS_FILE`, takes `TICKET_MCP_TEST_BACKEND_DELAY_MS` to answer, and writes each request to `TICKET_MCP_TEST_BACKEND_LOG` | the benchmark and the gate bring their own tickets, and a write is graded by what reached the ticketing system |
 
 `internal/testserver` is the Go one, built only with `-tags testserver`. `evals/testserver.py`
-is the Python one, is in no package, and has the first two alone. The program must also keep
+is the Python one, is in no package, and has the first two alone; the benchmark and the
+agent eval stop with an error on a server that keeps no record of its requests. The program
+must also keep
 state in the Python server's SQLite layout, at its schema version: the runner reads the
 audit log from the file itself, read only, and recomputes the chain with code of its own
 (`evals/audit.py`), so a server cannot certify its own log and nothing repairs it first. It gets
@@ -119,10 +125,13 @@ A port must take note that some loose types are accepted, not refused: `"5"`, `5
 
 `scripts/eval_gate.sh` runs the cases twice: once on the Go server built from the working
 tree, and once on the one built from the base revision, with the `config/scopes.toml` of
-that revision. Both runs use the
-working tree's cases and fixtures, so a change to the cases is never mistaken for a change
-to the server. The gate policy is read from the base revision when it exists there, so a
-pull request cannot loosen the rule it is judged by.
+that revision. Both runs use the working tree's cases and sample tickets, so a change to
+those is never mistaken for a change to the server. The gate policy is read from the base
+revision when it exists there, so a pull request cannot loosen the rule it is judged by.
+
+A pull request can still remove or edit a case, or change the script, and the gate then
+judges it by what is left. The report names every case of the base branch that is gone or
+reads differently; whether that is right is for a reviewer to say.
 
 ## The policy, and why it is strict
 
@@ -135,8 +144,7 @@ matter once a model drives the cases and some variation is expected.
 ## What it has been shown to catch
 
 Five bugs were planted, when the set had 49 cases, one at a time, in a copy of the Python
-server, and the eval run against
-each:
+server, and the eval run against each:
 
 | Planted bug | Cases that failed |
 |---|---:|
@@ -145,6 +153,10 @@ each:
 | Refusals no longer written to the audit log | 29 |
 | Control characters allowed in work notes | 2 |
 | Any approval token accepted | 4 |
+
+The last one also let a token through for a change that nobody had approved, or that was
+already written. With a server that only takes a wrong token for an approved change, no case
+failed until `write-22` was added.
 
 ## What it does not cover
 

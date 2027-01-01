@@ -6,9 +6,10 @@
 #
 # Adapted from the eval-gate project. The candidate is the server in the working tree.
 # The baseline is the server built from <base-ref>, with the scope file there, run over the
-# SAME cases (the working tree's), so a change to the cases and a change to the server are
-# never confused. The gate policy is read from <base-ref> when it exists there, so a pull
-# request cannot loosen the threshold it is judged by.
+# SAME cases and sample tickets (the working tree's), so a change to those and a change to
+# the server are never confused. The gate policy is read from <base-ref> when it exists
+# there, so a pull request cannot loosen the threshold it is judged by. It can still remove
+# or edit a case, or this script: the report names such cases, and a reviewer must look.
 #
 # Exit code: 0 passed, 1 blocked, 2 error. The report is written to $EVAL_OUT/report.md.
 set -euo pipefail
@@ -19,6 +20,8 @@ go="${GO:-go}"
 out="${EVAL_OUT:-results/eval}"
 mkdir -p "$out"
 out="$(cd "$out" && pwd)"
+# A run that stops early must not leave the last one's verdict behind.
+rm -f "$out"/{candidate,baseline}.{jsonl,md} "$out/report.md" "$out"/base_{policy.toml,cases.jsonl}
 
 # Git fails here on a revision it does not know: without this, a mistyped one would pass for
 # one without a server, and the gate would compare with nothing.
@@ -50,6 +53,11 @@ fi
 if git cat-file -e "$base:evals/policy.toml" 2>/dev/null; then
   git show "$base:evals/policy.toml" >"$out/base_policy.toml"
   gate_args+=(--policy "$out/base_policy.toml")
+fi
+
+if git cat-file -e "$base:evals/golden.jsonl" 2>/dev/null; then
+  git show "$base:evals/golden.jsonl" >"$out/base_cases.jsonl"
+  gate_args+=(--base-cases "$out/base_cases.jsonl")
 fi
 
 "$python" -m evals gate "${gate_args[@]}"

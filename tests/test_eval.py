@@ -22,7 +22,6 @@ from evals.gate import GateError, GatePolicy, compare_paired, decide, load_polic
 from evals.report import gate_report, run_summary
 from evals.runner import run_case, run_cases
 from evals.stats import mcnemar_exact, wilson_interval
-from ticketmcp.cli import load_policy as load_scopes
 
 ROOT = Path(__file__).resolve().parent.parent
 GOLDEN = ROOT / "evals/golden.jsonl"
@@ -137,7 +136,7 @@ def test_results_round_trip(tmp_path: Path) -> None:
 
 
 def _run_one(raw: dict[str, object]) -> CaseResult:
-    return asyncio.run(run_case(parse_case(raw), load_scopes(SCOPES)))
+    return asyncio.run(run_case(parse_case(raw), SCOPES))
 
 
 def test_each_grader_fails_on_a_wrong_label() -> None:

@@ -17,6 +17,7 @@ concurrency:
 jobs:
   gate:
     runs-on: ubuntu-latest
+    timeout-minutes: 15 # a server that hangs takes a minute over each call
     env:
       BASE_SHA: ${{ github.event.pull_request.base.sha }}
     steps:
@@ -63,6 +64,7 @@ jobs:
 
   quality:
     runs-on: ubuntu-latest
+    timeout-minutes: 15 # a server that hangs takes a minute over each call
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-go@v7

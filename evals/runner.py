@@ -4,18 +4,15 @@ Every case gets a fresh state file, a fresh copy of the synthetic tickets and a 
 that only moves when a step says so. Each user in a case gets their own server and
 client, as they would in a real deployment, sharing one state file.
 
-The server is run one of two ways. By default it is built inside this process from the
-``ticketmcp`` package Python imports. Given a command, it is run as separate programs
-(``process.py``), which is how a server in another language is tested.
+The server is run one of two ways. Given a command, it is run as separate programs
+(``process.py``), whatever language it is in. Without one, the Python server is built
+inside this process (``inprocess.py``).
 
 Three code graders look at a case:
 
 - ``outcome``: every call succeeded or was refused as labelled;
 - ``content``: what came back did or did not contain the labelled text;
 - ``audit``: the audit log holds exactly the labelled entries and its chain verifies.
-
-The gate script points the import at the base branch's source to get a baseline over
-the same cases.
 """
 
 from __future__ import annotations
@@ -27,43 +24,22 @@ import tempfile
 from collections import Counter
 from collections.abc import Sequence
 from contextlib import AsyncExitStack
-from dataclasses import astuple, dataclass, field
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Protocol
 
 from mcp import Client
 from mcp.types import TextContent
 
-import ticketmcp
 from evals.audit import Entry, Head, first_problem
-from evals.cases import GRADERS, Case, CaseResult
-from evals.process import ProcessSystem, parse_command
-from ticketmcp.adapters.fake_backend import FakeBackend
-from ticketmcp.adapters.state_sqlite import SqliteState
-from ticketmcp.cli import load_policy
-from ticketmcp.domain.scopes import ScopePolicy
-from ticketmcp.operator import ApprovalError, approve, describe
-from ticketmcp.server import build_server
-from ticketmcp.service import TicketService
+from evals.cases import GRADERS, Case, CaseError, CaseResult
+from evals.process import ProcessSystem, cause, parse_command
 
 ROOT = Path(__file__).resolve().parent.parent
-FIXTURES = ROOT / "src/ticketmcp/samples/tickets.json"
+FIXTURES = ROOT / "internal/samples/tickets.json"
 START_TIME = 1_000_000.0
 _HINTS = ("read_only_hint", "destructive_hint", "idempotent_hint", "open_world_hint")
 _SAVED = re.compile(r"\$(\w+)")
-
-
-def system_under_test() -> str:
-    """Where the ``ticketmcp`` package being evaluated was imported from."""
-    return str(Path(ticketmcp.__file__).resolve().parent)
-
-
-class _Clock:
-    def __init__(self) -> None:
-        self.now = START_TIME
-
-    def __call__(self) -> float:
-        return self.now
 
 
 class System(Protocol):
@@ -90,64 +66,8 @@ class System(Protocol):
     def last_words(self) -> str:
         """What a crashed server said, if that can be known."""
 
-
-class _InProcess:
-    """The imported ``ticketmcp`` package, one service per user over shared fakes."""
-
-    def __init__(
-        self, policy: ScopePolicy, fixtures: Path, folder: Path, stack: AsyncExitStack
-    ) -> None:
-        self._policy = policy
-        self._state = SqliteState(folder / "state.sqlite")
-        self._backend = FakeBackend.from_file(fixtures)
-        self._clock = _Clock()
-        self._stack = stack
-
-    async def client(self, user: str) -> Client:
-        service = TicketService(
-            self._backend,
-            self._policy,
-            self._state,
-            user,
-            self._clock,
-            session=f"eval-{user}",
-        )
-        return await self._stack.enter_async_context(Client(build_server(service)))
-
-    def approve(self, change_id: str) -> tuple[bool, str]:
-        try:
-            token = approve(self._state, change_id, "operator", self._policy.limits, self._clock)
-        except ApprovalError as exc:
-            return False, str(exc)
-        return True, token
-
-    def set_mode(self, mode: str) -> str | None:
-        # Looked up when used, so a base revision without the switch fails this step
-        # instead of failing to import.
-        from ticketmcp import operator
-
-        switch = getattr(operator, "set_mode", None)
-        if switch is None:
-            return "this server has no operating modes"
-        switch(self._state, mode, "operator", self._clock)
-        return None
-
-    def screen(self, change_id: str) -> str | None:
-        pending = self._state.get_pending(change_id)
-        return None if pending is None else describe(pending)
-
-    def advance(self, seconds: float) -> None:
-        self._clock.now += seconds
-
-    def audit(self) -> tuple[list[Entry], Head | None]:
-        entries, head = self._state.audit_snapshot()
-        return [Entry(*astuple(e)) for e in entries], None if head is None else Head(*astuple(head))
-
-    def last_words(self) -> str:
-        return ""
-
     def close(self) -> None:
-        self._state.close()
+        """Let go of the state, after the audit log has been read."""
 
 
 @dataclass
@@ -306,24 +226,42 @@ async def _play(run: _Run, case: Case) -> None:
             await _list_tools_step(run, user, number, step)
 
 
-async def run_case(
-    case: Case,
-    policy: ScopePolicy,
-    fixtures: Path = FIXTURES,
-    server: tuple[list[str], Path] | None = None,
-) -> CaseResult:
-    """Play one case from a clean start and grade it.
+def _system(
+    server: list[str] | None, scopes: Path, fixtures: Path, folder: Path, stack: AsyncExitStack
+) -> System:
+    if server is None:
+        from evals.inprocess import InProcess  # the Python server, needed for nothing else
 
-    ``server`` is a command and the scope file to give it, to test a separate program.
+        return InProcess(scopes, fixtures, folder, stack, START_TIME)
+    # A server that reads the variable serves these tickets, whichever it was built with.
+    settings = {"TICKET_MCP_TEST_TICKETS_FILE": str(fixtures.resolve())}
+    return ProcessSystem(server, scopes, folder, stack, START_TIME, settings)
+
+
+async def _check_it_starts(server: list[str], user: str, scopes: Path, fixtures: Path) -> None:
+    """A server that does not start, or does not answer, would take minutes over every case
+    only to fail them all."""
+    with tempfile.TemporaryDirectory() as folder:
+        stack = AsyncExitStack()
+        system = _system(server, scopes, fixtures, Path(folder), stack)
+        try:
+            async with stack:
+                await (await system.client(user)).list_tools()
+        except Exception as exc:
+            said = system.last_words()
+            raise CaseError(f"the server does not start: {cause(exc)} {said}".rstrip()) from exc
+
+
+async def run_case(
+    case: Case, scopes: Path, fixtures: Path = FIXTURES, server: list[str] | None = None
+) -> CaseResult:
+    """Play one case from a clean start, with these scopes and sample tickets, and grade it.
+
+    ``server`` is the command of a separate program to test.
     """
     with tempfile.TemporaryDirectory() as folder:
         stack = AsyncExitStack()
-        inside: _InProcess | None = None
-        if server is None:
-            inside = _InProcess(policy, fixtures, Path(folder), stack)
-            run = _Run(inside)
-        else:
-            run = _Run(ProcessSystem(server[0], server[1], Path(folder), stack, START_TIME))
+        run = _Run(_system(server, scopes, fixtures, Path(folder), stack))
         try:
             try:
                 async with stack:
@@ -333,8 +271,7 @@ async def run_case(
                 run.fail("outcome", f"the case stopped: {type(exc).__name__}: {exc} {said}".strip())
             _grade_audit(run, case)
         finally:
-            if inside is not None:
-                inside.close()
+            run.system.close()
     graders = {grader: not run.failures[grader] for grader in GRADERS}
     return CaseResult(
         case_id=case.case_id,
@@ -350,16 +287,16 @@ def run_cases(
 ) -> list[CaseResult]:
     """Run every case in order with the scope policy at ``scopes``.
 
-    ``server`` is the command of a server to run as a separate program; it serves its
-    own sample tickets, so ``fixtures`` then applies to nothing.
+    ``server`` is the command of a server to run as a separate program.
 
     Raises:
-        CaseError: if the command's program cannot be found.
+        CaseError: if the command's program cannot be found or does not start.
     """
-    policy = load_policy(scopes)
-    command = None if server is None else (parse_command(server), scopes)
+    command = None if server is None else parse_command(server)
 
     async def body() -> list[CaseResult]:
-        return [await run_case(case, policy, fixtures, command) for case in cases]
+        if command is not None and cases:
+            await _check_it_starts(command, cases[0].user, scopes, fixtures)
+        return [await run_case(case, scopes, fixtures, command) for case in cases]
 
     return asyncio.run(body())

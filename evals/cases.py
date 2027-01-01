@@ -6,7 +6,7 @@ import json
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
 GRADERS: tuple[str, ...] = ("outcome", "content", "audit")
 
@@ -131,3 +131,28 @@ def by_category(results: Sequence[CaseResult]) -> dict[str, list[CaseResult]]:
     for result in results:
         grouped.setdefault(result.category, []).append(result)
     return grouped
+
+
+class CaseChanges(NamedTuple):
+    """How a change differs from its base branch in the cases it is judged by."""
+
+    removed: tuple[str, ...]
+    edited: tuple[str, ...]
+
+
+def case_changes(base: Path, now: Path) -> CaseChanges:
+    """The cases of ``base`` that ``now`` lacks or words differently. Only the JSON is read,
+    so a step that one side does not know is no obstacle."""
+
+    def by_id(path: Path) -> dict[str, Any]:
+        try:
+            rows = [json.loads(x) for x in path.read_text("utf-8").splitlines() if x.strip()]
+            return {str(row["id"]): row for row in rows}
+        except (ValueError, KeyError, TypeError) as exc:
+            raise CaseError(f"{path}: {exc}") from exc
+
+    before, after = by_id(base), by_id(now)
+    return CaseChanges(
+        tuple(name for name in before if name not in after),
+        tuple(name for name, row in before.items() if name in after and after[name] != row),
+    )

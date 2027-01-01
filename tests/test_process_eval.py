@@ -5,6 +5,7 @@ import json
 import os
 import shlex
 import sqlite3
+import subprocess
 import sys
 import tomllib
 from contextlib import AsyncExitStack
@@ -13,9 +14,11 @@ from pathlib import Path
 
 import pytest
 
+from evals.__main__ import main
+from evals.agents import AgentTaskError, ReferenceAgent, load_tasks, run_tasks
 from evals.audit import Entry, Head
 from evals.audit import first_problem as problem_found
-from evals.cases import Case, CaseError, CaseResult, load_cases
+from evals.cases import GRADERS, Case, CaseError, CaseResult, load_cases, write_results
 from evals.process import ProcessSystem, parse_command
 from evals.runner import run_cases
 from evals.testserver import CLOCK_FILE, file_clock
@@ -77,10 +80,60 @@ def test_a_log_hashed_wrongly_is_caught_by_the_runners_own_check(tmp_path: Path)
     assert "audit chain broken at entry 1" in " ".join(result.failures)
 
 
-def test_a_server_that_does_not_start_fails_every_case() -> None:
-    results = run_cases(_cases("write-06", "tools-04"), SCOPES, server=f"{PYTHON} -c pass")
-    assert _failed(results) == {"write-06", "tools-04"}
-    assert "no server" in results[0].failures[0]
+def test_a_server_that_does_not_start_is_an_error_and_says_what_it_said(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Not a failed run, and not one wait after another for each case. A report from the run
+    before is gone, so nobody takes it for this one's."""
+    server = f"""{PYTHON} -c "import sys; sys.exit('no such setting')" """
+    with pytest.raises(CaseError, match=r"does not start: .* no such setting"):
+        run_cases(_cases("write-06", "tools-04"), SCOPES, server=server)
+    out, summary = tmp_path / "out.jsonl", tmp_path / "summary.md"
+    for command in ("run", "quality", "agents"):
+        for path in (out, summary):
+            path.write_text("PASSED", encoding="utf-8")
+        args = [command, "--server", server, "--out", str(out), "--summary", str(summary)]
+        assert main(args) == 2, command
+        assert "no such setting" in capsys.readouterr().err, command
+        assert not out.exists(), command
+        assert not summary.exists(), command
+
+
+def test_a_server_that_keeps_no_record_cannot_be_graded() -> None:
+    """Its writes cannot be seen, which is not the same as none."""
+    server = parse_command(TEST_BUILD)
+    with pytest.raises(AgentTaskError, match="does not write down its requests"):
+        asyncio.run(run_tasks(load_tasks()[:1], ReferenceAgent(), server))
+
+
+def test_only_the_python_server_needs_its_package() -> None:
+    """The gate, the benchmark and the agent eval outlive it."""
+    script = (
+        "import sys; sys.modules['ticketmcp'] = None\n"
+        "import evals.runner, evals.quality, evals.agents, evals.__main__"
+    )
+    done = subprocess.run(
+        [sys.executable, "-c", script], cwd=ROOT, capture_output=True, text=True, check=False
+    )
+    assert done.returncode == 0, done.stderr
+
+
+def test_the_gate_names_the_cases_a_change_removes_or_edits(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    base, now, results = (tmp_path / name for name in ("base", "now", "results"))
+    rows = [{"id": name, "steps": [{"kind-of-step": "unknown here"}]} for name in "abc"]
+    base.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
+    rows[1]["steps"] = []
+    now.write_text("".join(json.dumps(row) + "\n" for row in [*rows[1:], {"id": "d"}]), "utf-8")
+    write_results(results, [CaseResult("b", "x", True, dict.fromkeys(GRADERS, True))])
+    args = ["gate", "--candidate", str(results), "--cases", str(now)]
+    assert main([*args, "--base-cases", str(base)]) == 0
+    said = capsys.readouterr().out
+    assert "removes cases that the base branch has: a.**" in said
+    assert "edits cases that the base branch has: b.**" in said
+    assert main([*args, "--base-cases", str(now)]) == 0
+    assert "a reviewer must" not in capsys.readouterr().out
 
 
 def test_a_missing_program_is_an_error_not_a_failed_run() -> None:

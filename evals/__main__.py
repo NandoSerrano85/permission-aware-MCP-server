@@ -13,7 +13,7 @@ from collections.abc import Sequence
 from pathlib import Path
 
 from evals.agents import AgentTaskError
-from evals.cases import CaseError, load_cases, read_results, write_results
+from evals.cases import CaseError, case_changes, load_cases, read_results, write_results
 from evals.gate import GateError, decide, load_policy
 from evals.quality import QualityError
 from evals.report import gate_report, run_summary
@@ -28,17 +28,29 @@ def _write(path: Path, text: str) -> None:
     path.write_text(text, encoding="utf-8")
 
 
+def _forget(*paths: str | None) -> None:
+    """Remove what an earlier run left, which would pass for this one's if this one fails."""
+    for path in paths:
+        if path:
+            Path(path).unlink(missing_ok=True)
+
+
 def _cmd_run(args: argparse.Namespace) -> int:
-    # Imported here so that `gate` works without the system under test installed.
-    from evals.runner import run_cases, system_under_test
+    from evals.runner import run_cases
 
     # The server logs every refused call; the cases expect many, and the summary says which.
     logging.getLogger("mcp").setLevel(logging.WARNING)
+    _forget(args.out, args.summary)
     cases = load_cases(Path(args.cases))
     scopes = Path(args.system_root) / "config/scopes.toml"
     results = run_cases(cases, scopes, server=args.server)
     write_results(Path(args.out), results)
-    under_test = system_under_test() if args.server is None else f"command: {args.server}"
+    if args.server is None:
+        from evals.inprocess import system_under_test
+
+        under_test = system_under_test()
+    else:
+        under_test = f"command: {args.server}"
     summary = run_summary(under_test, results)
     if args.summary:
         _write(Path(args.summary), summary)
@@ -47,11 +59,13 @@ def _cmd_run(args: argparse.Namespace) -> int:
 
 
 def _cmd_gate(args: argparse.Namespace) -> int:
+    _forget(args.report)
     policy = load_policy(Path(args.policy))
     candidate = read_results(Path(args.candidate))
     baseline = read_results(Path(args.baseline)) if args.baseline else None
     decision = decide(candidate, baseline, policy)
-    report = gate_report(decision)
+    changes = case_changes(Path(args.base_cases), Path(args.cases)) if args.base_cases else None
+    report = gate_report(decision, changes)
     if args.report:
         _write(Path(args.report), report)
     print(report, end="")
@@ -63,6 +77,7 @@ def _cmd_quality(args: argparse.Namespace) -> int:
     from evals.quality import quality_summary, run_quality
 
     logging.getLogger("mcp").setLevel(logging.WARNING)
+    _forget(args.out, args.summary)
     report = run_quality(parse_command(args.server), args.profile, Path(args.limits))
     if args.out:
         _write(
@@ -107,6 +122,7 @@ def _cmd_agents(args: argparse.Namespace) -> int:
     from evals.process import parse_command
 
     logging.getLogger("mcp").setLevel(logging.WARNING)
+    _forget(args.out, args.summary)
     tasks = load_tasks(Path(args.tasks))
     agent = make_agent(args.agent, model=args.model, effort=args.effort)
     report = AgentReport(
@@ -157,6 +173,10 @@ def build_parser() -> argparse.ArgumentParser:
     gate = commands.add_parser("gate", help="apply the gate to a run")
     gate.add_argument("--candidate", required=True)
     gate.add_argument("--baseline", help="the base branch's run over the same cases")
+    gate.add_argument(
+        "--base-cases", help="the base branch's cases, to report the ones removed or edited"
+    )
+    gate.add_argument("--cases", default=str(ROOT / "evals/golden.jsonl"))
     gate.add_argument("--policy", default=str(ROOT / "evals/policy.toml"))
     gate.add_argument("--report", help="also write the report here")
     gate.set_defaults(handler=_cmd_gate)
