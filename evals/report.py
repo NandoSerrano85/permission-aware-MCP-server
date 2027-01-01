@@ -49,16 +49,28 @@ def run_summary(system: str, results: Sequence[CaseResult]) -> str:
     return "\n".join(lines) + "\n"
 
 
-def gate_report(decision: GateDecision, changes: CaseChanges | None = None) -> str:
-    """The verdict first, then what a reviewer must look at, then the numbers behind it."""
+def gate_report(
+    decision: GateDecision, changes: CaseChanges | None = None, no_baseline: str | None = None
+) -> str:
+    """The verdict first, then what a reviewer must look at, then the numbers behind it.
+
+    ``no_baseline`` is why the base branch's server could not be run, if that is so."""
     verdict = "PASSED" if decision.passed else "BLOCKED"
     lines = [f"## Eval gate: {verdict}", ""]
     lines += [f"- Blocked because {reason}." for reason in decision.reasons]
     lines += [f"- Note: {warning}." for warning in decision.warnings]
-    for what, names in zip(("removes", "edits"), changes or (), strict=False):
+    if no_baseline is not None:
+        why = " ".join(no_baseline.split())[:300]
+        lines.append(f"- Note: the base branch's server could not be run: {why}")
+    told = (
+        "removes cases that the base branch has",
+        "edits cases that the base branch has",
+        "changes sample tickets or articles, which the cases depend on",
+    )
+    for what, names in zip(told, changes or CaseChanges(), strict=True):
         if names:
             lines.append(
-                f"- **This change {what} cases that the base branch has: {', '.join(names)}.** "
+                f"- **This change {what}: {', '.join(names)}.** "
                 "The gate cannot judge that; a reviewer must."
             )
     if lines[-1]:

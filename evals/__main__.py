@@ -13,7 +13,16 @@ from collections.abc import Sequence
 from pathlib import Path
 
 from evals.agents import AgentTaskError
-from evals.cases import CaseError, case_changes, load_cases, read_results, write_results
+from evals.cases import (
+    CaseChanges,
+    CaseError,
+    case_changes,
+    cause,
+    load_cases,
+    read_results,
+    sample_changes,
+    write_results,
+)
 from evals.gate import GateError, decide, load_policy
 from evals.quality import QualityError
 from evals.report import gate_report, run_summary
@@ -29,10 +38,11 @@ def _write(path: Path, text: str) -> None:
 
 
 def _forget(*paths: str | None) -> None:
-    """Remove what an earlier run left, which would pass for this one's if this one fails."""
+    """Empty what an earlier run left, which would pass for this one's if this one fails.
+    Called once nothing is left to fail but the run. A device or a link stays what it is."""
     for path in paths:
-        if path:
-            Path(path).unlink(missing_ok=True)
+        if path and Path(path).is_file():
+            Path(path).write_text("", encoding="utf-8")
 
 
 def _cmd_run(args: argparse.Namespace) -> int:
@@ -40,8 +50,8 @@ def _cmd_run(args: argparse.Namespace) -> int:
 
     # The server logs every refused call; the cases expect many, and the summary says which.
     logging.getLogger("mcp").setLevel(logging.WARNING)
-    _forget(args.out, args.summary)
     cases = load_cases(Path(args.cases))
+    _forget(args.out, args.summary)
     scopes = Path(args.system_root) / "config/scopes.toml"
     results = run_cases(cases, scopes, server=args.server)
     write_results(Path(args.out), results)
@@ -59,13 +69,18 @@ def _cmd_run(args: argparse.Namespace) -> int:
 
 
 def _cmd_gate(args: argparse.Namespace) -> int:
-    _forget(args.report)
+    _forget(args.report)  # before the rest: an old verdict is worse than none
     policy = load_policy(Path(args.policy))
     candidate = read_results(Path(args.candidate))
     baseline = read_results(Path(args.baseline)) if args.baseline else None
     decision = decide(candidate, baseline, policy)
-    changes = case_changes(Path(args.base_cases), Path(args.cases)) if args.base_cases else None
-    report = gate_report(decision, changes)
+    changes = CaseChanges()
+    if args.base_cases:
+        changes = case_changes(Path(args.base_cases), Path(args.cases))
+    if args.base_tickets:
+        samples = sample_changes(Path(args.base_tickets), Path(args.tickets))
+        changes = changes._replace(samples=samples)
+    report = gate_report(decision, changes, args.no_baseline)
     if args.report:
         _write(Path(args.report), report)
     print(report, end="")
@@ -74,11 +89,13 @@ def _cmd_gate(args: argparse.Namespace) -> int:
 
 def _cmd_quality(args: argparse.Namespace) -> int:
     from evals.process import parse_command
-    from evals.quality import quality_summary, run_quality
+    from evals.quality import load_limits, quality_summary, run_quality
 
     logging.getLogger("mcp").setLevel(logging.WARNING)
+    server = parse_command(args.server)
+    load_limits(Path(args.limits))
     _forget(args.out, args.summary)
-    report = run_quality(parse_command(args.server), args.profile, Path(args.limits))
+    report = run_quality(server, args.profile, Path(args.limits))
     if args.out:
         _write(
             Path(args.out),
@@ -122,12 +139,18 @@ def _cmd_agents(args: argparse.Namespace) -> int:
     from evals.process import parse_command
 
     logging.getLogger("mcp").setLevel(logging.WARNING)
-    _forget(args.out, args.summary)
     tasks = load_tasks(Path(args.tasks))
     agent = make_agent(args.agent, model=args.model, effort=args.effort)
-    report = AgentReport(
-        agent.name, asyncio.run(run_tasks(tasks, agent, parse_command(args.server)))
-    )
+    server = parse_command(args.server)
+    _forget(args.out, args.summary)
+    report = AgentReport(agent.name, [])
+    try:
+        asyncio.run(run_tasks(tasks, agent, server, report.results))
+    except BaseException as exc:  # whatever it was: the tasks that are done may have cost money
+        if args.out and report.results:
+            write_agent_results(Path(args.out), report, stopped=cause(exc))
+            print(f"{len(report.results)} finished tasks are in {args.out}", file=sys.stderr)
+        raise
     if args.out:
         write_agent_results(Path(args.out), report)
     summary = agent_summary(report)
@@ -177,6 +200,11 @@ def build_parser() -> argparse.ArgumentParser:
         "--base-cases", help="the base branch's cases, to report the ones removed or edited"
     )
     gate.add_argument("--cases", default=str(ROOT / "evals/golden.jsonl"))
+    gate.add_argument("--base-tickets", help="the base branch's sample tickets, likewise")
+    gate.add_argument("--tickets", default=str(ROOT / "internal/samples/tickets.json"))
+    gate.add_argument(
+        "--no-baseline", metavar="WHY", help="say in the report why there is no --baseline"
+    )
     gate.add_argument("--policy", default=str(ROOT / "evals/policy.toml"))
     gate.add_argument("--report", help="also write the report here")
     gate.set_defaults(handler=_cmd_gate)

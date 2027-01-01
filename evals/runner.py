@@ -32,8 +32,8 @@ from mcp import Client
 from mcp.types import TextContent
 
 from evals.audit import Entry, Head, first_problem
-from evals.cases import GRADERS, Case, CaseError, CaseResult
-from evals.process import ProcessSystem, cause, parse_command
+from evals.cases import GRADERS, Case, CaseError, CaseResult, cause
+from evals.process import ProcessSystem, parse_command
 
 ROOT = Path(__file__).resolve().parent.parent
 FIXTURES = ROOT / "internal/samples/tickets.json"

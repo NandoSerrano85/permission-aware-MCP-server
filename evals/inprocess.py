@@ -14,9 +14,10 @@ from mcp import Client
 
 import ticketmcp
 from evals.audit import Entry, Head
+from evals.cases import CaseError
 from ticketmcp.adapters.fake_backend import FakeBackend
 from ticketmcp.adapters.state_sqlite import SqliteState
-from ticketmcp.cli import load_policy
+from ticketmcp.cli import CliError, load_policy
 from ticketmcp.operator import ApprovalError, approve, describe, set_mode
 from ticketmcp.server import build_server
 from ticketmcp.service import TicketService
@@ -41,7 +42,10 @@ class InProcess:
     def __init__(
         self, scopes: Path, fixtures: Path, folder: Path, stack: AsyncExitStack, start_time: float
     ) -> None:
-        self._policy = load_policy(scopes)
+        try:
+            self._policy = load_policy(scopes)
+        except CliError as exc:
+            raise CaseError(str(exc)) from exc
         self._state = SqliteState(folder / "state.sqlite")
         self._backend = FakeBackend.from_file(fixtures)
         self._clock = _Clock(start_time)

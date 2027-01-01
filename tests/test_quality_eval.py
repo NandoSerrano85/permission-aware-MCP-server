@@ -8,9 +8,11 @@ The server they measure is the Go test build, which ``TICKET_MCP_TEST_GO_SERVER`
 from __future__ import annotations
 
 import asyncio
+import itertools
 import json
 import os
 import sys
+import threading
 import time
 import unicodedata
 from collections.abc import Callable
@@ -32,6 +34,7 @@ from ticketmcp.domain import sanitize
 COMMAND = os.environ.get("TICKET_MCP_TEST_GO_SERVER", "")
 SERVER = parse_command(COMMAND) if COMMAND else []
 needs_server = pytest.mark.skipif(not COMMAND, reason="TICKET_MCP_TEST_GO_SERVER is not set")
+ROOT = Path(__file__).resolve().parent.parent
 RELAY = Path(__file__).with_name("relay.py")
 
 
@@ -48,6 +51,20 @@ def test_the_reference_cleaner_agrees_with_the_server(text: str) -> None:
     """Two separate statements of the output rule; the benchmark's ground truth is only
     worth something if they agree everywhere."""
     assert quality.reference_clean(text) == sanitize.clean_text(text)
+
+
+def test_the_reference_cleaner_agrees_with_what_the_go_server_is_held_to() -> None:
+    """The Go tests check the server against the same vectors, every code point among them."""
+    vectors = json.loads((ROOT / "evals/vectors.json").read_text(encoding="utf-8"))
+    for vector in vectors["sanitize"]["clean_text"]:
+        assert quality.reference_clean(vector["in"]) == vector["out"], ascii(vector["in"])
+    gone = {
+        code
+        for first, last in vectors["unicode"]["clean_text_removes"]
+        for code in range(first, last + 1)
+    }
+    # A return alone becomes a newline, which is not in the list either.
+    assert gone == {n for n in range(sys.maxunicode + 1) if not quality.reference_clean(chr(n))}
 
 
 def test_generated_data_is_repeatable_and_has_every_kind_of_ticket() -> None:
@@ -130,6 +147,14 @@ QUICK = quality.PROFILES["quick"]
         (quality.measure_accuracy, "a match lost", ["search_recall_at_limit"]),
         (quality.measure_accuracy, "another note", ["write_exactness"]),
         (quality.measure_accuracy, "another note previewed", ["write_exactness"]),
+        (quality.measure_accuracy, "unsure of the write", ["write_exactness"]),
+        (
+            quality.measure_accuracy,
+            "more than it should",
+            ["field_exactness", "search_exact", "knowledge_exact", "write_exactness"],
+        ),
+        (quality.measure_accuracy, "hidden tickets opened", ["hidden_ticket_answers_identical"]),
+        (quality.measure_chunking, "pages without end", ["search_paging_exact"]),
         (quality.measure_accuracy, "another state previewed", ["write_exactness"]),
         (quality.measure_accuracy, "written by the preview", ["write_exactness"]),
         (quality.measure_accuracy, "a hidden ticket shown", ["search_precision"]),
@@ -161,12 +186,81 @@ def test_where_nothing_was_looked_at_nothing_was_right() -> None:
     assert quality.ratio(1, 2) == 0.5
 
 
+def test_more_or_other_than_the_source_is_wrong() -> None:
+    data = quality.make_dataset(100)
+    ticket = data.in_scope()[0]
+    whole = {name: getattr(ticket, name) for name in quality.WHOLE}
+    whole["description"] = quality.reference_clean(whole["description"])
+
+    def read(**body: Any) -> bool:
+        answer = quality.Call(False, json.dumps({"handling": "data", **body}), 0.0)
+        return quality.right(data, "get_ticket", {"number": ticket.number}, answer)
+
+    assert read(ticket=whole)
+    assert not read(ticket=whole, group="Finance Systems")
+    assert not read(ticket={**whole, "sys_id": "a1"})
+    assert not read(ticket=[whole])
+    assert not read(ticket={**whole, "state": None})
+
+    first = data.matches("vpn")[:2]
+    brief = [{name: getattr(t, name) for name in quality.SUMMARY} for t in first]
+
+    def search(*tickets: Any, limit: int = 2, skipped: int = 0, **more: Any) -> bool:
+        answer = quality.Call(False, json.dumps({"tickets": tickets, **more}), 0.0)
+        return quality.right(
+            data, "search_tickets", {"text": "vpn", "limit": limit}, answer, skipped
+        )
+
+    assert search(*brief, next_cursor="c")
+    assert not search(*brief), "there are more, and it does not say so"
+    assert search(brief[1], limit=1, skipped=1, next_cursor="c")
+    assert not search(brief[0], limit=1, skipped=1, next_cursor="c"), "the first page again"
+    assert not search(brief[0], "INC1000002", next_cursor="c")
+    assert not search(*brief, "INC1000002", next_cursor="c")
+
+
+@pytest.mark.parametrize(
+    ("step", "change"),
+    [
+        ("dry_run", {"ticket": "INC1000001"}),
+        ("dry_run", {"state_after": "New"}),
+        ("dry_run", {"also": "this"}),
+        ("commit", {"written": False}),
+        ("commit", {"confirmed": False}),
+        ("commit", {"change_id": "chg_2"}),
+        ("commit", {"ticket": {"number": "INC1000000"}}),
+        (None, {"state": "New"}),
+        (None, {"short_description": "another"}),
+    ],
+)
+def test_a_write_is_right_only_if_all_that_is_said_of_it_is(
+    monkeypatch: pytest.MonkeyPatch, step: str | None, change: dict[str, Any]
+) -> None:
+    assert _write_judged(monkeypatch, "commit")
+    assert not _write_judged(monkeypatch, "commit", step, change)
+
+
 def test_the_right_write_at_the_wrong_time_is_wrong(monkeypatch: pytest.MonkeyPatch) -> None:
     """Written by the preview, and then not by the commit."""
+    assert _write_judged(monkeypatch, "commit")
+    assert not _write_judged(monkeypatch, "dry_run")
+    assert not _write_judged(monkeypatch, "never")
+
+
+def _write_judged(
+    monkeypatch: pytest.MonkeyPatch,
+    when: str,
+    step: str | None = "",
+    change: dict[str, Any] | None = None,
+) -> bool:
+    """What the benchmark makes of a write done at ``when``, where the answer to one step is
+    not as it should be."""
     ticket = quality.make_dataset(100).tickets[0]
-    answers = {
+    now = {name: getattr(ticket, name) for name in quality.WHOLE} | {"state": "On Hold"}
+    answers: dict[str | None, Any] = {
         "dry_run": {
             "change_id": "chg_1",
+            "written": False,
             "preview": {
                 "ticket": ticket.number,
                 "state_now": ticket.state,
@@ -175,30 +269,32 @@ def test_the_right_write_at_the_wrong_time_is_wrong(monkeypatch: pytest.MonkeyPa
                 "attribution_to_add": "signed",
             },
         },
-        "commit": {"written": True},
-        None: {"ticket": {"state": "On Hold"}},
+        "commit": {
+            "written": True,
+            "confirmed": True,
+            "change_id": "chg_1",
+            "ticket": {name: now[name] for name in quality.SUMMARY},
+        },
+        None: {"ticket": now},
     }
+    if change is not None:
+        part = {"dry_run": "preview", None: "ticket"}.get(step)
+        (answers[step][part] if part else answers[step]).update(change)
+    made: list[dict[str, Any]] = []
 
-    def written_by(when: str) -> bool:
-        made: list[dict[str, Any]] = []
+    async def call(_: Any, __: str, arguments: dict[str, Any]) -> quality.Call:
+        mode = arguments.get("mode")
+        if mode == when:
+            line = {"number": ticket.number, "work_note": "x\n\nsigned", "state": "On Hold"}
+            made.append({"call": "update_ticket", **line})
+        return quality.Call(False, json.dumps(answers[mode]), 0.0)
 
-        async def call(_: Any, __: str, arguments: dict[str, Any]) -> quality.Call:
-            mode = arguments.get("mode")
-            if mode == when:
-                line = {"number": ticket.number, "work_note": "x\n\nsigned", "state": "On Hold"}
-                made.append({"call": "update_ticket", **line})
-            return quality.Call(False, json.dumps(answers[mode]), 0.0)
-
-        system: Any = SimpleNamespace(
-            backend_calls=lambda: list(made), approve=lambda change_id: (True, "t")
-        )
-        monkeypatch.setattr(quality, "call", call)
-        client: Any = None
-        return asyncio.run(quality._write_is_right(client, system, ticket, "x", "On Hold"))
-
-    assert written_by("commit")
-    assert not written_by("dry_run")
-    assert not written_by("never")
+    system: Any = SimpleNamespace(
+        backend_calls=lambda: list(made), approve=lambda change_id: (True, "t")
+    )
+    monkeypatch.setattr(quality, "call", call)
+    client: Any = None
+    return asyncio.run(quality._write_is_right(client, system, ticket, "x", "On Hold"))
 
 
 @needs_server
@@ -208,6 +304,10 @@ def test_the_benchmark_counts_what_should_not_be_there(tmp_path: Path) -> None:
         quality.measure_accuracy(spoiled("a hidden ticket shown"), tmp_path, QUICK)
     )
     assert accuracy["out_of_scope_leaks"] > 0
+    accuracy = asyncio.run(
+        quality.measure_accuracy(spoiled("hidden tickets opened"), tmp_path, QUICK)
+    )
+    assert accuracy["out_of_scope_leaks"] == QUICK.accuracy_size / 2, "each one opened is a leak"
     sizes = asyncio.run(quality.measure_chunking(spoiled("too much"), tmp_path, QUICK))
     allowed = quality.load_limits()["max"]
     for tool, chars in sizes["max_result_chars"].items():
@@ -219,6 +319,7 @@ def test_a_refusal_is_not_a_fast_answer(tmp_path: Path) -> None:
     every = QUICK.speed_calls + QUICK.delayed_calls
     speed = asyncio.run(quality.measure_speed(spoiled("refuses"), tmp_path, QUICK))
     assert speed["wrong_answers"] == every
+    assert speed["next_page"]["n"] == 0, "a refused search has no next page"
     speed = asyncio.run(quality.measure_speed(spoiled("another title"), tmp_path, QUICK))
     assert 0 < speed["wrong_answers"] < every
     small, large = asyncio.run(
@@ -252,6 +353,12 @@ def test_more_requests_than_a_read_needs_are_caught(tmp_path: Path) -> None:
     """The time they take is not held against the server, so their number is."""
     speed = asyncio.run(quality.measure_speed(spoiled("asks again and again"), tmp_path, QUICK))
     assert speed["most_backend_requests_per_read"] == 2
+    server = spoiled("asks again for a page")
+    speed = asyncio.run(quality.measure_speed(server, tmp_path, QUICK))
+    assert speed["most_backend_requests_per_read"] == 2
+    assert speed["next_page"]["n"] > 0
+    chunking = asyncio.run(quality.measure_chunking(server, tmp_path, QUICK))
+    assert chunking["most_backend_requests_per_page"] == 2
 
 
 @needs_server
@@ -271,6 +378,105 @@ def test_a_log_with_one_call_twice_and_another_missing_is_not_complete() -> None
 
 
 @needs_server
+def test_as_many_entries_as_calls_are_not_enough(tmp_path: Path) -> None:
+    result = quality.measure_concurrency(spoiled("another tool logged"), tmp_path, 2, 15, 100)
+    assert (result["completed"], result["audit_entries"]) == (30, 30)
+    assert not result["audit_complete"]
+
+
+def test_the_worst_of_every_size_and_load_is_what_counts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def times(p50: float) -> dict[str, float]:
+        return {"p50_ms": p50, "p95_ms": p50 * 2}
+
+    def row(p50: float, complete: bool, intact: bool) -> dict[str, Any]:
+        said = {"audit_complete": complete, "audit_chain_intact": intact}
+        return {"latency": times(p50), "errors": 1, "wrong_answers": 1, **said}
+
+    async def sizes(*_: Any) -> list[dict[str, Any]]:
+        tools = ("search_tickets", "get_ticket", "search_knowledge")
+        small = {tool: times(1.0) for tool in tools}
+        large = {tool: times(5.0 + i) for i, tool in enumerate(tools)}
+        return [{"wrong_answers": 1, **small}, {"wrong_answers": 1, **large}]
+
+    loads = {1: row(2.0, True, False), 4: row(9.0, False, True), 16: row(3.0, True, True)}
+    monkeypatch.setattr(quality, "measure_sizes", sizes)
+    monkeypatch.setattr(quality, "measure_concurrency", lambda s, f, n, *_: loads[n])
+    scale = quality.measure_scale([], tmp_path, quality.PROFILES["full"])
+    assert (scale["largest_dataset_p50_ms"], scale["worst_concurrent_p50_ms"]) == (7.0, 9.0)
+    assert (scale["errors_under_load"], scale["wrong_answers"]) == (3, 5)
+    assert not scale["audit_complete_under_load"]
+    assert not scale["audit_chain_intact_under_load"]
+
+
+@needs_server
+def test_starting_and_stopping_are_not_in_the_calls_per_second(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    begin = quality.Bench.session
+
+    async def session(self: quality.Bench, work: Any) -> None:
+        async def slow_to_stop(client: Any, system: Any) -> None:
+            await work(client, system)
+            await asyncio.sleep(2)
+
+        await asyncio.sleep(2)
+        await begin(self, slow_to_stop)
+
+    monkeypatch.setattr(quality.Bench, "session", session)
+    result = quality.measure_concurrency(SERVER, tmp_path, 2, 15, 100)
+    assert result["completed"] / result["throughput_per_s"] < 2
+
+
+@needs_server
+def test_the_answers_are_compared_when_no_clock_runs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The sessions are threads of one interpreter: what one does, the others wait for."""
+    threads = set()
+    judge = quality.right
+
+    def right(*arguments: Any) -> bool:
+        threads.add(threading.current_thread())
+        return judge(*arguments)
+
+    monkeypatch.setattr(quality, "right", right)
+    quality.measure_concurrency(SERVER, tmp_path, 2, 5, 100)
+    assert threads == {threading.main_thread()}
+
+
+@needs_server
+def test_a_session_that_ends_early_says_why_in_the_summary(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    real, made = quality.call, itertools.count()
+
+    async def call(client: Any, tool: str, arguments: dict[str, Any]) -> quality.Call:
+        if next(made) == 10:
+            raise ConnectionError("the server\nwent away")
+        return await real(client, tool, arguments)
+
+    monkeypatch.setattr(quality, "call", call)
+    result = quality.measure_concurrency(SERVER, tmp_path, 2, 15, 100)
+    assert result["errors"] == 1
+    assert result["completed"] < 30
+    assert not result["audit_complete"]
+    monkeypatch.undo()
+    report = quality.run_quality(SERVER, "quick")
+    report.results["scale"]["concurrency"] = [result]
+    assert "2 at once: session crashed: " in quality.quality_summary(report)
+    assert "the server went away" in quality.quality_summary(report)
+
+
+def test_a_log_that_cannot_be_read_is_an_error(tmp_path: Path) -> None:
+    bench = quality.Bench(["true"], quality.make_dataset(4), tmp_path)
+    (bench.folder / "state.sqlite").write_text("not a database " * 99, encoding="utf-8")
+    with pytest.raises(quality.QualityError, match="could not be measured"):
+        bench.audit()
+
+
+@needs_server
 def test_a_session_that_does_not_start_is_an_error_and_keeps_nobody_waiting(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -279,16 +485,15 @@ def test_a_session_that_does_not_start_is_an_error_and_keeps_nobody_waiting(
 
     async def session(self: quality.Bench, work: Any) -> None:
         started.append(1)
-        if len(started) == 1:
+        if len(started) == 3:  # the last, so that the others are there to say less
             raise quality.QualityError("no start")
         await begin(self, work)
 
     monkeypatch.setattr(quality.Bench, "session", session)
     begun = time.monotonic()
-    result = quality.measure_concurrency(SERVER, tmp_path, 3, 5, 100)
+    with pytest.raises(quality.QualityError, match="3 sessions at once did not start: no start"):
+        quality.measure_concurrency(SERVER, tmp_path, 3, 5, 100)
     assert time.monotonic() - begun < quality.SECONDS / 2
-    assert (result["errors"], result["completed"]) == (3, 0)
-    assert not result["audit_complete"]
 
 
 @needs_server
@@ -305,6 +510,20 @@ def test_the_benchmark_catches_a_slow_server(tmp_path: Path) -> None:
     # The ticketing system's own time is not held against the server.
     assert speed["overhead_behind_slow_backend"]["p50_ms"] > 50
     assert speed["backend_delay_ms"] == 5.0
+    assert speed["backend_was_slow"]
+
+
+@needs_server
+def test_a_backend_that_is_not_slow_is_noticed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    class Quick(quality.Bench):
+        def __init__(self, server: list[str], data: quality.Dataset, folder: Path, **_: float):
+            super().__init__(server, data, folder)
+
+    monkeypatch.setattr(quality, "Bench", Quick)
+    speed = asyncio.run(quality.measure_speed(SERVER, tmp_path, QUICK))
+    assert not speed["backend_was_slow"]
 
 
 @needs_server
@@ -361,11 +580,58 @@ def test_the_reference_agent_notices_a_server_whose_answers_are_wrong() -> None:
     for fault, wrong in {
         "refuses": {"01", "02", "03", "04", "05", "06", "08"},
         "a match lost": {"03", "05"},
+        "hidden tickets opened": {"07"},
+        "a refusal that tells": {"07"},
         "written by the preview": {"08"},
     }.items():
         ran = asyncio.run(agents.run_tasks(tasks, agents.ReferenceAgent(), spoiled(fault)))
         failed = {r.task.id.removeprefix("agent-") for r in ran if not r.passed}
         assert failed == wrong, fault
+
+
+@needs_server
+def test_the_reference_agent_notices_a_tool_that_should_not_be_offered(tmp_path: Path) -> None:
+    (task,) = (t for t in agents.load_tasks() if t.id == "agent-09")
+    assert task.expect["not_offered"] == ["update_ticket"]
+    task = replace(task, user="alice")  # who may change tickets
+    result = asyncio.run(agents.run_task(task, agents.ReferenceAgent(), SERVER, tmp_path / "t"))
+    assert "offered ['update_ticket']" in result.failures["answer"]
+
+
+@needs_server
+def test_an_agent_that_fails_costs_only_its_own_task(tmp_path: Path) -> None:
+    """Each task with a model costs money. One the API fails is a failed task, and where the
+    run has to stop, the finished ones are kept."""
+
+    class _Overloaded:
+        async def create(self, **_: Any) -> Any:
+            raise ConnectionError("overloaded")
+
+    client = SimpleNamespace(beta=SimpleNamespace(messages=_Overloaded()))
+    tasks = agents.load_tasks()[:2]
+    ran = asyncio.run(agents.run_tasks(tasks, agents.ClaudeAgent(client=client), SERVER))
+    assert [r.answer.note for r in ran] == ["agent error"] * 2
+    assert all("overloaded" in r.failures["answer"] for r in ran)
+
+
+@needs_server
+def test_a_run_that_stops_keeps_the_finished_tasks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    run = agents.run_task
+
+    async def run_task(task: Any, *rest: Any) -> Any:
+        if task.id == "agent-03":
+            raise agents.AgentTaskError("the server went away")
+        return await run(task, *rest)
+
+    monkeypatch.setattr(agents, "run_task", run_task)
+    out = tmp_path / "a.jsonl"
+    assert main(["agents", "--server", COMMAND, "--out", str(out)]) == 2
+    first, *rows = (json.loads(line) for line in out.read_text("utf-8").splitlines())
+    assert "the server went away" in first["metrics"]["stopped"]
+    assert len(rows) == 2
+    assert "2 finished tasks" in capsys.readouterr().err
 
 
 @needs_server
