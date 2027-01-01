@@ -108,10 +108,16 @@ def write_results(path: Path, results: Iterable[CaseResult]) -> None:
 
 
 def read_results(path: Path) -> list[CaseResult]:
-    """Read a run written by ``write_results``."""
+    """Read a run written by ``write_results``.
+
+    Raises:
+        CaseError: if the file holds anything else.
+    """
     results: list[CaseResult] = []
-    for line in path.read_text(encoding="utf-8").splitlines():
-        if line.strip():
+    for number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+        if not line.strip():
+            continue
+        try:
             raw = json.loads(line)
             results.append(
                 CaseResult(
@@ -122,7 +128,16 @@ def read_results(path: Path) -> list[CaseResult]:
                     failures=tuple(raw.get("failures", ())),
                 )
             )
+        except (ValueError, KeyError, TypeError) as exc:
+            raise CaseError(f"{path}:{number}: not a result: {cause(exc)}") from exc
     return results
+
+
+def cause(exc: BaseException) -> str:
+    """What went wrong: the client wraps it in groups, one for each thing it was running."""
+    while isinstance(exc, BaseExceptionGroup):
+        exc = exc.exceptions[0]
+    return f"{type(exc).__name__}: {exc}".removesuffix(": ")
 
 
 def by_category(results: Sequence[CaseResult]) -> dict[str, list[CaseResult]]:
@@ -134,10 +149,11 @@ def by_category(results: Sequence[CaseResult]) -> dict[str, list[CaseResult]]:
 
 
 class CaseChanges(NamedTuple):
-    """How a change differs from its base branch in the cases it is judged by."""
+    """How a change differs from its base branch in what it is judged by."""
 
-    removed: tuple[str, ...]
-    edited: tuple[str, ...]
+    removed: tuple[str, ...] = ()
+    edited: tuple[str, ...] = ()
+    samples: tuple[str, ...] = ()  # tickets and articles removed, edited or added
 
 
 def case_changes(base: Path, now: Path) -> CaseChanges:
@@ -156,3 +172,18 @@ def case_changes(base: Path, now: Path) -> CaseChanges:
         tuple(name for name in before if name not in after),
         tuple(name for name, row in before.items() if name in after and after[name] != row),
     )
+
+
+def sample_changes(base: Path, now: Path) -> tuple[str, ...]:
+    """The tickets and articles that are in only one of two sample files, or differ. What a
+    case proves depends on them: one about hidden text proves nothing without such text."""
+
+    def by_number(path: Path) -> dict[str, Any]:
+        try:
+            held = json.loads(path.read_text("utf-8"))
+            return {str(x["number"]): x for kind in ("tickets", "articles") for x in held[kind]}
+        except (ValueError, KeyError, TypeError) as exc:
+            raise CaseError(f"{path}: {cause(exc)}") from exc
+
+    before, after = by_number(base), by_number(now)
+    return tuple(x for x in sorted({*before, *after}) if before.get(x) != after.get(x))

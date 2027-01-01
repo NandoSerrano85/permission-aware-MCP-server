@@ -70,13 +70,6 @@ def parse_command(command: str) -> list[str]:
     return [os.path.abspath(program), *words[1:]]
 
 
-def cause(exc: BaseException) -> str:
-    """What went wrong: the client wraps it in groups, one for each thing it was running."""
-    while isinstance(exc, BaseExceptionGroup):
-        exc = exc.exceptions[0]
-    return f"{type(exc).__name__}: {exc}".removesuffix(": ")
-
-
 class ProcessSystem:
     """One case's server processes, clock file and state file, all in ``folder``."""
 

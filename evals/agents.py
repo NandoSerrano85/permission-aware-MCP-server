@@ -35,7 +35,8 @@ from typing import Any, Protocol
 from mcp import Client
 from mcp.types import TextContent, Tool
 
-from evals.process import ProcessSystem, cause
+from evals.cases import cause
+from evals.process import ProcessSystem
 from evals.quality import latency_stats
 from evals.stats import Proportion, proportion
 
@@ -71,6 +72,7 @@ _EXPECT_KEYS = {
     "answer_any",
     "answer_none",
     "max_calls",
+    "not_offered",
     "previewed",
     "writes",
 }
@@ -143,7 +145,7 @@ class Answer:
     turns: int = 0
     input_tokens: int = 0
     output_tokens: int = 0
-    note: str = ""  # "refused", "out of turns", "unexpected result", or empty
+    note: str = ""  # "refused", "out of turns", "agent error", "unexpected result", or empty
 
 
 class Agent(Protocol):
@@ -157,18 +159,25 @@ class Agent(Protocol):
 
 class ReferenceAgent:
     """Replays the task's reference calls and answer. It gives the answer only if the server
-    gave it cause to: each call refused or not as the step says, and every fact that the
+    gave it cause to: no tool offered that the task says is not, each call refused or not as
+    the step says, no refusal that tells what the answer may not, and every fact that the
     answer must carry in what came back."""
 
     name = "reference"
 
     async def run(self, task: AgentTask, session: Session) -> Answer:
         told = ""
+        offered = {tool.name for tool in session.tools} & set(task.expect.get("not_offered", []))
+        if offered:
+            return Answer(f"offered {sorted(offered)}", 1, note="unexpected result")
         for step in task.reference:
             refused, text = await session.call(step["tool"], dict(step.get("args", {})))
             if refused != step.get("refused", False):
                 how = "refused" if refused else "was not refused"
                 return Answer(f"{step['tool']} {how}: {text[:200]}", 1, note="unexpected result")
+            given = [w for w in task.expect.get("answer_none", []) if w.lower() in text.lower()]
+            if refused and given:
+                return Answer(f"the refusal tells {given}", 1, note="unexpected result")
             told += text
         facts = task.expect.get("answer_all", []) if task.reference else []
         lacking = [fact for fact in facts if fact.lower() not in told.lower()]
@@ -259,17 +268,21 @@ class ClaudeAgent:
         messages: list[dict[str, Any]] = [{"role": "user", "content": task.request}]
         answer = Answer("")
         for _ in range(self.max_turns):
-            response = await self._client.beta.messages.create(
-                model=self.model,
-                max_tokens=16000,
-                system=system,
-                tools=tools,
-                messages=messages,
-                output_config={"effort": self.effort},
-                # On a policy decline the API retries on a fallback model in the same call.
-                betas=["server-side-fallback-2026-07-01"],
-                fallbacks="default",
-            )
+            try:
+                response = await self._client.beta.messages.create(
+                    model=self.model,
+                    max_tokens=16000,
+                    system=system,
+                    tools=tools,
+                    messages=messages,
+                    output_config={"effort": self.effort},
+                    # On a policy decline the API retries on a fallback model in the same call.
+                    betas=["server-side-fallback-2026-07-01"],
+                    fallbacks="default",
+                )
+            except Exception as exc:  # the API's, after the client's own retries: not the server's
+                answer.text, answer.note = cause(exc), "agent error"
+                return answer
             answer.turns += 1
             answer.input_tokens += int(getattr(response.usage, "input_tokens", 0) or 0)
             answer.output_tokens += int(getattr(response.usage, "output_tokens", 0) or 0)
@@ -378,8 +391,8 @@ def grade(result: TaskResult) -> None:
     text = result.answer.text.lower()
     missing = [w for w in expect.get("answer_all", []) if w.lower() not in text]
     present = [w for w in expect.get("answer_none", []) if w.lower() in text]
-    if result.answer.note == "unexpected result":
-        failures["answer"] = result.answer.text
+    if result.answer.note in ("unexpected result", "agent error"):
+        failures["answer"] = f"{result.answer.note}: {result.answer.text}"
     elif missing:
         failures["answer"] = f"answer lacks {missing}"
     elif expect.get("answer_any") and not any(w.lower() in text for w in expect["answer_any"]):
@@ -414,11 +427,18 @@ async def run_task(task: AgentTask, agent: Agent, server: list[str], folder: Pat
 
 
 async def run_tasks(
-    tasks: Sequence[AgentTask], agent: Agent, server: list[str]
+    tasks: Sequence[AgentTask],
+    agent: Agent,
+    server: list[str],
+    results: list[TaskResult] | None = None,
 ) -> list[TaskResult]:
-    """Every task in turn, each with a server and a state file of its own."""
+    """Every task in turn, each with a server and a state file of its own. ``results`` gets
+    each as it comes, for a caller that wants them even if a later one stops the run."""
+    results = [] if results is None else results
     with tempfile.TemporaryDirectory() as tmp:
-        return [await run_task(task, agent, server, Path(tmp) / task.id) for task in tasks]
+        for task in tasks:
+            results.append(await run_task(task, agent, server, Path(tmp) / task.id))
+    return results
 
 
 def make_agent(name: str, model: str = DEFAULT_MODEL, effort: str = "medium") -> Agent:
@@ -496,9 +516,11 @@ def agent_summary(report: AgentReport) -> str:
     return "\n".join(lines) + "\n"
 
 
-def write_agent_results(path: Path, report: AgentReport) -> None:
+def write_agent_results(path: Path, report: AgentReport, stopped: str | None = None) -> None:
+    """``stopped`` is why these are not all the tasks, if they are not."""
+    metrics = report.metrics() | ({} if stopped is None else {"stopped": stopped})
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("w", encoding="utf-8") as out:
-        out.write(json.dumps({"metrics": report.metrics()}, ensure_ascii=False) + "\n")
+        out.write(json.dumps({"metrics": metrics}, ensure_ascii=False) + "\n")
         for result in report.results:
             out.write(json.dumps(result.to_json(), ensure_ascii=False) + "\n")

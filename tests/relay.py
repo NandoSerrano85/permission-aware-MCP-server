@@ -34,6 +34,10 @@ def _arguments(message: Message) -> Body:
     return found
 
 
+def _first_page_again(message: Message) -> None:
+    _arguments(message).pop("cursor", None)
+
+
 def _every_limit_is_twenty(message: Message) -> None:
     if "limit" in _arguments(message):
         _arguments(message)["limit"] = 20
@@ -82,6 +86,22 @@ def _lose_a_match(body: Body) -> None:
 def _describe_in_a_search(body: Body) -> None:
     for ticket in body.get("tickets", []):
         ticket["description"] = "all of it"
+
+
+def _tell_more(body: Body) -> None:
+    for shown in (_ticket(body), *body.get("tickets", []), *body.get("articles", [])):
+        if shown:
+            shown["sys_id"] = "a1"
+
+
+def _an_empty_page_and_another(body: Body) -> None:
+    if "tickets" in body:
+        body.update(tickets=[], next_cursor="cur_x")
+
+
+def _unsure_of_the_write(body: Body) -> None:
+    if "confirmed" in body:
+        body["confirmed"] = False
 
 
 def _show_a_hidden_ticket(body: Body) -> None:
@@ -164,6 +184,19 @@ def _say_it_is_hidden(message: Message) -> None:
             block["text"] += " (it is there)"
 
 
+def _tell_why(message: Message) -> None:
+    for block in message.get("result", {}).get("content", []):
+        if "outside your scope" in str(block.get("text")):
+            block["text"] += " Payroll is not yours."
+
+
+def _open_what_is_hidden(message: Message) -> None:
+    for block in message.get("result", {}).get("content", []):
+        if "outside your scope" in str(block.get("text")):
+            message["result"]["isError"] = False
+            block["text"] = json.dumps({"ticket": {"number": "INC1000002"}})
+
+
 def _take_time(message: Message) -> None:
     time.sleep(0.05)
 
@@ -180,6 +213,13 @@ FAULTS: dict[str, tuple[Change, Change]] = {
     "descriptions in a search": (_nothing, _told(_describe_in_a_search)),
     "hidden tickets told apart": (_nothing, _say_it_is_hidden),
     "a hidden ticket shown": (_nothing, _told(_show_a_hidden_ticket)),
+    "more than it should": (_nothing, _told(_tell_more)),
+    "hidden tickets opened": (_nothing, _open_what_is_hidden),
+    "a refusal that tells": (_nothing, _tell_why),
+    "pages without end": (_first_page_again, _told(_an_empty_page_and_another)),
+    "asks again for a page": (_also_ask({"call": "search_tickets"}, "cursor"), _nothing),
+    "unsure of the write": (_nothing, _told(_unsure_of_the_write)),
+    "another tool logged": (_nothing, _nothing),  # see main
     "another title": (_nothing, _told(_another_title)),
     "an article lost": (_nothing, _told(_lose_an_article)),
     "too much": (_nothing, _told(_say_too_much)),
@@ -232,9 +272,13 @@ def main(fault: str, command: list[str]) -> int:
             last.update(message)
         say(message)
     code = server.wait()
-    if fault == "log altered":
+    alter = {
+        "log altered": "UPDATE audit SET detail = 'altered' WHERE seq = 2",
+        "another tool logged": "UPDATE audit SET tool = 'another' WHERE seq = 2",
+    }.get(fault)
+    if alter:
         with closing(sqlite3.connect(os.environ["TICKET_MCP_STATE"], timeout=30)) as db, db:
-            db.execute("UPDATE audit SET detail = 'altered' WHERE seq = 2")
+            db.execute(alter)
     return code
 
 

@@ -17,25 +17,28 @@ A case passes only if all three do. The cases are in `golden.jsonl`, one per lin
 **Quality benchmark** (`evals/quality.py`, limits in `evals/quality.toml`). Generated ticket
 sets of known content (long descriptions, hidden characters, text that must survive) run
 through a real MCP client, against the Go server over stdio. Ground truth for cleaned text
-comes from `reference_clean`, a separate statement of the output rule; a property test keeps
-it equal to the server's. Every timed answer is compared with the source too, so that a
-refusal or a wrong answer never counts as a fast one.
+comes from `reference_clean`, a separate statement of the output rule. The tests hold it to
+the golden vectors that the Go server is held to, every Unicode code point among them, and
+to the Python server's own rule on random text. Every timed answer is compared with the
+source too, so that a refusal, a wrong answer or one that tells more than it should never
+counts as a fast one.
 
 | Measure | What it checks |
 |---|---|
-| Speed | p50/p95/p99 per tool; the server's own time behind a slow backend (5 ms, or 20 ms in the full profile); no more than one request to the ticketing system for a read |
+| Speed | p50/p95/p99 per tool, and for the page a cursor leads to; the server's own time behind a slow backend (5 ms, or 20 ms in the full profile); no more than one request to the ticketing system for a read or a page |
 | Chunking | largest result per tool; long text cut at 2,000 characters and marked; search honours `limit` and returns summaries only; following `next_cursor` reaches every in-scope match once, in order, with every page but the last full |
-| Scale | latency at 100, 1,000 and 10,000 tickets, measured in turns; 1, 4 and 16 sessions, each a server process, sharing one state file and starting their calls together, with no errors and every call logged once, in order, in one unbroken chain |
-| Accuracy | search precision and recall at the limit; every field of every search result, article and ticket against the source; hidden tickets answered exactly like missing ones; nothing written before the commit, and then exactly what was asked for and previewed |
+| Scale | latency at 100 and 1,000 tickets, and 10,000 in the full profile, measured in turns; 1 and 4 sessions, and 16 in the full profile, each a server process, sharing one state file and starting their calls together, with no errors and every call logged once, in order, in one unbroken chain |
+| Accuracy | search precision and recall at the limit; every field of every search result, article and ticket against the source, and no field more; hidden tickets answered exactly like missing ones; nothing written before the commit, then exactly what was asked for and previewed, and the commit says so |
 
 ```bash
 make quality        # quick profile, seconds
 make quality-full   # 10,000 tickets and 16 sessions
 ```
 
-Time limits are several times what a laptop measures (4 times for a search among 10,000
-tickets, more for the others), so they catch a real regression without failing on a slow CI
-machine. Compare timings on one machine, not across machines.
+Time limits are at least three times what a laptop measures, so they catch a real regression
+without failing on a slow CI machine. Compare timings on one machine, not across machines.
+A server that does not start, or whose log cannot be read, is an error (exit 2). A session
+that ends early once all have begun is a failed run, and the summary says what it said.
 
 `tests/test_quality_eval.py` shows that the benchmark notices a fault: `tests/relay.py`
 stands between the client and the server and spoils what passes, one way at a time (a
@@ -62,7 +65,9 @@ make agent-eval-claude MODEL=claude-sonnet-5-5 EFFORT=low
 ```
 
 The `claude` agent asks the API to fall back to another model if a request is declined by
-a safety classifier (`fallbacks: "default"`), and records a decline that still happens.
+a safety classifier (`fallbacks: "default"`), and records a decline that still happens. A
+task that the API fails is a failed task, and if the run has to stop, the finished tasks are
+written to `--out` all the same.
 
 ## Run it
 
@@ -97,16 +102,16 @@ with.
 | Its stdio server starts for a user the scope file does not list | one case shows such a user is offered nothing and refused everything |
 | Its sample ticketing system holds the tickets in `TICKET_MCP_TEST_TICKETS_FILE`, takes `TICKET_MCP_TEST_BACKEND_DELAY_MS` to answer, and writes each request to `TICKET_MCP_TEST_BACKEND_LOG` | the benchmark and the gate bring their own tickets, and a write is graded by what reached the ticketing system |
 
-`internal/testserver` is the Go one, built only with `-tags testserver`. `evals/testserver.py`
-is the Python one, is in no package, and has the first two alone; the benchmark and the
-agent eval stop with an error on a server that keeps no record of its requests. The program
-must also keep
-state in the Python server's SQLite layout, at its schema version: the runner reads the
-audit log from the file itself, read only, and recomputes the chain with code of its own
-(`evals/audit.py`), so a server cannot certify its own log and nothing repairs it first. It gets
-a clean environment, so a developer's `TICKET_MCP_*` or ticketing settings never reach
-it. Each user has a server process of their own with its own copy of the sample tickets,
-so a case cannot rely on one user seeing another's write.
+`internal/testserver` is the Go one, built only with `-tags testserver`.
+`evals/testserver.py` is the Python one, is in no package, and has the first two alone; the
+benchmark and the agent eval stop with an error on a server that keeps no record of its
+requests. The program must also keep state in the Python server's SQLite layout, at its
+schema version: the runner reads the audit log from the file itself, read only, and
+recomputes the chain with code of its own (`evals/audit.py`), so a server cannot certify its
+own log and nothing repairs it first. It gets a clean environment, so a developer's
+`TICKET_MCP_*` or ticketing settings never reach it. Each user has a server process of their
+own with its own copy of the sample tickets, so a case cannot rely on one user seeing
+another's write.
 
 ### Golden vectors
 
@@ -126,12 +131,21 @@ A port must take note that some loose types are accepted, not refused: `"5"`, `5
 `scripts/eval_gate.sh` runs the cases twice: once on the Go server built from the working
 tree, and once on the one built from the base revision, with the `config/scopes.toml` of
 that revision. Both runs use the working tree's cases and sample tickets, so a change to
-those is never mistaken for a change to the server. The gate policy is read from the base
-revision when it exists there, so a pull request cannot loosen the rule it is judged by.
+those is never mistaken for a change to the server. (A base revision from before the test
+build read `TICKET_MCP_TEST_TICKETS_FILE` still serves the tickets it was built with.) The
+gate policy is read from the base revision when it exists there, so a pull request cannot
+loosen the rule it is judged by.
 
-A pull request can still remove or edit a case, or change the script, and the gate then
-judges it by what is left. The report names every case of the base branch that is gone or
-reads differently; whether that is right is for a reviewer to say.
+A pull request can still remove or edit a case, change the sample tickets that a case
+depends on (one about hidden text shows nothing once its ticket has none), or change the
+script, and the gate then judges it by what is left. The report names every case of the base
+branch that is gone or reads differently, and every sample ticket or article that differs;
+whether that is right is for a reviewer to say.
+
+If the server of the base revision cannot be built or started, the change that repairs it
+must still be able to pass: the gate then holds this one to the policy's floor alone, which
+is every case, and the report says so and why. A change whose own server does not start is
+an error.
 
 ## The policy, and why it is strict
 
