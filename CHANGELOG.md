@@ -5,6 +5,15 @@ change what tools return.
 
 ## Unreleased
 
+### Changed
+
+- The documents describe the Go server as the server. What was listed as its differences from
+  the Python one is now in `docs/REFERENCE.md`, as how it works. Cedar policies went with the
+  Python server; the same page says what to use instead.
+- Every control in `docs/controls.toml` rests on tests of the Go server and on eval cases.
+- `make live-check` runs `ticket-mcp live-check`, a command that comes with every release. It
+  also checks with `SERVICENOW_AUTH=per-user`, as the user `TICKET_MCP_USER` names.
+
 ### Security
 
 - Both servers: `mode` and `auto-approve` store the switch and its audit entry in one

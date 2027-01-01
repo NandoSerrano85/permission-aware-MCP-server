@@ -16,7 +16,7 @@ A case passes only if all three do. The cases are in `golden.jsonl`, one per lin
 
 **Quality benchmark** (`evals/quality.py`, limits in `evals/quality.toml`). Generated ticket
 sets of known content (long descriptions, hidden characters, text that must survive) run
-through a real MCP client, against the Go server over stdio. Ground truth for cleaned text
+through a real MCP client, against the server over stdio. Ground truth for cleaned text
 comes from `reference_clean`, a separate statement of the output rule. The tests hold it to
 the golden vectors that the Go server is held to, every Unicode code point among them, and
 to the Python server's own rule on random text. Every timed answer is compared with the
@@ -73,7 +73,7 @@ written to `--out` all the same.
 
 ```bash
 make eval        # every case on this tree; fails unless all pass
-make eval-gate   # the Go server of this tree against the one of
+make eval-gate   # the server of this tree against the one of
                  # origin/main, case by case (BASE=<ref> for another)
 ```
 

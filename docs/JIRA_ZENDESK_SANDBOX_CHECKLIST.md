@@ -1,10 +1,9 @@
-# Checking the Go server's Jira and Zendesk backends against a test site
+# Checking the Jira and Zendesk backends against a test site
 
-**Status: not yet run.** The Go server's Jira Service Management and Zendesk backends were
-built from each vendor's REST reference and are tested against stand-ins. Their tests show
-that they send what the Python server sends. They do not show that a site accepts those
-requests, or that it answers as the stand-ins do. This list is how to find out. **Run it
-before the Go server is pointed at a site that matters: until it has been run and
+**Status: not yet run.** The Jira Service Management and Zendesk backends were built from each
+vendor's REST reference and are tested against stand-ins. Their tests do not show that a site
+accepts their requests, or that it answers as the stand-ins do. This list is how to find out.
+**Run it before the server is pointed at a site that matters: until it has been run and
 recorded, treat both backends as untried.**
 
 On 2026-12-28 the requests and the answers they expect were read against each vendor's
@@ -29,8 +28,7 @@ or a Zendesk trial or sandbox. Never against the site your customers write to.
 `docs/SERVICENOW_SANDBOX_CHECKLIST.md` has an `ask` function that calls one tool over
 stdio and prints the answer. It works here unchanged.
 
-The Python server's `TICKET_MCP_BACKEND=jira make live-check` (or `zendesk`) reads from
-the site without writing. It is worth running first: the two send the same requests.
+`build/ticket-mcp live-check` reads from the site without writing. Run it first.
 
 ## 1. Starting
 

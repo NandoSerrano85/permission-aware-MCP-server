@@ -1,9 +1,8 @@
-# Checking the Go server's ServiceNow backend against a sandbox
+# Checking the ServiceNow backend against a sandbox
 
-**Status: not yet run.** The Go server's ServiceNow backend was built from ServiceNow's
-REST reference and is tested against stand-ins. Its tests show that it sends what the
-Python server sends. They do not show that an instance accepts those requests, or that
-it answers as the stand-ins do. This list is how to find out, before the Go server is
+**Status: not yet run.** The ServiceNow backend was built from ServiceNow's REST reference and
+is tested against stand-ins. Its tests do not show that an instance accepts its requests, or
+that it answers as the stand-ins do. This list is how to find out, before the server is
 pointed at an instance that matters.
 
 Run it against a sandbox: a personal developer instance, or a sub-production instance.
@@ -35,8 +34,8 @@ ask() {  # ask <tool> '<arguments as JSON>'
 
 For example: `ask search_tickets '{"text":"wifi"}'`.
 
-The Python server's `make live-check` covers the reads of section 1 for the Python
-adapter. It is worth running first: the two send the same requests.
+`build/ticket-mcp live-check` covers most of the reads of section 1, and prints no ticket
+text. Run it first.
 
 ## 1. Reads, with the shared account
 

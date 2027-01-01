@@ -12,7 +12,8 @@ write without approval, read outside its scope, or change the audit log unnotice
 Include what you did, what you expected the server to refuse, and what it did instead. A
 failing test is the most useful report.
 
-Only the latest version on `main` is maintained.
+Only the latest version on `main` is maintained. The Python source under `src/` is no longer
+the server and is about to be removed.
 
 ## What counts
 
@@ -25,5 +26,6 @@ Known limits worth repeating:
 
 - An agent with a shell on the operator's machine can run the approval command itself.
 - Anyone who can edit the state file can rewrite the audit log and its head together.
-  Only a head kept elsewhere detects that.
-- Identity is a configured user name, and the backend account is shared.
+  Only a signed checkpoint or a head kept elsewhere detects that.
+- Over stdio, identity is a configured user name. The backend account is shared, unless
+  `SERVICENOW_AUTH=per-user` is set.

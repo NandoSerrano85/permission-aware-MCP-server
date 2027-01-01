@@ -6,19 +6,19 @@ Where this server is today, what has to be true before each next step, and what 
 
 | Dimension | Now |
 |---|---|
-| Transport | stdio, one process per user |
-| Identity | A user name in an environment variable |
-| Backend credentials | One service account, basic authentication |
-| Approval | A terminal command on the same machine |
-| State | One SQLite file: pending changes and the audit log |
-| Tools | Three reads and one guarded write, on incidents and knowledge articles |
-| Verified against | A synthetic backend and a stand-in HTTP transport |
+| Transport | stdio for one user, or HTTP for many (`serve --http`) |
+| Identity | A user name in the environment over stdio; over HTTP, the subject of a token that your authorization server issued |
+| Backend credentials | One service account, or with ServiceNow each person's own (`SERVICENOW_AUTH=per-user`) |
+| Approval | A terminal command, a web page, Slack, or the operator's phone; two to five operators for a high-risk change |
+| State | One SQLite file, or PostgreSQL shared by any number of servers and tenants |
+| Tools | Three reads and one guarded write, on tickets and knowledge articles; ten others in front of an issue tracker |
+| Verified against | A synthetic backend, stand-ins for each vendor, and a real PostgreSQL. No live instance, identity provider, Slack workspace or trace collector |
 
 ## Stage 1: prove it against a live instance
 
 **Unlocked by:** a ServiceNow developer instance.
 
-- Run `make live-check`. It is read-only and prints counts and field names, never ticket text.
+- Run `ticket-mcp live-check`. It is read-only and prints counts and field names, never ticket text.
 - Fix what differs. The likeliest candidates are listed under "Limits" in the README.
 - Create a dedicated ServiceNow user for the server with the smallest role that can read incidents and add work notes. Do not use the instance's admin account.
 - Run one approved write by hand and confirm the work note and the audit entry agree.
@@ -40,13 +40,11 @@ Where this server is today, what has to be true before each next step, and what 
 
 **Unlocked by:** more than one user.
 
-This is the on-behalf-of flow the project brief left as a next step.
-
-**Status:** the first half is built. `ticket-mcp serve --http` is a resource server that
-checks every token's signature, issuer, expiry and audience, takes the user from `sub`
-alone, and asks for `tickets:write` before a write. ServiceNow still sees the shared
-integration account (option A in `reports/MCP server product roadmap.md`); per-user
-ServiceNow tokens for writes are what remains.
+**Status:** built, and tested against stand-ins. `ticket-mcp serve --http` is a resource
+server that checks every token's signature, issuer, expiry and audience, takes the user from
+`sub` alone, and asks for `tickets:write` before a write. With `SERVICENOW_AUTH=per-user`,
+ServiceNow is called as that person through its JWT bearer grant. Still to do: a run against
+a real identity provider and a real instance. What it was built to do:
 
 - Serve over Streamable HTTP. The server becomes an OAuth resource server: it accepts only access tokens issued for it, and validates the audience on every request [3].
 - Never pass the client's token through to ServiceNow. The specification forbids token passthrough, because the downstream system can no longer tell who is calling or apply its own limits [3]. Exchange the user's identity for a ServiceNow token scoped to that user instead.
@@ -59,6 +57,12 @@ ServiceNow tokens for writes are what remains.
 ## Stage 4: approval that scales past a terminal
 
 **Unlocked by:** stage 3, so the approver has a real identity.
+
+**Status:** built, and tested against stand-ins: an approval page with an operators' console,
+a Slack message with a button, and a push to the operator's phone. High-risk changes need two
+to five different operators, none of them the person the agent acts for. Low-risk ones can be
+approved automatically while an operator has that switched on, and operators who approve faster
+than they can read are flagged. Elicitation is not built. What it was built to do:
 
 - An approval page or chat message that shows the same exact-change preview and requires the approver's own sign-in.
 - Separation of duties as policy: the approver must not be the user the agent is acting for, for the changes that warrant it.
@@ -76,12 +80,13 @@ cursors, the mode switch and the audit log live in PostgreSQL. The single-use cl
 one conditional `UPDATE`, appends lock the head row so every replica writes one chain,
 and triggers make the log append-only for every role. Rate limits are counted in the same
 store, per user and for all users, and a ServiceNow 429 holds the account for every
-replica until its `Retry-After`. Still to do: publishing the chain head outside the
-database.
+replica until its `Retry-After`. `ticket-mcp audit checkpoint` signs the newest entry, to be
+kept where the operator cannot change it, and `audit export` writes the log for a SIEM. Still
+to do: scopes from the identity provider's groups, and sending entries out as they are written
+instead of in batches.
 
 - Pending changes move to a shared database. The single-use claim is already one conditional `UPDATE`, which carries over unchanged.
 - Audit entries are shipped to append-only storage as they are written, with the chain head published on a schedule so a rewritten log is detectable without an operator keeping it by hand.
-- Rate limits move from per-process memory to a shared counter keyed by user. Done.
 - Scopes come from the identity provider's groups, not a file on the server's disk.
 
 **What breaks first:** the hash chain under concurrency. A single writer makes chaining trivial; many writers need either one sequencer or a chain per partition.
@@ -96,18 +101,16 @@ database.
 
 ## What not to build yet
 
-- More than four tools. The threat model is small enough to hold in your head; that is worth more than coverage.
-- A web console, before identity exists to protect it.
-- Automatic approval of "safe" changes. Decide what safe means from stage 2's measurements.
-- A custom OAuth implementation, ever.
+- More than four ticket tools. Their threat model is small enough to hold in your head; that is worth more than coverage.
+- A wider automatic approval. It covers a note on a low-priority ticket, while an operator has it on. Decide what else is safe from stage 2's measurements.
+- An authorization server of its own, ever.
 
 ## Order of work
 
-| Order | Stage | Reason |
+| Order | What | Reason |
 |---:|---|---|
 | 1 | Stage 1, live checks | Nothing else is credible until this passes |
 | 2 | Stage 2, a real model | Produces the number people will ask for: how often does a model try? |
-| 3 | Stage 3, on-behalf-of | The largest remaining weakness is the shared service account |
-| 4 | Stage 5, durable audit | Needed before more than one process |
-| 5 | Stage 4, approval beyond a terminal | Needs stage 3's identities |
-| 6 | Stage 6, more tools | Last, and one at a time |
+| 3 | Stages 3 and 4 against real services | The identity provider, Slack and the phone have only been stand-ins: each has a checklist beside this file |
+| 4 | The rest of stage 5 | Scopes from the identity provider's groups take the policy off the server's disk |
+| 5 | Stage 6, more tools | Last, and one at a time |

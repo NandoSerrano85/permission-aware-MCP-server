@@ -2,8 +2,8 @@
 
 What this server defends against, where the trust boundaries are, and what it leaves to
 the deployment. The controls, with the tests and eval cases that prove each one, are in
-[controls.toml](controls.toml); `tests/test_controls.py` fails if any of that evidence
-disappears.
+[controls.toml](controls.toml); `internal/repository/repository_test.go` fails if any of
+that evidence disappears.
 
 ## Assets
 
@@ -40,7 +40,7 @@ disappears.
 | I | Learning which hidden tickets exist | Same answer for hidden and missing; search filters before the limit, and pages are filled with in-scope tickets only (C03, C14) |
 | D | A loop floods the backend | Per-user and all-users call limits counted in the shared state store, so replicas cannot multiply them (C11) |
 | E | The model approves its own change | No token ever crosses this boundary; approval happens at the terminal (C01, C04) |
-| E | A change the per-user lists allow but the ticket's state or priority should not, such as a critical ticket closed by an agent | Cedar policies over the ticket as it is now, checked at the preview and again at the commit; checked against the schema at start, and a policy that fails refuses the request (C28) |
+| E | A change the per-user lists allow but the ticket's state or priority should not, such as a critical ticket closed by an agent | The scope file's high-risk states and priorities need two to five operators, none of them the person who asked (C21). **What remains:** no rule here can depend on the state a ticket is in now; that is the ticketing system's to enforce, and a write it undoes is reported (C20) |
 
 **2. Ticketing system → model (ticket text).** Text written by anyone with a ticket.
 
@@ -79,7 +79,7 @@ over an API with different ways to get them wrong. Both use one integration acco
 | | Threat | Answer |
 |---|---|---|
 | I | Credentials sent to the wrong host | HTTPS to `atlassian.net` or `zendesk.com` only, no redirects, never in errors, logs or spans (C10, C32) |
-| I | Ticket numbers, search words or the site's address in the server's log | The HTTP library's request logging is turned down, for every system including ServiceNow (C32) |
+| I | Ticket numbers, search words or the site's address in the server's log | Requests to a ticketing system are not logged, and no error holds an address (C10, C32) |
 | E | A search term adds clauses, or an empty group list searches everything | Only the term's letters and digits reach the query; without a group to name, nothing is sent (C32) |
 | E | A ticket number walks to another API path | It must be an issue key or a ticket id (C32) |
 | I | An internal note is shown to the customer | Jira: `public: false`, and only an internal comment counts on re-read. Zendesk: `public: false` sent with every comment, and only a private one counts. A note found where the customer can read it is reported as such and logged as `mismatch`, after the fact: nothing can unsend it (C32) |
@@ -140,15 +140,15 @@ over an API with different ways to get them wrong. Both use one integration acco
 |---|---|---|
 | E | An agent sends push after push until someone presses yes | A few a minute per operator and per requester, and ten minutes without any after a rejection, both kept in the state store and so shared by every process on it; one unanswered push per operator in each process (C31) |
 | T | The operator approves a short message that hides part of the change | Only a change that fits in the binding message is pushed, never shortened; more only where the deployment says the app shows `authorization_details` (C31) |
-| R | An operator's "no" is lost: someone else approves before the server hears it, or the push is about to run out | In the Go server the device is still asked after an approval elsewhere, and a "no" closes the change if it is not committed yet; one read up to three seconds before the push runs out counts, and a passing fault of the state store does not lose it. One given after the last question is not heard, and the push then approves nothing (C31) |
+| R | An operator's "no" is lost: someone else approves before the server hears it, or the push is about to run out | The device is still asked after an approval elsewhere, and a "no" closes the change if it is not committed yet; one read up to three seconds before the push runs out counts, and a passing fault of the state store does not lose it. One given after the last question is not heard, and the push then approves nothing (C31) |
 | S | An approval from someone other than the operator asked | The ID token must be signed by the issuer, for the push client, with that operator's `sub` (C31) |
-| S | An earlier approval is passed off as the answer to this request | An ID token names no change. The provider gives it for this request's id, over TLS, to the client that asked. The Go server also refuses one made before the operator was asked (C31) |
-| I | The discovery document sends the client secret somewhere it can be read | Only `https`, or `http` on this machine; no redirect is followed. In the Go server the name `localhost` must lead to a loopback address, and nothing for this machine goes through a proxy (C31) |
+| S | An earlier approval is passed off as the answer to this request | An ID token names no change. The provider gives it for this request's id, over TLS, to the client that asked. The server also refuses one made before the operator was asked (C31) |
+| I | The discovery document sends the client secret somewhere it can be read | Only `https`, or `http` on this machine; no redirect is followed. The name `localhost` must lead to a loopback address, and nothing for this machine goes through a proxy (C31) |
 | T | The change is altered while the phone is asking | The approval is of the fingerprint sent; a different stored change is refused (C31, C04) |
 | T | Someone who can write the state store alters a change a push released | The stored token is derived from the client secret, which is not stored; a changed change no longer matches it (C31) |
 | E | A change released by push is committed without the person wanting it yet | Accepted: the operator approved that exact change, and only an agent signed in as the requester can commit it, once, before it expires. It can do so as soon as the change is approved. An operator who thinks again can switch the server to `read-only`, which stops every commit |
 | I | The auth request id or ID token leaks | Both stay in memory and are never logged or audited (C31) |
-| D | An identity provider that is slow, or answers without end, holds up previews | In the Go server one call takes 10 seconds at most, and 1 MiB of an answer is read; operators are asked in turn, and the limit of three a minute for one requester bounds how many. A provider in trouble is asked once for a preview, not once for each operator (C31) |
+| D | An identity provider that is slow, or answers without end, holds up previews | One call takes 10 seconds at most, and 1 MiB of an answer is read; operators are asked in turn, and the limit of three a minute for one requester bounds how many. A provider in trouble is asked once for a preview, not once for each operator (C31) |
 
 **6. Server ↔ shared PostgreSQL state (`TICKET_MCP_STATE_URL`).** Every replica, and the operator's `approve`.
 
@@ -164,11 +164,11 @@ over an API with different ways to get them wrong. Both use one integration acco
 
 | | Threat | Answer |
 |---|---|---|
-| I | Ticket text, work notes, search text or arguments copied into spans | Spans hold names, outcomes, ids, counts and status codes only; the SDK's own middleware, which records exception messages and caller-chosen tool names, is replaced (C24) |
+| I | Ticket text, work notes, search text or arguments copied into spans | Spans hold names, outcomes, ids, counts and status codes only; an error is recorded by its type, and a tool this server does not have as `unknown` (C24) |
 | I | An approval token, a credential or the ServiceNow address in a span | Never set as an attribute; ServiceNow spans name the table only, Slack spans the method (C24) |
 | I | Who did what readable by everyone with the collector | Spans carry the random session id and audit sequence numbers, never user or operator names (C24) |
 | T | A caller picks its own trace id through `_meta` or `traceparent` | Accepted, as W3C intends; it joins spans to a trace and changes nothing else. The audit log stays the record |
-| I | A collector, or whoever answers in its place, sends the server elsewhere or has its answer logged, and the key for the collector goes with it | The Go server follows no redirect, and logs the status of an answer and never its words or the address. A certificate or header setting it cannot use stops it at startup, and headers sent over plain http to another machine are warned of (C24) |
+| I | A collector, or whoever answers in its place, sends the server elsewhere or has its answer logged, and the key for the collector goes with it | The server follows no redirect, and logs the status of an answer and never its words or the address. A certificate or header setting it cannot use stops it at startup, and headers sent over plain http to another machine are warned of (C24) |
 | D | A collector that is slow, gone or hostile holds up calls or fills memory or the log | Spans wait in a queue of limited length and are dropped and counted when it is full; an answer is read to 64 KiB; a wait the collector asks for is 10 minutes at most; stopping takes 5 seconds at most (C24) |
 
 **7. Release → user (supply chain).**
@@ -239,7 +239,7 @@ rejects it through the approval API; on approval the server has the tracker writ
 |---|---|---|
 | S | Anyone who can reach the tracker poses as an agent | The tracker's agent routes answer only to this server's secret, of which the tracker keeps a SHA-256; an agent's own sign-in is refused by the tracker (C36; proven in the tracker's repository) |
 | I | The secret or a person's token leaks | The address must be HTTPS or this machine; redirects are not followed; neither is logged or put in an error. A person's token is passed to the tracker and never stored (C36) |
-| T | Proposals mix with a ticket server's changes | A tracker server does not start without a state store and scope file named for it. It marks an empty store as its own and refuses one that has a ticket server's records; the Go ticket server and its operator commands refuse a marked store. The Python server does not read the mark: keeping it off a tracker server's store is left to configuration (C36) |
+| T | Proposals mix with a ticket server's changes | A tracker server does not start without a state store and scope file named for it. It marks an empty store as its own and refuses one that has a ticket server's records; a ticket server and its operator commands refuse a marked store (C36) |
 
 Not covered: the server process itself. Someone who can run code in it can make routine
 writes as any agent, and can store a proposal that misstates what a field read; they
@@ -317,9 +317,8 @@ history at the tracker, which names the proposal id.
 - **Messages that are not calls.** A `tools/call` with no id, or one that cannot be sent
   back, is not a request: nothing runs, and it is dropped or answered with an error, not
   audited. The same goes for a line whose id or method cannot be read: one that is not
-  JSON, holds a whole number of more than 4,300 digits, or, in the Go server, is longer
-  than its limit. Python before 3.14 also cannot read them past some thousand levels of
-  nesting.
+  JSON, holds a whole number of more than 4,300 digits, or is longer than the
+  server's limit.
 - **Shadow servers and inter-agent messaging** (MCP09, ASI07): governance of the
   deploying organisation, not of one server.
 - **The client's own behaviour**, such as whether it shows tool annotations or asks the

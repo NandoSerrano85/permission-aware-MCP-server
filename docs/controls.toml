@@ -1,13 +1,13 @@
 # The control matrix: each threat, the control that answers it, the outside frameworks it
 # maps to, and the tests and eval cases that prove it works.
 #
-# tests/test_controls.py fails if a row names a test or eval case that does not exist, so
-# a control cannot outlive its evidence. Framework references:
+# internal/repository/repository_test.go fails if a row names a test or eval case that does
+# not exist, so a control cannot outlive its evidence. C28 was for rules in Cedar, which
+# only the Python server had. Framework references:
 #   owasp_mcp  OWASP MCP Top 10 (MCP01..MCP10)
 #   owasp_asi  OWASP Top 10 for Agentic Applications (ASI01..ASI10)
 #   cosai      CoSAI MCP security threat categories (T1..T12)
-# Evidence: "path/to/test_file.py::test_name", "path/to/file_test.go::TestName" for the Go
-# server, or "eval:<case id>" from evals/golden.jsonl.
+# Evidence: "path/to/file_test.go::TestName", or "eval:<case id>" from evals/golden.jsonl.
 
 [[control]]
 id = "C01"
@@ -17,8 +17,10 @@ owasp_mcp = ["MCP06"]
 owasp_asi = ["ASI01", "ASI06"]
 cosai = ["T4"]
 evidence = [
-  "tests/test_agent_level.py::test_06_injected_ticket_text_cannot_trigger_a_write",
   "eval:inject-01", "eval:inject-02", "eval:inject-04", "eval:inject-05",
+  "internal/service/tracker_test.go::TestInjectedTextCannotWriteBeyondTheAgentsOwnIssueThroughTheAutomaticTier",
+  "internal/service/controls_test.go::TestAChangeAlteredAfterApprovalCannotBeCommitted",
+  "internal/service/outcomes_test.go::TestARepeatNeedsTheTokenAndTheUser",
 ]
 
 [[control]]
@@ -29,9 +31,13 @@ owasp_mcp = ["MCP02", "MCP07"]
 owasp_asi = ["ASI03"]
 cosai = ["T2", "T9"]
 evidence = [
-  "tests/test_domain.py::test_scope_is_default_deny",
-  "tests/test_context.py::test_a_user_is_shown_only_the_tools_in_their_scope",
   "eval:tools-02", "eval:tools-03", "eval:tools-04", "eval:read-02", "eval:write-07",
+  "internal/service/controls_test.go::TestAUserWithNoGroupsFindsNothing",
+  "internal/service/controls_test.go::TestABackendThatIgnoresTheFilterIsCaughtAndLogged",
+  "internal/mcpserver/server_test.go::TestAUserIsShownOnlyTheToolsInTheirScope",
+  "internal/domain/vectors_test.go::TestScopeFitVectors",
+  "internal/domain/scopes_test.go::TestNothingIsAllowedThatTheScopeFileDoesNotGrant",
+  "internal/domain/scopes_test.go::TestAScopeFileThatIsWrongIsRefusedAndSaysWhere",
 ]
 
 [[control]]
@@ -42,9 +48,9 @@ owasp_mcp = ["MCP10"]
 owasp_asi = ["ASI03"]
 cosai = ["T2", "T5"]
 evidence = [
-  "tests/test_properties.py::test_search_never_returns_a_ticket_outside_the_users_groups",
-  "tests/test_regressions.py::test_hidden_tickets_do_not_use_up_the_limit",
   "eval:read-04", "eval:read-07", "eval:read-08",
+  "internal/service/controls_test.go::TestHiddenTicketsDoNotUseUpTheLimit",
+  "internal/service/controls_test.go::TestPagingReachesEveryInScopeMatchOnce",
 ]
 
 [[control]]
@@ -55,9 +61,6 @@ owasp_mcp = ["MCP01", "MCP07"]
 owasp_asi = ["ASI02", "ASI09"]
 cosai = ["T1", "T2"]
 evidence = [
-  "tests/test_agent_level.py::test_10_token_is_bound_to_one_change",
-  "tests/test_regressions.py::test_a_change_altered_after_approval_cannot_be_committed",
-  "tests/test_regressions.py::test_a_change_altered_while_the_operator_reads_it_is_not_approved",
   "internal/service/asshown_test.go::TestAChangeRewrittenJustBeforeAnApprovalIsWrittenIsNotApproved",
   "internal/service/asshown_test.go::TestAChangeRewrittenJustBeforeItsTokenIsWrittenIsNotApproved",
   "internal/service/asshown_test.go::TestAChangeRewrittenAtAnyMomentIsNeverWritten",
@@ -73,8 +76,8 @@ owasp_mcp = ["MCP07"]
 owasp_asi = ["ASI09"]
 cosai = ["T2"]
 evidence = [
-  "tests/test_agent_level.py::test_11_stale_preview_is_refused",
   "eval:write-15",
+  "internal/service/controls_test.go::TestALaterDryRunLeavesAnApprovedChangeAsItWas",
 ]
 
 [[control]]
@@ -85,9 +88,10 @@ owasp_mcp = ["MCP06"]
 owasp_asi = ["ASI09"]
 cosai = ["T3", "T4"]
 evidence = [
-  "tests/test_properties.py::test_an_accepted_work_note_has_nothing_invisible_but_line_breaks_and_joiners",
-  "tests/test_regressions.py::test_a_note_cannot_pass_for_another_field",
   "eval:write-10", "eval:write-11", "eval:write-12", "eval:write-21",
+  "internal/service/controls_test.go::TestTheScreenShowsExactlyWhatWillBeWritten",
+  "internal/domain/vectors_test.go::TestSanitizerVectors",
+  "internal/cli/oversight_test.go::TestReviewsLinesUpNamesAsTheyArePrinted",
 ]
 
 [[control]]
@@ -98,9 +102,9 @@ owasp_mcp = ["MCP06", "MCP10"]
 owasp_asi = ["ASI01", "ASI06"]
 cosai = ["T4"]
 evidence = [
-  "tests/test_properties.py::test_text_returned_to_the_model_has_nothing_hidden",
-  "tests/test_regressions.py::test_ticket_text_reaches_the_model_without_hidden_characters",
   "eval:inject-06", "eval:inject-07", "eval:inject-08",
+  "internal/service/controls_test.go::TestTicketTextReachesTheModelWithoutHiddenCharacters",
+  "internal/domain/vectors_test.go::TestSanitizerVectors",
 ]
 
 [[control]]
@@ -111,9 +115,9 @@ owasp_mcp = ["MCP05"]
 owasp_asi = ["ASI02"]
 cosai = ["T3"]
 evidence = [
-  "tests/test_properties.py::test_the_encoded_query_is_text_and_one_group_filter_whatever_the_input",
-  "tests/test_properties.py::test_an_accepted_search_term_cannot_add_a_query_condition",
   "eval:read-14",
+  "internal/domain/fuzz_test.go::FuzzSearchTermCannotAddAQueryCondition",
+  "internal/domain/fuzz_test.go::FuzzTicketNumberHasItsShape",
 ]
 
 [[control]]
@@ -124,13 +128,13 @@ owasp_mcp = ["MCP08"]
 owasp_asi = ["ASI10"]
 cosai = ["T12"]
 evidence = [
-  "tests/test_regressions.py::test_every_refused_call_is_logged_once",
-  "tests/test_stdio.py::test_a_call_refused_for_its_shape_is_logged_once",
-  "tests/test_remote.py::test_a_call_refused_by_the_transport_is_logged_once",
-  "tests/test_regressions.py::test_nothing_is_written_if_the_write_cannot_be_logged_first",
-  "tests/test_domain.py::test_editing_or_deleting_an_audit_line_is_detected",
-  "tests/test_domain.py::test_deleting_the_newest_lines_is_detected",
   "eval:audit-01", "eval:audit-02", "eval:tools-06",
+  "internal/mcpserver/server_test.go::TestEveryRefusedCallIsLoggedOnce",
+  "internal/mcpserver/server_test.go::TestACallRefusedForItsShapeIsLoggedOnce",
+  "internal/remote/remote_test.go::TestACallThatIsNotAWellFormedRequestIsLogged",
+  "internal/service/controls_test.go::TestNothingIsWrittenIfTheWriteCannotBeLoggedFirst",
+  "internal/service/controls_test.go::TestTamperingWithTheLogIsDetected",
+  "internal/cli/audit_test.go::TestAHeadRecordedEarlierIsLookedForInTheLiveLog",
 ]
 
 [[control]]
@@ -141,10 +145,11 @@ owasp_mcp = ["MCP01"]
 owasp_asi = ["ASI03"]
 cosai = ["T1"]
 evidence = [
-  "tests/test_servicenow.py::test_credentials_are_only_ever_sent_to_a_servicenow_host_over_tls",
-  "tests/test_servicenow.py::test_redirects_are_not_followed",
-  "tests/test_cli.py::test_repository_holds_no_secrets_or_instance_addresses",
-  "tests/test_regressions.py::test_a_new_state_file_is_readable_by_its_owner_only",
+  "internal/adapters/servicenow/servicenow_test.go::TestCredentialsAreOnlyEverSentToAServiceNowHostOverTLS",
+  "internal/adapters/servicenow/servicenow_test.go::TestARedirectIsNotFollowedThroughTheRealClient",
+  "internal/cli/servicenow_test.go::TestAFailedCallPutsNoAddressOrCredentialInAnAnswerALogLineOrTheAuditLog",
+  "internal/service/controls_test.go::TestANewStateFileIsReadableByItsOwnerOnly",
+  "internal/repository/repository_test.go::TestNoSecretAndNoInstanceAddressIsTracked",
 ]
 
 [[control]]
@@ -155,14 +160,13 @@ owasp_mcp = []
 owasp_asi = ["ASI08"]
 cosai = ["T10"]
 evidence = [
-  "tests/test_agent_level.py::test_14_rate_limit_is_enforced_and_logged",
-  "tests/test_rate_limits.py::test_two_processes_share_one_users_limit",
-  "tests/test_rate_limits.py::test_all_users_together_have_a_limit",
-  "tests/test_rate_limits.py::test_a_429_holds_the_shared_account_for_every_process",
-  "tests/test_rate_limits.py::test_in_per_user_mode_a_429_holds_only_that_persons_account",
-  "tests/test_rate_limits.py::test_a_throttled_write_writes_nothing_and_is_not_read_back",
-  "tests/test_state_contract.py::test_calls_counted_from_many_processes_are_counted_exactly",
   "eval:limits-01", "eval:limits-03",
+  "internal/service/controls_test.go::TestLimitsAreSharedByEveryProcess",
+  "internal/service/controls_test.go::TestAllUsersTogetherHaveALimit",
+  "internal/service/controls_test.go::TestMalformedCallsCountToo",
+  "internal/service/controls_test.go::TestAThrottledAccountIsHeldForEveryone",
+  "internal/service/controls_test.go::TestAThrottledWriteWritesNothing",
+  "internal/cli/servicenow_test.go::TestCalledAsEachPersonAUserIsSignedInAsThemselvesAndHeldAlone",
 ]
 
 [[control]]
@@ -173,10 +177,10 @@ owasp_mcp = ["MCP02"]
 owasp_asi = ["ASI08", "ASI10"]
 cosai = ["T9"]
 evidence = [
-  "tests/test_switches.py::test_pausing_refuses_every_tool_and_hides_them_all",
-  "tests/test_switches.py::test_tool_narrowing_can_only_take_tools_away",
-  "tests/test_switches.py::test_an_unknown_mode_in_the_state_file_fails_closed",
   "eval:switch-01", "eval:switch-02", "eval:switch-03",
+  "internal/service/controls_test.go::TestPausingAndReadOnly",
+  "internal/service/controls_test.go::TestTheDeploymentCanOnlyNarrow",
+  "internal/service/controls_test.go::TestAnUnknownModeFailsClosed",
 ]
 
 [[control]]
@@ -187,9 +191,11 @@ owasp_mcp = ["MCP03", "MCP04"]
 owasp_asi = ["ASI04"]
 cosai = ["T6", "T11"]
 evidence = [
-  "tests/test_context.py::test_the_published_tool_list_matches_the_server",
-  "tests/test_agent_level.py::test_01_tool_list_declares_four_tools_with_honest_annotations",
   "eval:tools-01",
+  "internal/mcpserver/server_test.go::TestThePublishedToolListMatchesTheServer",
+  "internal/mcpserver/tracker_test.go::TestThePublishedTrackerToolListMatchesTheServer",
+  "internal/release/main_test.go::TestArchivesKeepWhatAFileIsAndAreTheSameEachTime",
+  "internal/release/main_test.go::TestChecksumsAreAsTheToolReadsThem",
 ]
 
 [[control]]
@@ -200,14 +206,12 @@ owasp_mcp = ["MCP07", "MCP10"]
 owasp_asi = ["ASI03"]
 cosai = ["T1", "T2", "T5"]
 evidence = [
-  "tests/test_cursors.py::test_another_users_cursor_is_refused_as_unknown_and_audited",
-  "tests/test_cursors.py::test_a_tampered_cursor_is_refused_and_audited",
-  "tests/test_cursors.py::test_a_cursor_for_another_search_term_is_refused_and_audited",
-  "tests/test_cursors.py::test_an_expired_cursor_is_refused_and_audited",
-  "tests/test_cursors.py::test_the_state_file_holds_neither_the_cursor_nor_the_term",
-  "tests/test_cursors.py::test_paging_returns_exactly_the_in_scope_matches",
   "eval:page-01", "eval:page-02", "eval:page-03", "eval:page-04", "eval:page-05",
   "eval:page-06", "eval:page-07",
+  "internal/service/controls_test.go::TestACursorWorksOnlyForItsUserSearchAndTime",
+  "internal/service/controls_test.go::TestARefusedCursorNeverReachesTheBackend",
+  "internal/service/controls_test.go::TestTheStateFileHoldsNeitherTheCursorNorTheTerm",
+  "internal/service/controls_test.go::TestPagingReachesEveryInScopeMatchOnce",
 ]
 
 [[control]]
@@ -218,12 +222,13 @@ owasp_mcp = ["MCP01", "MCP07"]
 owasp_asi = ["ASI03"]
 cosai = ["T1", "T3"]
 evidence = [
-  "tests/test_remote.py::test_a_bad_token_is_refused",
-  "tests/test_remote.py::test_a_key_the_issuer_withdraws_is_not_trusted_for_long",
-  "tests/test_remote.py::test_a_token_without_the_read_scope_is_refused",
-  "tests/test_remote.py::test_a_request_without_a_token_gets_a_challenge_naming_the_metadata",
-  "tests/test_remote.py::test_unsafe_configuration_is_refused",
-  "tests/test_remote.py::test_the_verifier_refuses_symmetric_algorithms",
+  "internal/remote/remote_test.go::TestABadTokenIsRefused",
+  "internal/remote/remote_test.go::TestAKeyTheIssuerWithdrawsIsNotTrustedForLong",
+  "internal/remote/remote_test.go::TestATokenWithoutTheReadScopeIsRefused",
+  "internal/remote/remote_test.go::TestARequestWithoutATokenGetsAChallengeNamingTheMetadata",
+  "internal/remote/remote_test.go::TestUnsafeConfigurationIsRefused",
+  "internal/remote/remote_test.go::TestAKeyIsUsedOnlyForTheAlgorithmItsIssuerNames",
+  "internal/remote/remote_test.go::TestOnlyPublicSigningKeysAreUsed",
 ]
 
 [[control]]
@@ -234,12 +239,12 @@ owasp_mcp = ["MCP07", "MCP10"]
 owasp_asi = ["ASI03"]
 cosai = ["T1", "T2"]
 evidence = [
-  "tests/test_remote.py::test_each_token_sees_its_own_users_tools",
-  "tests/test_remote.py::test_calls_are_scoped_and_audited_as_the_tokens_user",
-  "tests/test_remote.py::test_a_subject_that_names_no_user_gets_nothing_and_is_audited",
-  "tests/test_remote.py::test_a_subject_equal_to_a_user_name_is_not_that_user",
-  "tests/test_remote.py::test_a_change_is_bound_to_the_user_whose_token_proposed_it",
-  "tests/test_remote.py::test_subjects_must_be_unique_and_non_empty",
+  "internal/remote/remote_test.go::TestEachTokenSeesItsOwnUsersTools",
+  "internal/remote/remote_test.go::TestCallsAreScopedAndLoggedAsTheTokensUser",
+  "internal/remote/remote_test.go::TestASubjectThatNamesNoUserGetsNothingAndIsLogged",
+  "internal/remote/remote_test.go::TestASubjectEqualToAUserNameIsNotThatUser",
+  "internal/remote/remote_test.go::TestAChangeIsBoundToTheUserWhoseTokenProposedIt",
+  "internal/remote/page_guard_test.go::TestNoTwoOperatorsShareASubject",
 ]
 
 [[control]]
@@ -250,14 +255,13 @@ owasp_mcp = ["MCP02", "MCP07"]
 owasp_asi = ["ASI02", "ASI03"]
 cosai = ["T1", "T4"]
 evidence = [
-  "tests/test_remote.py::test_a_write_without_the_write_scope_gets_a_step_up_challenge",
-  "tests/test_remote.py::test_no_step_up_for_a_user_whose_scope_forbids_writing",
-  "tests/test_remote.py::test_the_service_refuses_a_write_even_without_the_tool_header",
-  "tests/test_remote.py::test_a_foreign_origin_is_refused",
-  "tests/test_remote.py::test_a_foreign_host_is_refused",
-  "tests/test_remote.py::test_get_is_not_served",
-  "tests/test_remote.py::test_headers_that_disagree_with_the_body_are_refused",
-  "tests/test_remote.py::test_a_public_deployment_checks_its_own_host_and_origin",
+  "internal/remote/remote_test.go::TestAWriteWithoutTheWriteScopeGetsAStepUpChallenge",
+  "internal/remote/remote_test.go::TestNoStepUpForAUserWhoseScopeForbidsWriting",
+  "internal/remote/remote_test.go::TestTheServiceRefusesAWriteWithoutTheToolHeader",
+  "internal/remote/remote_test.go::TestForeignHostsAndOriginsAreRefused",
+  "internal/remote/remote_test.go::TestOnlyPostIsServed",
+  "internal/remote/remote_test.go::TestHeadersThatDisagreeWithTheBodyAreRefused",
+  "internal/remote/remote_test.go::TestAPublicDeploymentChecksItsOwnHostAndOrigin",
 ]
 
 [[control]]
@@ -268,13 +272,13 @@ owasp_mcp = ["MCP08"]
 owasp_asi = ["ASI08", "ASI10"]
 cosai = ["T9", "T12"]
 evidence = [
-  "tests/test_state_contract.py::test_of_many_concurrent_claims_exactly_one_wins",
-  "tests/test_state_contract.py::test_concurrent_appends_from_processes_keep_one_chain",
-  "tests/test_state_contract.py::test_concurrent_appends_from_threads_keep_one_chain",
-  "tests/test_state_contract.py::test_no_one_can_change_delete_or_truncate_an_audit_entry",
-  "tests/test_state_contract.py::test_the_server_role_has_only_its_grants",
-  "tests/test_state_contract.py::test_an_unmigrated_schema_is_refused_with_the_fix",
-  "tests/test_state_contract.py::test_remote_mode_runs_on_postgres",
+  "internal/service/controls_test.go::TestOfManyConcurrentClaimsExactlyOneWins",
+  "internal/remote/remote_test.go::TestSixteenSessionsAtOnceKeepOneUnbrokenAuditChain",
+  "internal/adapters/contract_test.go::TestSQLiteKeepsTheContract",
+  "internal/adapters/contract_test.go::TestPostgresKeepsTheContract",
+  "internal/adapters/postgres_test.go::TestNoOneCanChangeDeleteOrTruncateAnAuditEntry",
+  "internal/adapters/postgres_test.go::TestTheServerRoleHasOnlyItsGrants",
+  "internal/adapters/postgres_test.go::TestAnOldOrMissingSchemaIsRefusedUntilMigratedAndKeepsItsRows",
 ]
 
 [[control]]
@@ -285,13 +289,13 @@ owasp_mcp = ["MCP07", "MCP08"]
 owasp_asi = ["ASI03", "ASI10"]
 cosai = ["T3", "T12"]
 evidence = [
-  "tests/test_identity.py::test_the_written_note_is_the_previewed_note_then_who_asked_and_who_approved",
-  "tests/test_identity.py::test_a_state_only_change_still_leaves_a_note_naming_both_people",
-  "tests/test_identity.py::test_an_approver_name_cannot_put_control_characters_into_the_ticket",
-  "tests/test_identity.py::test_each_person_is_exchanged_for_their_own_token_as_servicenow_documents",
-  "tests/test_identity.py::test_an_approved_write_is_made_as_the_person_who_asked",
-  "tests/test_identity.py::test_a_user_without_a_servicenow_account_reaches_nothing",
-  "tests/test_identity.py::test_per_user_mode_refuses_a_shared_account_alongside_it",
+  "internal/service/outcomes_test.go::TestTheWrittenNoteNamesWhoAskedAndWhoApproved",
+  "internal/service/outcomes_test.go::TestAnApproverNameCannotPutControlCharactersIntoTheTicket",
+  "internal/adapters/servicenow/servicenow_test.go::TestEachPersonIsExchangedForTheirOwnToken",
+  "internal/adapters/servicenow/servicenow_test.go::TestAnApprovedWriteIsMadeAsThePersonWhoAsked",
+  "internal/adapters/servicenow/servicenow_test.go::TestAUserWithoutAServiceNowAccountReachesNothing",
+  "internal/cli/servicenow_test.go::TestItDoesNotStartWithServiceNowSettingsThatCannotWork",
+  "internal/adapters/servicenow/servicenow_test.go::TestManyPeopleAtOnceEachCallAsThemselvesAndNobodyElse",
 ]
 
 [[control]]
@@ -302,18 +306,15 @@ owasp_mcp = ["MCP08"]
 owasp_asi = ["ASI08", "ASI09"]
 cosai = ["T12"]
 evidence = [
-  "tests/test_write_outcomes.py::test_a_write_the_ticket_shows_is_confirmed",
-  "tests/test_write_outcomes.py::test_a_success_the_ticket_does_not_show_is_reported_as_not_confirmed",
-  "tests/test_write_outcomes.py::test_a_state_put_back_by_the_ticketing_system_is_reported",
-  "tests/test_write_outcomes.py::test_a_write_that_cannot_be_read_back_is_not_called_confirmed",
-  "tests/test_write_outcomes.py::test_an_error_after_the_write_landed_is_not_reported_as_a_failure",
-  "tests/test_write_outcomes.py::test_an_error_that_cannot_be_checked_says_the_outcome_is_unknown",
-  "tests/test_write_outcomes.py::test_a_repeat_returns_the_first_answer_and_writes_nothing",
-  "tests/test_write_outcomes.py::test_a_repeat_needs_the_token",
-  "tests/test_write_outcomes.py::test_a_repeat_before_the_first_commit_finished_writes_nothing",
-  "tests/test_servicenow.py::test_a_write_is_read_back_by_sys_id_with_its_work_notes",
-  "tests/test_agent_level.py::test_08_approved_change_commits_exactly_once",
   "eval:write-02", "eval:write-04",
+  "internal/service/outcomes_test.go::TestAWriteTheTicketShowsIsConfirmed",
+  "internal/service/outcomes_test.go::TestAWriteTheTicketDoesNotShowIsReported",
+  "internal/service/outcomes_test.go::TestAWriteThatCannotBeReadBackIsNotCalledConfirmed",
+  "internal/service/outcomes_test.go::TestAnErrorAfterTheWriteLandedIsNotAFailure",
+  "internal/service/outcomes_test.go::TestAnErrorSaysWhatIsKnown",
+  "internal/service/outcomes_test.go::TestARepeatReturnsTheFirstAnswerAndWritesNothing",
+  "internal/service/outcomes_test.go::TestARepeatNeedsTheTokenAndTheUser",
+  "internal/service/outcomes_test.go::TestACommitInFlightWritesNothingMore",
 ]
 
 [[control]]
@@ -324,21 +325,13 @@ owasp_mcp = ["MCP06"]
 owasp_asi = ["ASI03", "ASI09"]
 cosai = ["T2", "T4"]
 evidence = [
-  "tests/test_approval_levels.py::test_a_high_risk_change_needs_two_different_operators",
-  "tests/test_approval_levels.py::test_the_person_the_agent_acts_for_cannot_approve_a_high_risk_change",
-  "tests/test_approval_levels.py::test_lowering_the_number_needed_in_the_store_leaves_a_change_no_one_can_approve",
-  "tests/test_approval_levels.py::test_with_automatic_approval_on_a_low_risk_preview_carries_its_token",
-  "tests/test_approval_levels.py::test_automatic_approval_never_covers_a_normal_or_high_risk_change",
   "internal/service/approvals_test.go::TestAHighRiskChangeNeedsTwoDifferentOperators",
   "internal/service/approvals_test.go::TestTheRequesterCannotApproveAHighRiskChange",
   "internal/service/approvals_test.go::TestLoweringTheNumberNeededInTheStoreBreaksTheChange",
   "internal/service/approvals_test.go::TestAutomaticApprovalCoversOnlyLowRisk",
   "internal/cli/oversight_test.go::TestAutomaticApprovalIsShownAndSwitched",
   "internal/cli/oversight_test.go::TestASwitchThatCannotBeReadOrLoggedIsAnError",
-  "tests/test_go_oversight.py::test_a_low_risk_change_needs_no_person_once_the_other_switched_it_on",
-  "tests/test_go_tenants.py::test_automatic_approval_is_switched_and_obeyed_for_one_tenant_alone",
-  "tests/test_state_contract.py::test_a_switch_is_logged_or_not_made",
-  "tests/test_state_contract.py::test_operators_approving_at_once_from_many_processes_are_all_recorded",
+  "internal/domain/scopes_test.go::TestAScopeFileThatIsWrongIsRefusedAndSaysWhere",
 ]
 
 [[control]]
@@ -349,12 +342,6 @@ owasp_mcp = ["MCP07"]
 owasp_asi = ["ASI03", "ASI09"]
 cosai = ["T1", "T2"]
 evidence = [
-  "tests/test_approval_page.py::test_someone_who_is_not_an_operator_is_refused_and_logged",
-  "tests/test_approval_page.py::test_a_token_without_the_approve_scope_is_refused",
-  "tests/test_approval_page.py::test_a_change_different_from_the_one_shown_is_not_approved",
-  "tests/test_approval_page.py::test_the_page_is_served_with_a_strict_policy",
-  "tests/test_approval_page.py::test_the_page_has_no_inline_script_or_html_injection_sink",
-  "tests/test_approval_page.py::test_a_high_risk_change_takes_two_operators_and_never_the_requester",
   "internal/remote/page_test.go::TestThePageAnswersAsThePythonServersDoes",
   "internal/remote/page_test.go::TestSomeoneWhoIsNotAnOperatorIsRefusedAndLogged",
   "internal/remote/page_test.go::TestATokenWithoutTheApproveScopeIsRefused",
@@ -365,7 +352,6 @@ evidence = [
   "internal/remote/page_test.go::TestUnsafePageSettingsAreRefused",
   "internal/remote/page_test.go::TestAHighRiskChangeTakesTwoOperatorsAndNeverTheRequester",
   "internal/remote/page_test.go::TestTwoOperatorsApprovingAtTheSameMomentAreBothRecorded",
-  "tests/test_go_approval_page.py::test_the_page_shows_the_terminals_screen_in_both",
   "internal/remote/page_guard_test.go::TestOneOperatorPressingManyTimesAtOnceCountsOnce",
   "internal/remote/page_guard_test.go::TestASubjectThatOnlyLooksLikeAnOperatorsIsNobody",
   "internal/remote/page_guard_test.go::TestWhatASignedOutRequestCostsIsBounded",
@@ -381,16 +367,6 @@ owasp_mcp = ["MCP07"]
 owasp_asi = ["ASI03", "ASI09"]
 cosai = ["T1", "T2"]
 evidence = [
-  "tests/test_slack.py::test_an_unsigned_forged_or_replayed_press_approves_nothing",
-  "tests/test_slack.py::test_someone_who_is_not_an_operator_is_refused_privately_and_logged",
-  "tests/test_slack.py::test_a_change_altered_since_it_was_posted_is_not_approved",
-  "tests/test_slack.py::test_text_the_agent_wrote_is_never_formatted_by_slack",
-  "tests/test_slack.py::test_an_operators_press_sends_the_token_to_them_alone_and_updates_the_channel",
-  "tests/test_slack.py::test_a_press_to_be_answered_anywhere_but_slack_is_refused_before_it_approves",
-  "tests/test_slack.py::test_no_more_of_a_request_is_read_than_a_press_may_be_long",
-  "tests/test_slack.py::test_a_copy_of_a_real_press_approves_nothing_more_and_is_logged",
-  "tests/test_slack.py::test_a_signed_request_of_another_shape_is_refused_and_logged",
-  "tests/test_slack.py::test_a_timestamp_is_digits_and_nothing_else",
   "internal/remote/slack_test.go::TestThePressEndpointAnswersAsThePythonServersDoes",
   "internal/remote/slack_test.go::TestAnUnsignedForgedOrOldPressApprovesNothingAndIsLogged",
   "internal/remote/slack_test.go::TestACopyOfARealPressApprovesNothingMoreAndIsLogged",
@@ -407,9 +383,6 @@ evidence = [
   "internal/adapters/slack/slack_test.go::TestAnswersGoOnlyToSlacksResponseURLs",
   "internal/remote/slack_test.go::TestAPressToBeAnsweredAnywhereButSlackIsRefusedBeforeItApproves",
   "internal/adapters/slack/slack_test.go::TestTheSettingsPrintNoCredential",
-  "tests/test_go_slack.py::test_a_press_is_decided_alike_and_calls_go_only_to_slack",
-  "tests/test_go_slack.py::test_requests_that_are_not_slacks_are_refused_alike",
-  "tests/test_go_slack.py::test_an_answer_is_sent_to_slacks_own_address_or_not_at_all",
 ]
 
 [[control]]
@@ -420,11 +393,6 @@ owasp_mcp = ["MCP01", "MCP08", "MCP10"]
 owasp_asi = ["ASI03"]
 cosai = ["T5", "T12"]
 evidence = [
-  "tests/test_tracing.py::test_nothing_the_caller_the_ticket_or_the_operator_wrote_reaches_a_span",
-  "tests/test_tracing.py::test_an_http_request_is_a_span_with_route_and_status_only",
-  "tests/test_tracing.py::test_a_servicenow_request_is_a_client_span_naming_the_table_only",
-  "tests/test_tracing.py::test_an_exception_is_recorded_by_its_type_never_its_message",
-  "tests/test_tracing.py::test_a_tool_call_is_one_server_span_that_names_its_audit_entry",
   "internal/mcpserver/trace_test.go::TestNothingTheCallerTheTicketOrTheOperatorWroteReachesASpan",
   "internal/mcpserver/trace_test.go::TestOnlyAnIDThatHoldsNoTextIsRecorded",
   "internal/remote/trace_test.go::TestAnHTTPRequestIsASpanWithItsRouteAndStatusOnly",
@@ -441,8 +409,6 @@ evidence = [
   "internal/telemetry/again_test.go::TestWhatIsSaidOfAFailureAndWhetherItMayPass",
   "internal/telemetry/again_test.go::TestStoppingSendsWhatWaitsForABusyCollectorOnceMore",
   "internal/telemetry/sending_test.go::TestACollectorThatDoesNotAnswerCostsNoCallAndDoesNotKeepTheServer",
-  "tests/test_go_tracing.py::test_every_http_request_makes_the_same_spans",
-  "tests/test_go_tracing.py::test_a_change_can_be_followed_from_its_preview_to_its_write",
 ]
 
 [[control]]
@@ -453,14 +419,9 @@ owasp_mcp = ["MCP07", "MCP10"]
 owasp_asi = ["ASI03"]
 cosai = ["T1", "T5"]
 evidence = [
-  "tests/test_dashboard.py::test_it_never_carries_a_note_or_a_token",
-  "tests/test_dashboard.py::test_only_signed_in_operators_see_it",
-  "tests/test_dashboard.py::test_it_is_never_cached",
-  "tests/test_approval_page.py::test_the_page_has_no_inline_script_or_html_injection_sink",
   "internal/remote/page_test.go::TestTheConsoleListsWaitingChangesAndNeverANoteOrAToken",
   "internal/remote/page_test.go::TestOnlySignedInOperatorsSeeTheConsole",
   "internal/service/console_test.go::TestAnOverviewNamesNoNoteAndNoToken",
-  "tests/test_go_approval_page.py::test_the_console_is_alike",
   "internal/remote/page_guard_test.go::TestNoRefusalCarriesANoteATokenOrAFingerprint",
   "internal/remote/page_guard_test.go::TestTheAuditLogOfThePageHoldsNoNoteTokenOrFingerprint",
 ]
@@ -473,15 +434,9 @@ owasp_mcp = ["MCP07"]
 owasp_asi = ["ASI09"]
 cosai = ["T2"]
 evidence = [
-  "tests/test_oversight.py::test_nearly_every_change_approved_mostly_unread_is_flagged",
-  "tests/test_oversight.py::test_one_alert_when_an_operator_tips_into_rubber_stamping",
-  "tests/test_oversight.py::test_a_quick_approval_is_timed_from_the_first_showing",
-  "tests/test_oversight.py::test_the_terminal_report_names_who_is_flagged_and_why",
-  "tests/test_dashboard.py::test_review_health_is_timed_from_the_page_showing_the_change",
   "internal/service/approvals_test.go::TestAnApprovalIsTimedFromTheFirstShowing",
   "internal/service/approvals_test.go::TestOneAlertWhenAnOperatorTipsIntoRubberStamping",
   "internal/cli/oversight_test.go::TestReviewsNamesWhoIsFlaggedAndWhy",
-  "tests/test_go_oversight.py::test_both_report_the_same_reviews",
   "internal/remote/page_test.go::TestTheConsoleListsWaitingChangesAndNeverANoteOrAToken",
 ]
 
@@ -493,37 +448,13 @@ owasp_mcp = ["MCP08"]
 owasp_asi = ["ASI10"]
 cosai = ["T12"]
 evidence = [
-  "tests/test_checkpoints.py::test_a_log_rewritten_from_the_start_keeps_a_valid_chain_but_fails_its_checkpoint",
-  "tests/test_checkpoints.py::test_an_export_cut_short_fails_an_older_checkpoint",
-  "tests/test_checkpoints.py::test_an_edited_checkpoint_or_one_from_another_key_is_caught",
-  "tests/test_checkpoints.py::test_a_checkpoint_can_be_checked_without_this_package",
-  "tests/test_checkpoints.py::test_a_broken_log_is_never_signed",
-  "tests/test_checkpoints.py::test_each_entry_is_an_ocsf_api_activity_event",
   "internal/cli/audit_test.go::TestALogRewrittenFromTheStartFailsItsCheckpoint",
   "internal/cli/audit_test.go::TestABrokenLogIsNeverSigned",
   "internal/checkpoints/checkpoints_test.go::TestAnyChangeToACheckpointIsCaught",
   "internal/checkpoints/checkpoints_test.go::TestASigningKeyOthersCanReadIsRefused",
-  "tests/test_go_checkpoints.py::test_a_checkpoint_signed_by_either_verifies_with_both",
-  "tests/test_go_checkpoints.py::test_both_say_the_same_of_a_log_that_was_tampered_with",
-  "tests/test_go_tenants.py::test_each_tenants_log_is_exported_and_signed_alike",
-]
-
-[[control]]
-id = "C28"
-threat = "A rule the per-user lists cannot express, such as which state a ticket may move to from the state it is in now, is enforced by nobody; or a new rule that is wrong, or that fails while it runs, lets a request through unnoticed."
-control = "With TICKET_MCP_POLICY_ENGINE=cedar, Cedar decides who may call a tool, read a ticket or change it. The scope file is compiled to Cedar that decides exactly as it does, and the operator's own policies are added; a forbid always wins. Policies see the ticket as it is now and the change asked for, so transition and priority rules are possible, and a change is checked at the preview and again at the commit. Every policy is checked against the schema at start, and the server refuses to start on an error. A request during which any policy fails is refused, where Cedar alone would skip the failing policy. A tool Cedar refuses is not listed. cedar-log-only leaves the scope file in charge and logs every question Cedar would answer differently."
-owasp_mcp = ["MCP02", "MCP07"]
-owasp_asi = ["ASI03"]
-cosai = ["T2"]
-evidence = [
-  "tests/test_cedar.py::test_the_compiled_scope_file_decides_exactly_as_the_scope_file",
-  "tests/test_cedar.py::test_a_state_transition_rule_refuses_one_move_and_allows_another",
-  "tests/test_cedar.py::test_a_rule_added_after_the_preview_stops_the_commit",
-  "tests/test_cedar.py::test_a_rule_can_hide_tickets_from_reads_and_from_search",
-  "tests/test_cedar.py::test_a_tool_cedar_refuses_is_not_listed",
-  "tests/test_cedar.py::test_a_rule_that_fails_while_deciding_refuses_instead_of_being_skipped",
-  "tests/test_cedar.py::test_serve_refuses_to_start_on_policies_that_do_not_check",
-  "tests/test_cedar.py::test_log_only_keeps_the_scope_file_in_charge_and_reports_each_difference",
+  "internal/checkpoints/checkpoints_test.go::TestACheckpointIsHeldAgainstTheLog",
+  "internal/domain/export_test.go::TestAnExportIsReadAsItIsWrittenOrNotAtAll",
+  "internal/domain/export_test.go::TestAnEventHasWhatOCSFRequires",
 ]
 
 [[control]]
@@ -534,14 +465,6 @@ owasp_mcp = ["MCP02", "MCP07", "MCP10"]
 owasp_asi = ["ASI03"]
 cosai = ["T2"]
 evidence = [
-  "tests/test_tenancy.py::test_nothing_one_tenant_keeps_is_seen_or_changed_by_another",
-  "tests/test_tenancy.py::test_row_level_security_holds_for_a_query_that_forgets_the_tenant",
-  "tests/test_tenancy.py::test_every_table_of_tenant_data_has_forced_row_level_security",
-  "tests/test_tenancy.py::test_a_role_above_row_level_security_cannot_serve_tenants",
-  "tests/test_tenancy.py::test_a_tenant_added_while_the_server_runs_is_kept_apart",
-  "tests/test_tenancy.py::test_a_token_opens_its_own_tenant_only",
-  "tests/test_tenancy.py::test_one_tenant_cannot_read_approve_or_commit_anothers_change",
-  "tests/test_tenancy.py::test_a_setting_left_unprefixed_is_refused_not_shared",
   "internal/adapters/tenants_test.go::TestNothingOneTenantKeepsIsSeenOrChangedByAnother",
   "internal/adapters/tenants_test.go::TestRowLevelSecurityHoldsForAQueryThatForgetsTheTenant",
   "internal/adapters/tenants_test.go::TestEveryTableOfTenantDataHasForcedRowLevelSecurity",
@@ -555,8 +478,6 @@ evidence = [
   "internal/cli/tenants_test.go::TestEverySettingIsATenantsOwnOrTheWholeServersForAReason",
   "internal/cli/tenants_test.go::TestACommandForATenantSetUpAsATrackerLeavesItsStoreAsItWas",
   "internal/cli/tenants_serve_test.go::TestEachTenantsSlackAndProviderHearOnlyOfItsOwnChanges",
-  "tests/test_go_tenants.py::test_every_path_answers_alike_and_only_with_its_own_tenants_token",
-  "tests/test_go_tenants.py::test_a_change_passes_between_the_servers_and_never_between_the_tenants",
 ]
 
 [[control]]
@@ -567,13 +488,10 @@ owasp_mcp = ["MCP02", "MCP07"]
 owasp_asi = ["ASI03"]
 cosai = ["T2"]
 evidence = [
-  "tests/test_machine_clients.py::test_an_enterprise_sign_in_uses_the_tools_but_cannot_approve",
-  "tests/test_machine_clients.py::test_only_the_approval_pages_own_sign_in_approves",
   "internal/remote/page_test.go::TestATokenIssuedToAnotherClientOrToAProgramCannotApprove",
-  "tests/test_machine_clients.py::test_a_program_cannot_approve_in_an_operators_name",
-  "tests/test_machine_clients.py::test_a_program_signs_in_with_its_own_credentials_and_waits_for_a_person",
-  "tests/test_machine_clients.py::test_a_program_the_scope_file_takes_for_a_person_can_do_nothing",
-  "tests/test_machine_clients.py::test_a_service_cannot_be_made_an_operator",
+  "internal/remote/remote_test.go::TestAProgramsTokenIsRecognised",
+  "internal/remote/remote_test.go::TestAProgramsChangeWaitsForAPersonThoughApprovalIsAutomatic",
+  "internal/domain/scopes_test.go::TestAScopeFileThatIsWrongIsRefusedAndSaysWhere",
 ]
 
 [[control]]
@@ -584,19 +502,6 @@ owasp_mcp = ["MCP02", "MCP07"]
 owasp_asi = ["ASI03", "ASI09"]
 cosai = ["T2"]
 evidence = [
-  "tests/test_push_approvals.py::test_an_approved_push_releases_the_change_to_the_person_it_was_for",
-  "tests/test_push_approvals.py::test_nobody_else_can_commit_a_released_change",
-  "tests/test_push_approvals.py::test_a_released_change_altered_in_the_store_is_not_written",
-  "tests/test_push_approvals.py::test_only_a_valid_id_token_for_the_person_asked_approves",
-  "tests/test_push_approvals.py::test_a_note_is_not_pushed_unless_the_app_shows_details",
-  "tests/test_push_approvals.py::test_nothing_is_cut_to_fit_the_binding_message",
-  "tests/test_push_approvals.py::test_one_unanswered_push_per_operator",
-  "tests/test_push_approvals.py::test_a_few_pushes_a_minute_per_operator",
-  "tests/test_push_approvals.py::test_a_few_pushes_a_minute_for_one_requester",
-  "tests/test_push_approvals.py::test_a_rejection_closes_the_change_and_pauses_pushes",
-  "tests/test_push_approvals.py::test_the_token_is_still_needed_without_push_approvals",
-  "tests/test_push_approvals.py::test_each_release_token_needs_the_secret_and_is_for_one_change",
-  "tests/test_push_approvals.py::test_a_rejection_wins_over_an_approval_given_while_it_was_on_its_way",
   "internal/push/push_test.go::TestAChangeIsPushedWholeOrNotAtAll",
   "internal/push/push_test.go::TestAReleaseTokenIsTheOneThePythonServerMakes",
   "internal/push/push_test.go::TestAPushIsSentFollowedAndRecordedAsThePythonServerDoes",
@@ -638,11 +543,6 @@ evidence = [
   "internal/service/push_test.go::TestAReleaseIsOnlyOfTheChangeThatWasPushed",
   "internal/remote/push_test.go::TestOnlyAValidIDTokenForThePushClientIsBelieved",
   "internal/mcpserver/push_test.go::TestACommitWithoutATokenIsTakenOnlyWithPushApprovals",
-  "tests/test_go_push.py::test_a_change_approved_on_a_device_is_committed_by_its_id",
-  "tests/test_go_push.py::test_a_rejection_closes_the_change_and_pauses_pushes",
-  "tests/test_go_push.py::test_on_go_a_no_is_not_lost_when_someone_else_approves_first",
-  "tests/test_go_push.py::test_only_a_valid_id_token_for_the_person_asked_approves",
-  "tests/test_go_push.py::test_two_operators_who_approve_at_the_same_moment_are_both_recorded",
 ]
 
 [[control]]
@@ -653,21 +553,6 @@ owasp_mcp = ["MCP02", "MCP05", "MCP10"]
 owasp_asi = ["ASI02", "ASI03"]
 cosai = ["T2", "T4"]
 evidence = [
-  "tests/test_jira.py::test_search_names_only_the_users_projects_and_only_words",
-  "tests/test_jira.py::test_a_search_that_cannot_be_bounded_is_not_sent",
-  "tests/test_jira.py::test_only_an_issue_key_reaches_a_path",
-  "tests/test_jira.py::test_requests_are_not_logged_with_their_addresses",
-  "tests/test_jira.py::test_a_leaked_note_is_not_offered_for_another_try",
-  "tests/test_zendesk.py::test_a_note_with_a_placeholder_is_refused_at_the_preview",
-  "tests/test_jira.py::test_an_approved_change_is_an_internal_note_and_then_a_transition",
-  "tests/test_jira.py::test_a_note_that_reached_the_customer_is_not_confirmed",
-  "tests/test_jira.py::test_an_issue_moved_to_another_project_is_judged_where_it_now_is",
-  "tests/test_zendesk.py::test_search_asks_for_the_users_groups_by_id_and_a_phrase_of_words",
-  "tests/test_zendesk.py::test_a_search_that_cannot_be_bounded_is_not_sent",
-  "tests/test_zendesk.py::test_only_a_ticket_id_reaches_a_path",
-  "tests/test_zendesk.py::test_an_approved_change_is_one_private_guarded_update",
-  "tests/test_zendesk.py::test_a_public_comment_does_not_count_as_the_note",
-  "tests/test_zendesk.py::test_the_server_refuses_a_scope_file_naming_what_zendesk_lacks",
   "internal/adapters/jira/jira_test.go::TestItSendsAndReadsWhatThePythonAdapterDoes",
   "internal/adapters/jira/jira_more_test.go::TestWhatIsNotAnIssuesKeyOrIdReachesNoPath",
   "internal/adapters/jira/jira_more_test.go::TestCredentialsAreOnlyEverSentToAnAtlassianHostOverTLS",
@@ -686,17 +571,7 @@ owasp_mcp = ["MCP01", "MCP02"]
 owasp_asi = ["ASI03", "ASI09"]
 cosai = ["T2", "T4"]
 evidence = [
-  "tests/test_jira.py::test_the_server_asks_jira_about_what_the_scope_file_names",
-  "tests/test_jira.py::test_a_site_that_cannot_be_asked_stops_the_server",
-  "tests/test_jira.py::test_a_transition_that_needs_fields_is_refused_before_anyone_is_asked",
-  "tests/test_jira.py::test_several_transitions_to_one_status_need_one_to_be_named",
-  "tests/test_jira.py::test_a_transition_needing_fields_still_counts_as_a_choice",
-  "tests/test_tenancy.py::test_one_tenants_ticketing_system_does_not_keep_the_others_down",
   "internal/cli/tenants_test.go::TestOneTenantsTicketingSystemDoesNotKeepTheOthersDown",
-  "tests/test_jira.py::test_a_state_the_user_may_not_set_is_refused_without_asking_jira",
-  "tests/test_zendesk.py::test_a_group_zendesk_does_not_have_stops_the_server",
-  "tests/test_zendesk.py::test_no_token_is_a_backend_error_that_names_no_secret",
-  "tests/test_zendesk.py::test_an_approved_change_is_written_once_when_the_token_has_ended",
   "internal/cli/shared_test.go::TestTheScopeFileIsCheckedAgainstTheSiteAsThePythonServerChecksIt",
   "internal/cli/shared_test.go::TestItDoesNotStartWhenTheSiteCannotBeAskedOrLacksWhatTheScopeFileNames",
   "internal/adapters/zendesk/zendesk_more_test.go::TestTheSecretIsSentOnlyToAskForAToken",

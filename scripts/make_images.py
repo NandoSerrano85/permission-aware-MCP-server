@@ -1,7 +1,7 @@
 """Render the demo output as an image for the README.
 
 A development aid: needs Playwright and a Chrome binary. The image is a rendering of
-real `ticket-mcp demo` output, with random ids masked the same way the README block is.
+the story in real `ticket-mcp demo` output, without its audit log.
 Usage: python scripts/make_images.py
 """
 
@@ -9,14 +9,13 @@ from __future__ import annotations
 
 import html
 import os
-import sys
+import subprocess
+import tempfile
 from pathlib import Path
 
 from playwright.sync_api import sync_playwright
 
 ROOT = Path(__file__).resolve().parent.parent
-sys.path.insert(0, str(ROOT / "scripts"))
-from sync_readme import demo_output  # noqa: E402
 
 PAGE = """<!doctype html><meta charset="utf-8"><style>
 body {{ margin: 0; background: #ffffff; font: 13px/1.5 ui-monospace, Menlo, Consolas, monospace; }}
@@ -29,6 +28,14 @@ pre {{ margin: 0; padding: 14px 16px; color: #191919; white-space: pre-wrap; }}
 </style><div class="frame">
 <div class="bar">ticket-mcp demo &nbsp;·&nbsp; SYNTHETIC tickets, scripted agent, no model</div>
 <pre>{body}</pre></div>"""
+
+
+def demo_output() -> str:
+    with tempfile.TemporaryDirectory() as scratch:
+        state = str(Path(scratch) / "demo.sqlite")
+        command = ["go", "run", "./cmd/ticket-mcp", "demo", "--state", state]
+        done = subprocess.run(command, check=True, capture_output=True, text=True)  # noqa: S603
+        return done.stdout
 
 
 def main() -> None:

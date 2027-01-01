@@ -99,12 +99,13 @@ release:
 ## Everything CI runs, except the release's files on other systems.
 check: lint test eval quality agent-eval go-check
 
-readme: setup
-	$(PY) scripts/sync_readme.py
+## Put what the demo prints now into README.md.
+readme:
+	$(GO) test ./internal/cli -run TestTheDemoIsWhatTheReadmeShows -update-readme
 
 ## Rewrite docs/tool-list.json after a deliberate change to a tool's definition.
-tools-snapshot: setup
-	$(BIN)/ticket-mcp tools --json > docs/tool-list.json
+tools-snapshot:
+	$(GO) run ./cmd/ticket-mcp tools --json > docs/tool-list.json
 
 ## Rewrite docs/tracker-tool-list.json after a deliberate change to a tracker tool's definition.
 tracker-tool-list:

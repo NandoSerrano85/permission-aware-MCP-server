@@ -45,7 +45,7 @@ change. High-risk changes need several different operators, never the person who
 
 ## Capabilities and Constraints
 
-- Served by the Python server itself as static HTML, CSS and vanilla JavaScript: no build
+- Served by the server itself as static HTML, CSS and vanilla JavaScript: no build
   step, no framework, no third-party scripts, fonts or CDNs.
 - Content Security Policy: `default-src 'none'; script-src 'self'; style-src 'self'`;
   no inline scripts or styles. Charts are hand-written SVG.
