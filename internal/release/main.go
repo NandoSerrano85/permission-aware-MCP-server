@@ -86,6 +86,11 @@ func release(out, image string) error {
 	if err := run(map[string]string{"GOBIN": tools}, "go", "install", sbomTool); err != nil {
 		return err
 	}
+	if changed, err := exec.Command("git", "status", "--porcelain").Output(); err != nil {
+		return fmt.Errorf("git status: %w", err)
+	} else if len(changed) > 0 {
+		fmt.Fprintf(os.Stderr, "warning: not a release: nobody can make these files from the commit, since the tree has changes:\n%s", changed)
+	}
 	date, err := commitDate()
 	if err != nil {
 		return err

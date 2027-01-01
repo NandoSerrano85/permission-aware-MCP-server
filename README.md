@@ -154,7 +154,8 @@ docker run --rm -it --mount type=volume,source=ticket-mcp,target=/state \
 It runs as user 65532, which must be able to read a scope file that you mount.
 
 **On Windows**, each release is used for a sample session, a preview, an approval and a
-check of the log before it is published. The tests themselves run on Linux and macOS only.
+check of the log before it is published. The tests of the server's parts run there too, and
+those of its commands on Linux and macOS only.
 Keep the state file where only you can read it: the server sets its permissions on the other
 systems, and cannot on Windows. For the same reason it neither makes a signing key for
 checkpoints there nor uses one.

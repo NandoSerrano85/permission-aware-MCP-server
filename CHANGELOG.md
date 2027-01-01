@@ -26,6 +26,7 @@ change what tools return.
   builds them without publishing anything. CI does so for every pull request, builds them a
   second time on another system to check that the files are the same, and uses them on Linux,
   macOS and Windows. Nothing is published to PyPI.
+- Go server: it can open its state file on Windows.
 - Go server: on Windows a signing key for checkpoints is neither made nor used, since the
   server cannot tell there who else can read it.
 

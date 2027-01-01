@@ -48,19 +48,26 @@ jobs:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: dist
-          path: downloaded/
-      - run: python3 scripts/smoke_release.py downloaded
+          path: build/downloaded/ # which git ignores, so that the tree stays as it was committed
+      - run: python3 scripts/smoke_release.py build/downloaded
       - run: make release
-      - run: diff downloaded/SHA256SUMS build/dist/SHA256SUMS
+      - run: diff build/downloaded/SHA256SUMS build/dist/SHA256SUMS
 
   windows:
     needs: linux
     runs-on: windows-latest
-    timeout-minutes: 20
+    timeout-minutes: 30
     steps:
+      - run: git config --global core.autocrlf false # the files as they are everywhere else
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: dist
-          path: downloaded/
-      - run: python scripts/smoke_release.py downloaded
+          path: build/downloaded/
+      - run: python scripts/smoke_release.py build/downloaded
+      # Not the commands' own tests, which use pipes, signals and file permissions.
+      - if: always()
+        run: go test ./internal/domain ./internal/service ./internal/mcpserver ./internal/outbound ./internal/adapters/... ./internal/remote
