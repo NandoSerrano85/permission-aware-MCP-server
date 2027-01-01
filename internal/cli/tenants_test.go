@@ -451,3 +451,36 @@ func TestCommandsActOnTheSelectedTenantOnly(t *testing.T) {
 		}
 	}
 }
+
+// Both may be run again at any time, and only the schema's owner adds a tenant.
+func TestTheOwnerMigratesAndAddsTenants(t *testing.T) {
+	env := map[string]string{}
+	onDatabase(t, env, "acme")
+	asRole, asOwner := env["TICKET_MCP_STATE_URL"], os.Getenv("TICKET_MCP_TEST_POSTGRES_URL")
+	schema := env["TICKET_MCP_STATE_SCHEMA"]
+	role := "cr_" + strings.TrimPrefix(schema, "c_")
+	for _, c := range []struct {
+		url     string
+		command []string
+		code    int
+		says    string
+	}{
+		{asOwner, []string{"migrate"}, exitOK, "schema " + schema + " is at version 7\n"},
+		{asOwner, []string{"migrate", "--grant-to", role}, exitOK, "schema " + schema + " is at version 7; granted to role " + role + "\n"},
+		{asRole, []string{"add-tenant", "umbrella"}, exitError, "error: cannot add the tenant: "},
+		{asOwner, []string{"add-tenant", "umbrella"}, exitOK, "tenant umbrella added in schema " + schema + "\n"},
+		{asOwner, []string{"add-tenant", "umbrella"}, exitOK, "tenant umbrella was already there in schema " + schema + "\n"},
+		{asOwner, []string{"add-tenant", "acme"}, exitOK, "tenant acme was already there in schema " + schema + "\n"},
+	} {
+		env["TICKET_MCP_STATE_OWNER_URL"] = c.url
+		app, out, said := tenantApp(env)
+		code := app.Run(append([]string{"state"}, c.command...))
+		got := out.String() + said.String()
+		if code != c.code || (code == exitOK && got != c.says) || !strings.HasPrefix(got, c.says) {
+			t.Errorf("%v: %d %q, want %d %q", c.command, code, got, c.code, c.says)
+		}
+		if code != exitOK && !strings.Contains(got, "42501") {
+			t.Errorf("%v: %q does not say that the role may not", c.command, got)
+		}
+	}
+}
