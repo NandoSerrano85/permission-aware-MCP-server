@@ -1001,7 +1001,9 @@ func block(kind string, data []byte) []byte {
 func TestTheSigningKeyMustBePrivateRSAAndLongEnough(t *testing.T) {
 	pkcs8 := block("PRIVATE KEY", must(x509.MarshalPKCS8PrivateKey(key)))
 	pkcs1 := block("RSA PRIVATE KEY", x509.MarshalPKCS1PrivateKey(key))
-	for name, data := range map[string][]byte{"pkcs8": pkcs8, "pkcs1": pkcs1} {
+	for name, data := range map[string][]byte{"pkcs8": pkcs8, "pkcs1": pkcs1,
+		"after its certificates": slices.Concat(block("CERTIFICATE", []byte("x")), block("CERTIFICATE", []byte("y")), pkcs8),
+		"before its certificate": slices.Concat(pkcs1, block("CERTIFICATE", []byte("x")))} {
 		loaded, err := servicenow.LoadSigningKey(write(t, name, data, 0o600))
 		if err != nil || !loaded.Equal(key) {
 			t.Fatalf("%s: %v", name, err)
@@ -1023,6 +1025,9 @@ func TestTheSigningKeyMustBePrivateRSAAndLongEnough(t *testing.T) {
 		{"not PEM", write(t, "k", []byte("not a key"), 0o600), "is not an unencrypted PEM private key"},
 		{"empty", write(t, "k", nil, 0o600), "is not an unencrypted PEM private key"},
 		{"a public key", write(t, "k", block("PUBLIC KEY", must(x509.MarshalPKIXPublicKey(key.Public()))), 0o600), "is not an unencrypted PEM private key"},
+		{"a certificate alone", write(t, "k", block("CERTIFICATE", []byte("x")), 0o600), "is not an unencrypted PEM private key"},
+		{"encrypted, before one that is not", write(t, "k", slices.Concat(block("ENCRYPTED PRIVATE KEY", []byte("x")), pkcs8), 0o600),
+			"is not an unencrypted PEM private key"},
 		{"encrypted", write(t, "k", block("ENCRYPTED PRIVATE KEY", []byte("x")), 0o600), "is not an unencrypted PEM private key"},
 		{"encrypted the old way", write(t, "k", pem.EncodeToMemory(&pem.Block{Type: "RSA PRIVATE KEY",
 			Headers: map[string]string{"Proc-Type": "4,ENCRYPTED", "DEK-Info": "AES-256-CBC,00"}, Bytes: []byte("x")}), 0o600),

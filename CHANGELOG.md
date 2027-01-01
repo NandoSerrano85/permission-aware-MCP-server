@@ -19,8 +19,10 @@ change what tools return.
 From the Python server:
 
 - **Change the command that your MCP client runs.** `.venv/bin/ticket-mcp` and
-  `python -m ticketmcp` are gone. Download the program, or build it with `make go-build` and
-  use the full path of `build/ticket-mcp`. Its commands and settings have the same names.
+  `python -m ticketmcp` are gone. Build the program with `make go-build` and use the full
+  path of `build/ticket-mcp`, or, once a version is released, download it. Its commands and
+  settings have the same names, but options are written in full: `audit verify --expect` was
+  taken for `--expect-head`, and is refused.
 - **Look through the scope file.** The server does not start with a section, or a key under a
   user, that it does not know. The Python server ignored one, such as a misspelled
   `[approval]`, which was then no rule at all.
@@ -31,7 +33,15 @@ From the Python server:
   `sslcompression`, `sslcrl`, `sslcrldir`, `sslkeylogfile`, `requiressl`, `requirepeer` and
   the `gss` and `scram` options.
 - **Cedar:** unset `TICKET_MCP_POLICY_ENGINE` and `TICKET_MCP_CEDAR_POLICIES`, which stop the
-  server, only after reading in `docs/REFERENCE.md` what takes the place of your policies.
+  server, only after reading in `docs/REFERENCE.md` what takes the place of your policies. The
+  commands `policy compile` and `policy check` are gone too.
+- **Look at scripts that go by the exit status.** With no state file, `audit verify
+  --expect-head` exits with 2 and says that there is none, where it exited with 1, so a log
+  that was deleted is no longer a 1. `mode`, `reviews` and `auto-approve` exit with 2 then,
+  where they exited with 0. Any status but 0 is worth somebody's attention.
+- **Name a proxy in the environment.** `HTTPS_PROXY`, `HTTP_PROXY`, `ALL_PROXY` and `NO_PROXY`
+  count as before. The proxy in the system settings of macOS or Windows, which the Python
+  server used where no variable was set, does not.
 - Delete a state file that the Python server's `demo` made before running `demo` on it.
 - `docs/REFERENCE.md` says how each part works, where that is not obvious.
 
@@ -86,8 +96,12 @@ From the Python server:
 
 ### Added
 
-Some entries below name tests that ran the two servers side by side (`tests/test_go_*.py`).
-Those went with the Python server. What was in `evals/vectors.json` is in `internal/recorded`.
+The entries below were written while there were two servers, and each says what was so then.
+Where one says that the README lists a difference, `docs/REFERENCE.md` now has it. What it says
+of parts that the Go server lacks is out of date: it has them all but Cedar. The tests that ran
+the two side by side (`tests/test_go_*.py`), the `policy` commands and the extras of the Python
+package (`ticketmcp[postgres]`, `otel`) went with the Python server. What was in
+`evals/vectors.json` is in `internal/recorded`.
 
 - Releases are of the Go server: archives for macOS, Linux and Windows on Intel and ARM, a
   desktop bundle for macOS and for Windows, checksums, an SBOM for each program, and a

@@ -119,6 +119,9 @@ that is not a usual one is logged as `OTHER`.
 In the text of a ticket or an article, half of a surrogate pair, which JSON can spell and no
 text can hold, is shown as U+FFFD, the mark for a character that could not be read.
 
+`--host` opens the kind of address that it names and no other: `0.0.0.0` is every IPv4
+address of the machine, and `::` every IPv6 address.
+
 ## Several tenants
 
 - Every tenant's settings are checked before anything is opened. The tenants are then set up
@@ -304,6 +307,15 @@ What they accept:
   secret file ends with. A space after it is refused, and so is a host that is not a host
   name.
 
+## Proxies
+
+What the server asks of a ticketing system, Slack, an identity provider or a trace collector
+goes through the proxy that the environment names: `HTTPS_PROXY` or `HTTP_PROXY` by the kind of
+address, `ALL_PROXY` where that one is not set, and `NO_PROXY` for the hosts to reach without
+one. In small letters they count first. They are read once, when the server starts. What is
+set in macOS or Windows itself is not used, and what goes to this machine never goes through a
+proxy.
+
 ## Tracing
 
 Nothing needs installing, and `TICKET_MCP_TRACING` is the only setting of this server's own.
@@ -342,8 +354,7 @@ to 20 digits or a UUID, and a `tracestate` not at all. The exception is the two 
   seconds) is for how long that goes on with one batch, and `OTEL_EXPORTER_OTLP_TIMEOUT`
   (10 seconds) is for one request; both are in milliseconds, as the standard has it. A
   collector that is connected and does not answer in time is not asked again.
-- `HTTP_PROXY`, `HTTPS_PROXY` and `NO_PROXY` are followed, but for a collector on this
-  machine. The log has a warning when `OTEL_EXPORTER_OTLP_HEADERS` is sent over `http` to
+- The variables for a proxy count here too, but not for a collector on this machine. The log has a warning when `OTEL_EXPORTER_OTLP_HEADERS` is sent over `http` to
   another machine.
 - A redirect from the collector is not followed: the spans are lost and the log says why.
   An answer that says 200 and is not a collector's, such as a page to sign in on, is logged

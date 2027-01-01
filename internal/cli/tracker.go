@@ -9,7 +9,6 @@ package cli
 import (
 	"context"
 	"log/slog"
-	"net"
 	"os"
 	"os/signal"
 	"strings"
@@ -106,7 +105,7 @@ func (a *App) approvals(options map[string]string) error {
 	handler := approvalapi.New(&service.Desk{State: state, Tracker: tracker, Clock: a.Clock, ReadOnly: readOnly}, log)
 	stopping, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
-	listener, err := net.Listen("tcp", at)
+	listener, err := listen(at)
 	if err != nil {
 		return problem("cannot listen on %s: %v", at, err)
 	}

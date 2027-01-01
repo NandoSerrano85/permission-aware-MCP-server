@@ -4,6 +4,7 @@
 package outbound
 
 import (
+	"cmp"
 	"errors"
 	"math"
 	"net"
@@ -11,12 +12,16 @@ import (
 	"net/mail"
 	"net/netip"
 	"net/url"
+	"os"
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 	"unicode"
+
+	"golang.org/x/net/http/httpproxy"
 
 	"github.com/NandoSerrano85/permission-aware-MCP-server/internal/domain"
 )
@@ -32,13 +37,23 @@ func ThisMachine(host string) bool {
 }
 
 // Proxy is the environment's, but for this machine, which plain http may be spoken to:
-// net/http makes that exception for localhost in small letters only.
+// net/http makes that exception for localhost in small letters only. ALL_PROXY counts where
+// the variable of the address's own scheme is not set, as it did in the Python server, and
+// net/http does not know it.
 func Proxy(request *http.Request) (*url.URL, error) {
 	if ThisMachine(request.URL.Hostname()) {
 		return nil, nil
 	}
-	return http.ProxyFromEnvironment(request)
+	return environment()(request.URL)
 }
+
+// environment is read once, as net/http does.
+var environment = sync.OnceValue(func() func(*url.URL) (*url.URL, error) {
+	named := httpproxy.FromEnvironment()
+	all := cmp.Or(os.Getenv("all_proxy"), os.Getenv("ALL_PROXY"))
+	named.HTTPProxy, named.HTTPSProxy = cmp.Or(named.HTTPProxy, all), cmp.Or(named.HTTPSProxy, all)
+	return named.ProxyFunc()
+})
 
 // Dialer connects to address, and tries for no longer than within.
 func Dialer(address string, within time.Duration) *net.Dialer {

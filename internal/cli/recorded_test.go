@@ -15,6 +15,7 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/NandoSerrano85/permission-aware-MCP-server/internal/recorded"
 )
@@ -132,8 +133,16 @@ func TestWhatCannotWorkIsRefusedInThePythonServersWords(t *testing.T) {
 			if strings.HasPrefix(c.Name, "the site is not reached") {
 				app.Transport = unreachable{}
 			}
-			if code := app.Run(append([]string{"serve"}, c.Args...)); code != exitError {
-				t.Errorf("exit %d", code)
+			// One that starts after all would serve until the test run is killed.
+			ended := make(chan int, 1)
+			go func() { ended <- app.Run(append([]string{"serve"}, c.Args...)) }()
+			select {
+			case code := <-ended:
+				if code != exitError {
+					t.Errorf("exit %d", code)
+				}
+			case <-time.After(20 * time.Second):
+				t.Fatalf("it started; the Python server says\n%s", strings.Join(c.Says, "\n"))
 			}
 			if got, want := said.String(), strings.Join(c.Says, "\n")+"\n"; got != want {
 				t.Errorf("it says\n%s, and the Python server\n%s", got, want)

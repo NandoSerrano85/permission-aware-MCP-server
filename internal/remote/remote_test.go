@@ -89,9 +89,13 @@ func with(changes claims) claims {
 }
 
 func sign(c claims, algorithm jose.SignatureAlgorithm, kid string, with any) string {
+	return signRaw(must(json.Marshal(c)), algorithm, kid, with)
+}
+
+func signRaw(claims []byte, algorithm jose.SignatureAlgorithm, kid string, with any) string {
 	options := (&jose.SignerOptions{}).WithHeader("kid", kid)
 	signer := must(jose.NewSigner(jose.SigningKey{Algorithm: algorithm, Key: with}, options))
-	return must(must(signer.Sign(must(json.Marshal(c)))).CompactSerialize())
+	return must(must(signer.Sign(claims)).CompactSerialize())
 }
 
 func signed(c claims) string { return sign(c, jose.RS256, "k1", key) }
@@ -442,6 +446,7 @@ func TestABadTokenIsRefused(t *testing.T) {
 		"unsigned":               unsigned(with(nil)),
 		"signature removed":      parts[0] + "." + parts[1] + ".",
 		"claims changed":         parts[0] + "." + strings.Split(token(bob, "tickets:read"), ".")[1] + "." + parts[2],
+		"half a pair in a claim": signRaw([]byte(strings.Replace(string(must(json.Marshal(with(claims{"name": "HALF"})))), "HALF", `\ud800`, 1)), jose.RS256, "k1", key),
 		"garbage":                "not-a-jwt",
 		"dots":                   "..",
 	} {
@@ -1362,5 +1367,15 @@ func TestABodyThatCannotBeReadWholeIsRefusedAndLogged(t *testing.T) {
 	ping := `{"jsonrpc":"2.0","id":1,"method":"ping","params":{"x":"\ud800",` + meta + `}}`
 	if got := r.send("POST", "/mcp", ping, header("ping")); got.status != 400 || !strings.Contains(got.body, `"code":-32700`) || len(r.audit()) != logged {
 		t.Errorf("a ping: %d %.200s, %d entries", got.status, got.body, len(r.audit()))
+	}
+}
+
+// As in the Python server. Two keys with one id are the issuer's mistake, and the answer
+// must not depend on the order of a map.
+func TestTheFirstOfTwoKeysWithOneIdCounts(t *testing.T) {
+	keys, _ := steppedKeys(t, newIssuer(t, public("k1", key), public("k1", otherKey)))
+	found, err := keys.Find("k1")
+	if err != nil || !key.PublicKey.Equal(found.Public) {
+		t.Errorf("another key: %v", err)
 	}
 }

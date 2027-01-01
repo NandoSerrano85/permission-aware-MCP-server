@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"net/netip"
 	"os/signal"
 	"slices"
 	"strconv"
@@ -114,7 +115,7 @@ func (a *App) serveHTTP(options map[string]string) error {
 	// From here on a signal to stop lets the requests under way finish.
 	stopping, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
-	listener, err := net.Listen("tcp", at)
+	listener, err := listen(at)
 	if err != nil {
 		return problem("cannot listen on %s: %v", at, err)
 	}
@@ -126,6 +127,21 @@ func (a *App) serveHTTP(options map[string]string) error {
 		log.Info("stopping once the requests under way are answered")
 		front.Close()
 	})
+}
+
+// listen opens at for the kind of address it names and for no other: 0.0.0.0 is every IPv4
+// address of this machine, and "tcp" would open every IPv6 address with it. A name is opened
+// at the address it stands for.
+func listen(at string) (net.Listener, error) {
+	kind := "tcp"
+	if host, _, err := net.SplitHostPort(at); err == nil {
+		if address, err := netip.ParseAddr(host); err == nil {
+			if kind = "tcp4"; !address.Is4() {
+				kind = "tcp6"
+			}
+		}
+	}
+	return net.Listen(kind, at)
 }
 
 // front is what the HTTP server serves: one Handler, or the tenants'.
