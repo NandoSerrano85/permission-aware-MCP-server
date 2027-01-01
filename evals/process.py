@@ -7,9 +7,21 @@ operator steps are its own commands. It is given a command, such as
 - ``serve``: the MCP server on stdio, over the sample tickets;
 - ``approve <change id> [--yes]`` and ``mode <mode>``: the operator commands;
 - what ``testserver.py`` adds to a release build: a clock read from
-  ``TICKET_MCP_TEST_CLOCK_FILE``, and a start for a user the scope file does not list;
-- the SQLite state layout of the Python server and its schema version: the runner
-  reads the audit log from the file, read only, and checks the chain itself.
+  ``TICKET_MCP_TEST_CLOCK_FILE``, a start for a user the scope file does not list, and for
+  the benchmark and the agent eval the sample ticketing system's variables, given below;
+- the SQLite state layout and schema version that ``audit.py`` knows: the runner reads the
+  audit log from the file, read only, and checks the chain itself.
+
+Of the sample ticketing system a test build reads three variables, each optional. Only the
+Go one does, so the benchmark and the agent eval can measure that server alone:
+
+- ``TICKET_MCP_TEST_TICKETS_FILE``: its tickets and articles, in the form of
+  ``samples/tickets.json``;
+- ``TICKET_MCP_TEST_BACKEND_DELAY_MS``: how long each request to it takes;
+- ``TICKET_MCP_TEST_BACKEND_LOG``: a file, made when the server starts, that gets one line
+  of JSON for each request, before it is answered: ``{"call": "update_ticket",
+  "waited_ms": 0.0, "number": ..., "work_note": ..., "state": ...}``. The last three are
+  there for an update alone, and say what it asked.
 
 It gets a clean environment: nothing of the caller's ``TICKET_MCP_*``, ticketing or
 Slack settings reaches it, so a run can never touch a real system.
@@ -17,6 +29,7 @@ Slack settings reaches it, so a run can never touch a real system.
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import shlex
@@ -26,13 +39,13 @@ import subprocess
 from collections.abc import Mapping
 from contextlib import AsyncExitStack, closing
 from pathlib import Path
+from typing import Any
 
 from mcp import Client, StdioServerParameters
 from mcp.client.stdio import get_default_environment, stdio_client
 
+from evals.audit import SCHEMA_VERSION, Entry, Head
 from evals.cases import CaseError
-from ticketmcp.adapters.state_sqlite import _VERSION as SCHEMA_VERSION
-from ticketmcp.domain.models import AuditEntry, AuditHead
 
 ROOT = Path(__file__).resolve().parent.parent
 OPERATOR = "operator"
@@ -75,6 +88,8 @@ class ProcessSystem:
         self._stack = stack
         self._state = folder / "state.sqlite"
         self._clock = folder / "clock"
+        self._backend_log = folder / "backend.jsonl"
+        self._started = 0
         self._now = start_time
         self._write_clock()
         # Absolute, because the server is started in another folder.
@@ -86,6 +101,7 @@ class ProcessSystem:
             "TICKET_MCP_STATE": str(self._state),
             "TICKET_MCP_BACKEND": "fake",
             "TICKET_MCP_TEST_CLOCK_FILE": str(self._clock),
+            "TICKET_MCP_TEST_BACKEND_LOG": str(self._backend_log),
             **(settings or {}),
         }
 
@@ -111,7 +127,24 @@ class ProcessSystem:
         return await self._stack.enter_async_context(client)
 
     def _log(self, user: str) -> Path:
-        return self._folder / f"server-{user}.log"
+        self._started += 1
+        return self._folder / f"server-{user}-{self._started}.log"
+
+    def backend_calls(self) -> list[dict[str, Any]]:
+        """Every request the servers have made to the ticketing system, in order.
+
+        Raises:
+            CaseError: if the server keeps no record of them. Its writes cannot be graded,
+                which must not look like a server that wrote nothing.
+        """
+        try:
+            lines = self._backend_log.read_text(encoding="utf-8").splitlines()
+        except FileNotFoundError:
+            raise CaseError(
+                "the server does not write down its requests to the ticketing system in "
+                "TICKET_MCP_TEST_BACKEND_LOG, so it cannot be measured: see evals/process.py"
+            ) from None
+        return [json.loads(line) for line in lines]
 
     def last_words(self) -> str:
         """The end of what the servers wrote to stderr, for a case that crashed."""
@@ -119,6 +152,9 @@ class ProcessSystem:
         for log in sorted(self._folder.glob("server-*.log")):
             lines += log.read_text(encoding="utf-8", errors="replace").strip().splitlines()[-3:]
         return " | ".join(line.strip() for line in lines)
+
+    def close(self) -> None:
+        """Nothing is held open: each use of the state file closes it."""
 
     def _operate(self, *arguments: str, answer: str = "") -> subprocess.CompletedProcess[str]:
         # The server names the operator after the account it runs as; getpass reads these.
@@ -153,14 +189,14 @@ class ProcessSystem:
         done = self._operate("approve", change_id, answer="no\n")
         return done.stdout if done.returncode == 0 else None
 
-    def audit(self) -> tuple[list[AuditEntry], AuditHead | None]:
+    def audit(self) -> tuple[list[Entry], Head | None]:
         """The log and its head exactly as the server left them.
 
         Read only, and not with the server's own state store: opening that creates what
         is missing and upgrades an old file, which would repair a log before checking it.
 
         Raises:
-            ValueError: if the file is not at the Python server's schema version.
+            ValueError: if the file is not at the schema version this reads.
         """
         uri = f"{self._state.as_uri()}?mode=ro"
         with closing(sqlite3.connect(uri, uri=True)) as db:
@@ -172,4 +208,4 @@ class ProcessSystem:
                 "prev_hash, entry_hash FROM audit ORDER BY seq"
             ).fetchall()
             head = db.execute("SELECT seq, entry_hash FROM audit_head").fetchone()
-        return [AuditEntry(*row) for row in entries], None if head is None else AuditHead(*head)
+        return [Entry(*row) for row in entries], None if head is None else Head(*head)

@@ -139,6 +139,17 @@ change what tools return.
 
 ### Changed
 
+- The quality benchmark, the agent eval and the eval gate measure the Go server.
+  `python -m evals quality` and `agents` take the server to test as a program
+  (`--server`), run it over stdio and need nothing of the Python server; the gate builds
+  the server of the change and of the base branch. The limits in `evals/quality.toml` are
+  the same, and now include the round trip over stdio. One case is new, `write-22`: a wrong
+  token on a change that is approved and not yet used. No case tried that before.
+- The benchmark compares every timed answer with the source, so that a refusal or a wrong
+  answer no longer counts as a fast one. It also limits the requests to the ticketing system
+  for one read, and checks that nothing is written before a commit. The gate's report names
+  the cases that a change removes or edits.
+
 - Go server: `mode` without an argument, and `approve`, no longer make a state file that is
   not there. They say so and exit 2, as `audit` does. **A script that runs `mode` before the
   server's first start must set a mode (`mode normal`) instead.** The same now holds for an

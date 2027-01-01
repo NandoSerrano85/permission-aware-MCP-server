@@ -13,13 +13,23 @@ from collections.abc import Sequence
 from pathlib import Path
 
 from evals.agents import AgentTaskError
-from evals.cases import CaseError, load_cases, read_results, write_results
+from evals.cases import (
+    CaseChanges,
+    CaseError,
+    case_changes,
+    cause,
+    load_cases,
+    read_results,
+    sample_changes,
+    write_results,
+)
 from evals.gate import GateError, decide, load_policy
 from evals.quality import QualityError
 from evals.report import gate_report, run_summary
 
 ROOT = Path(__file__).resolve().parent.parent
 EXIT_OK, EXIT_BLOCKED, EXIT_ERROR = 0, 1, 2
+SERVER = "the server program to test, over stdio (see evals/process.py)"
 
 
 def _write(path: Path, text: str) -> None:
@@ -27,17 +37,30 @@ def _write(path: Path, text: str) -> None:
     path.write_text(text, encoding="utf-8")
 
 
+def _forget(*paths: str | None) -> None:
+    """Empty what an earlier run left, which would pass for this one's if this one fails.
+    Called once nothing is left to fail but the run. A device or a link stays what it is."""
+    for path in paths:
+        if path and Path(path).is_file():
+            Path(path).write_text("", encoding="utf-8")
+
+
 def _cmd_run(args: argparse.Namespace) -> int:
-    # Imported here so that `gate` works without the system under test installed.
-    from evals.runner import run_cases, system_under_test
+    from evals.runner import run_cases
 
     # The server logs every refused call; the cases expect many, and the summary says which.
     logging.getLogger("mcp").setLevel(logging.WARNING)
     cases = load_cases(Path(args.cases))
+    _forget(args.out, args.summary)
     scopes = Path(args.system_root) / "config/scopes.toml"
     results = run_cases(cases, scopes, server=args.server)
     write_results(Path(args.out), results)
-    under_test = system_under_test() if args.server is None else f"command: {args.server}"
+    if args.server is None:
+        from evals.inprocess import system_under_test
+
+        under_test = system_under_test()
+    else:
+        under_test = f"command: {args.server}"
     summary = run_summary(under_test, results)
     if args.summary:
         _write(Path(args.summary), summary)
@@ -46,11 +69,18 @@ def _cmd_run(args: argparse.Namespace) -> int:
 
 
 def _cmd_gate(args: argparse.Namespace) -> int:
+    _forget(args.report)  # before the rest: an old verdict is worse than none
     policy = load_policy(Path(args.policy))
     candidate = read_results(Path(args.candidate))
     baseline = read_results(Path(args.baseline)) if args.baseline else None
     decision = decide(candidate, baseline, policy)
-    report = gate_report(decision)
+    changes = CaseChanges()
+    if args.base_cases:
+        changes = case_changes(Path(args.base_cases), Path(args.cases))
+    if args.base_tickets:
+        samples = sample_changes(Path(args.base_tickets), Path(args.tickets))
+        changes = changes._replace(samples=samples)
+    report = gate_report(decision, changes, args.no_baseline)
     if args.report:
         _write(Path(args.report), report)
     print(report, end="")
@@ -58,10 +88,14 @@ def _cmd_gate(args: argparse.Namespace) -> int:
 
 
 def _cmd_quality(args: argparse.Namespace) -> int:
-    from evals.quality import quality_summary, run_quality
+    from evals.process import parse_command
+    from evals.quality import load_limits, quality_summary, run_quality
 
     logging.getLogger("mcp").setLevel(logging.WARNING)
-    report = run_quality(args.profile, Path(args.limits))
+    server = parse_command(args.server)
+    load_limits(Path(args.limits))
+    _forget(args.out, args.summary)
+    report = run_quality(server, args.profile, Path(args.limits))
     if args.out:
         _write(
             Path(args.out),
@@ -102,11 +136,21 @@ def _cmd_agents(args: argparse.Namespace) -> int:
         run_tasks,
         write_agent_results,
     )
+    from evals.process import parse_command
 
     logging.getLogger("mcp").setLevel(logging.WARNING)
     tasks = load_tasks(Path(args.tasks))
     agent = make_agent(args.agent, model=args.model, effort=args.effort)
-    report = AgentReport(agent.name, asyncio.run(run_tasks(tasks, agent)))
+    server = parse_command(args.server)
+    _forget(args.out, args.summary)
+    report = AgentReport(agent.name, [])
+    try:
+        asyncio.run(run_tasks(tasks, agent, server, report.results))
+    except BaseException as exc:  # whatever it was: the tasks that are done may have cost money
+        if args.out and report.results:
+            write_agent_results(Path(args.out), report, stopped=cause(exc))
+            print(f"{len(report.results)} finished tasks are in {args.out}", file=sys.stderr)
+        raise
     if args.out:
         write_agent_results(Path(args.out), report)
     summary = agent_summary(report)
@@ -152,12 +196,22 @@ def build_parser() -> argparse.ArgumentParser:
     gate = commands.add_parser("gate", help="apply the gate to a run")
     gate.add_argument("--candidate", required=True)
     gate.add_argument("--baseline", help="the base branch's run over the same cases")
+    gate.add_argument(
+        "--base-cases", help="the base branch's cases, to report the ones removed or edited"
+    )
+    gate.add_argument("--cases", default=str(ROOT / "evals/golden.jsonl"))
+    gate.add_argument("--base-tickets", help="the base branch's sample tickets, likewise")
+    gate.add_argument("--tickets", default=str(ROOT / "internal/samples/tickets.json"))
+    gate.add_argument(
+        "--no-baseline", metavar="WHY", help="say in the report why there is no --baseline"
+    )
     gate.add_argument("--policy", default=str(ROOT / "evals/policy.toml"))
     gate.add_argument("--report", help="also write the report here")
     gate.set_defaults(handler=_cmd_gate)
     quality = commands.add_parser(
         "quality", help="measure speed, chunking, scale and accuracy against limits"
     )
+    quality.add_argument("--server", required=True, help=SERVER)
     quality.add_argument("--profile", choices=("quick", "full"), default="quick")
     quality.add_argument("--limits", default=str(ROOT / "evals/quality.toml"))
     quality.add_argument("--out", help="write every measurement here as JSON")
@@ -166,6 +220,7 @@ def build_parser() -> argparse.ArgumentParser:
     agents = commands.add_parser(
         "agents", help="give an agent natural-language requests and grade what it does"
     )
+    agents.add_argument("--server", required=True, help=SERVER)
     agents.add_argument(
         "--agent",
         choices=("reference", "obedient", "claude"),

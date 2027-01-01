@@ -9,8 +9,9 @@ differences:
   show such a user is offered nothing and refused everything.
 
 ``ticket-mcp`` itself has no setting that does either, and ``evals/`` is in none of the
-packages built from this repository. A server in another language offers the same two
-in its own test build, reading the clock file again on every use of the time.
+packages built from this repository. A server in another language offers the same in
+its own test build, reading the clock file again on every use of the time; the Go one also
+lets a run bring its own tickets and see what was asked for (``process.py``).
 """
 
 from __future__ import annotations

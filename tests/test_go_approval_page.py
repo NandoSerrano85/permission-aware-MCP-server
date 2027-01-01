@@ -243,7 +243,10 @@ def steady(answer: Any, *changes: str, by_the_clock: bool = False) -> Any:
                 for user in limits["users"]:
                     assert set(user) == {"user", "calls"}
                     within(user["calls"], 1, 1000)
-                body["limits"] = body["limits"] | {"users": "<those of this minute>"}
+                body["limits"] |= {
+                    "users": "<those of this minute>",
+                    "all_users_calls": within(limits["all_users_calls"], 0, 1000),
+                }
                 for drawn in ("calls", "approvals"):
                     body[drawn] = {name: sum(counts) for name, counts in body[drawn].items()}
             reviews = body["reviews"]

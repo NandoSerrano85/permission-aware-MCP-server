@@ -3,10 +3,11 @@
 // Command testserver is the Go server as the eval runner needs it. A test build: never
 // shipped, and left out of every build that does not ask for it with -tags testserver.
 //
-// It is ticket-mcp with two differences: it reads the time from the file
+// It is ticket-mcp with three differences: it reads the time from the file
 // TICKET_MCP_TEST_CLOCK_FILE names, which holds seconds since 1970, afresh on every use;
-// and its server starts for a user the scope file does not list, so that a case can show
-// such a user is offered nothing and refused everything.
+// its server starts for a user the scope file does not list, so that a case can show
+// such a user is offered nothing and refused everything; and its sample ticketing system
+// can hold other tickets, take its time, and write down what it was asked: see samples.go.
 package main
 
 import (
@@ -33,6 +34,7 @@ func main() {
 	}
 	app := cli.New()
 	app.AnyUser = true
+	app.Samples = sampleSystem
 	app.Clock = func() float64 {
 		text, err := os.ReadFile(path)
 		if err == nil {

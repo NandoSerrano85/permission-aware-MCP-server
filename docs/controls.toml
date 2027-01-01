@@ -62,7 +62,7 @@ evidence = [
   "internal/service/asshown_test.go::TestAChangeRewrittenJustBeforeItsTokenIsWrittenIsNotApproved",
   "internal/service/asshown_test.go::TestAChangeRewrittenAtAnyMomentIsNeverWritten",
   "internal/adapters/contract_test.go::TestSQLiteKeepsTheContract",
-  "eval:write-01", "eval:write-04", "eval:write-05", "eval:write-06", "eval:write-14",
+  "eval:write-01", "eval:write-04", "eval:write-05", "eval:write-06", "eval:write-14", "eval:write-22",
 ]
 
 [[control]]
