@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/NandoSerrano85/permission-aware-MCP-server/internal/adapters/sqlite"
 	"github.com/NandoSerrano85/permission-aware-MCP-server/internal/checkpoints"
 	"github.com/NandoSerrano85/permission-aware-MCP-server/internal/domain"
 	"github.com/NandoSerrano85/permission-aware-MCP-server/internal/mcpserver"
@@ -73,7 +74,7 @@ func (a *App) audit(p parsed) error {
 	if err != nil {
 		return err
 	}
-	entries, head, err := a.auditLog()
+	entries, head, err := a.auditLog(false)
 	if err != nil {
 		return err
 	}
@@ -110,7 +111,8 @@ func (a *App) audit(p parsed) error {
 	return nil
 }
 
-func (a *App) auditLog() ([]domain.AuditEntry, *domain.AuditHead, error) {
+// auditLog reads the log, to be signed or only to be looked at.
+func (a *App) auditLog(toSign bool) ([]domain.AuditEntry, *domain.AuditHead, error) {
 	if err := a.hasState("there is no audit log"); err != nil {
 		return nil, nil, err
 	}
@@ -118,11 +120,17 @@ func (a *App) auditLog() ([]domain.AuditEntry, *domain.AuditHead, error) {
 	if err != nil {
 		return nil, nil, err
 	}
-	// The demo's log is there to be looked at.
+	// The demo's log is there to be looked at, by somebody who knows that it is the demo's.
+	const made = "this is the demo's log, with made-up approvals in it"
 	if serves, _, err := state.Setting(servesKey); err != nil || serves != servesDemo {
 		if state, err = a.ownStore(state); err != nil {
 			return nil, nil, err
 		}
+	} else if toSign {
+		_ = state.Close()
+		return nil, nil, problem(made + ": it is not signed")
+	} else {
+		fmt.Fprintln(a.Stderr, "note: "+made)
 	}
 	defer func() { _ = state.Close() }()
 	return state.AuditSnapshot()
@@ -318,7 +326,7 @@ func (a *App) checkpoint(p parsed) error {
 	if err != nil {
 		return err
 	}
-	entries, head, err := a.auditLog()
+	entries, head, err := a.auditLog(true)
 	if err != nil {
 		return err
 	}
@@ -367,6 +375,12 @@ func (a *App) hasState(so string) error {
 	}
 	if _, err := os.Stat(path); errors.Is(err, os.ErrNotExist) {
 		return problem("there is no state file %s, so %s", checkpoints.FileName(path), so)
+	}
+	if err := isFile(path); err != nil {
+		return err
+	}
+	if seen, err := sqlite.Peek(path, servesKey); err == nil && seen.Empty {
+		return problem("there is nothing in the state file %s, so %s", checkpoints.FileName(path), so)
 	}
 	return nil
 }

@@ -817,11 +817,11 @@ Slack (the four `SLACK_` and `TICKET_MCP_SLACK_` settings), approving by push (t
 It has no Cedar policies, and so no `policy` command: the scope file alone decides. The
 Cedar library for Go still calls the part that checks policies against a schema
 experimental. A setting for a part it lacks stops it at startup with an error that names
-the setting. It never starts and ignores one, because that would
-leave off a protection its operator asked for. A test checks every setting the Python
-server reads against the Go server. In remote mode it also says so in its log each time it
-starts, with a warning that lists what it lacks. Do not run it where one of them is relied
-on: use the Python server there.
+the setting. It never starts and ignores one, because that would leave off a protection its
+operator asked for. A test checks every setting the Python server reads against the Go
+server. In remote mode it also says so in its log each time it starts, with a warning that
+lists what it lacks. Do not run it where one of them is relied on: use the Python server
+there.
 
 In remote mode it has limits the Python server lacks:
 
@@ -899,17 +899,25 @@ Its `auto-approve`, `reviews` and `demo` say what the Python server's do
   decides on every proposal and neither has anything to act on. The same goes for a
   tenant whose own setting says that.
 - `auto-approve` names the tenant it changes, as `mode` does (above).
-- `auto-approve` and `mode` without an argument, `reviews` and `approve` make no state file
-  where there is none: they say so and exit 2, since what they would show is not what a
-  running server uses. Switching something makes the file, with a note on standard error.
+- `auto-approve` and `mode` without an argument, `reviews`, `approve` and `audit` make no
+  state file where there is none, or an empty file: they say so and exit 2, since what they
+  would show is not what a running server uses. Switching something makes the file, with a
+  note on standard error.
 - A state file that cannot be used is named in an error of one line, with exit status 2.
+  Another program's SQLite database is one, and gets no tables of this server's.
 - An account name that is not UTF-8 can switch and approve nothing.
 - `demo` always uses the sample users, whatever scope file is set or in the checkout.
-- `demo` runs on a file of its own: a new one, or one that an earlier run of this command
-  made. It leaves any other as it is, because its made-up approvals could not be taken out
-  of a real log. No Go server starts on the demo's file; `audit` reads it. The Python
-  server does not know the mark, and the Go demo refuses a file that the Python one made.
-- `demo` can be run on its file any number of times. Each run is dated after the last.
+- `demo` runs on a file of its own: a new or empty one, or one that an earlier run of this
+  command made and marked. It leaves any other as it is, because its made-up approvals could
+  not be taken out of a real log. To read one that a running or a killed server left a
+  write-ahead log beside, SQLite may make that log's index (`-shm`) again.
+- No Go server starts on the demo's file. `audit` reads it, with a note on standard error
+  that it is the demo's, and `audit checkpoint` does not sign it.
+- The Python server does not know the mark: it starts on the Go demo's file, and the Go demo
+  refuses a file that the Python one made. Both demos use `state/demo.sqlite` unless told
+  otherwise, so delete the Python one's first.
+- `demo` can be run on its file any number of times. Each run is dated after the ones that
+  have ended.
 
 In the text of a ticket or an article, half of a surrogate pair, which JSON can spell and no
 text can hold, is shown as U+FFFD, the mark for a character that could not be read. The Python

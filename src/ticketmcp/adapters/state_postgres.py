@@ -461,7 +461,7 @@ class PostgresState:
         args_hash: str,
         detail: Callable[[str | None], str],
     ) -> str | None:
-        with self._logging() as (conn, head):
+        with self._logging("the switch was not made") as (conn, head):
             before = self._set(conn, key, value)
             self._append(
                 conn, head, at, "operator", operator, tool, args_hash, "changed", detail(before)
@@ -583,7 +583,9 @@ class PostgresState:
             return self._append(conn, head, at, session, user, tool, args_hash, outcome, detail)
 
     @contextmanager
-    def _logging(self) -> Iterator[tuple[Any, tuple[int, str]]]:
+    def _logging(
+        self, refused: str = "the audit entry was refused"
+    ) -> Iterator[tuple[Any, tuple[int, str]]]:
         """A transaction that appends to the audit log, and the log's head, locked."""
         try:
             with self._transaction() as conn:
@@ -595,7 +597,7 @@ class PostgresState:
                     raise AuditIntegrityError("the audit log's head is missing")
                 yield conn, (int(head[0]), str(head[1]))
         except self._errors as exc:
-            raise AuditIntegrityError(f"the audit entry was refused: {_describe(exc)}") from None
+            raise AuditIntegrityError(f"{refused}: {_describe(exc)}") from None
 
     def _append(
         self,

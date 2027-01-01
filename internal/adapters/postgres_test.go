@@ -497,11 +497,22 @@ func TestASwitchWhoseEntryTheDatabaseRefusesIsNotMade(t *testing.T) {
 	state := opened(t, "postgres", newSchema(t))
 	_, err := state.Switch("auto_approve", "on", switched(1, "da\xffna", "on"))
 	var integrity postgres.AuditIntegrityError
-	if !errors.As(err, &integrity) || !strings.Contains(err.Error(), "the audit entry was refused: SQLSTATE 22021") {
+	if !errors.As(err, &integrity) || !strings.Contains(err.Error(), "the switch was not made: SQLSTATE 22021") {
 		t.Fatal(err)
 	}
 	_, set, err := state.Setting("auto_approve")
 	must(t, err)
 	same(t, set, false)
+	same(t, len(intact(t, state)), 0)
+}
+
+// Nor is one that the database does not store, and it is not said to be the log's fault.
+func TestASwitchThatTheDatabaseDoesNotStoreIsSaidToBeThat(t *testing.T) {
+	schema := newSchema(t)
+	state := opened(t, "postgres", schema)
+	owner(t, "ALTER TABLE "+schema+".settings ADD CHECK (value <> 'on')")
+	if _, err := state.Switch("auto_approve", "on", switched(1, "dana", "on")); err == nil || err.Error() != "the switch was not made: SQLSTATE 23514" {
+		t.Error(err)
+	}
 	same(t, len(intact(t, state)), 0)
 }

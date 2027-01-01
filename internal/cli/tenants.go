@@ -33,17 +33,16 @@ func (a *App) forTenant(name string) *App {
 			}
 		}
 	}
-	tracker := false
 	values, err := domain.TenantEnvironment(environ, name)
 	if err != nil {
 		values, err = nil, cliError(err.Error())
 	} else if values["TICKET_MCP_BACKEND"] == trackerKind {
 		// Its settings go too: a command that opened its state as a tracker's would mark it so.
-		tracker = true
 		values, err = nil, problem("tenant '%s' cannot have TICKET_MCP_BACKEND=%s: run a server for that alone", name, trackerKind)
 	}
 	its := *a
-	its.tenant, its.unsettled, its.trackerTenant = name, err, tracker
+	its.tenant, its.unsettled = name, err
+	its.trackerTenant = environ[domain.TenantPrefix(name)+"TICKET_MCP_BACKEND"] == trackerKind // whatever else is wrong
 	its.LookupEnv = func(key string) (string, bool) {
 		if slices.Contains(domain.PerTenant, key) {
 			value, set := values[key]

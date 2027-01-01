@@ -603,6 +603,29 @@ var contract = []struct {
 		same(t, got, []string{"0 operator dana auto-approve changed  -> on", "1 operator dana auto-approve changed on -> off",
 			"2 operator dana auto-approve changed off -> off"})
 	}},
+	{"of two switches at once, one finds what the other set", func(t *testing.T, s store, at place) {
+		other := opened(t, at.kind, at.where)
+		for i := range 20 {
+			key := fmt.Sprintf("switch %d", i)
+			var both sync.WaitGroup
+			for who, state := range []store{s, other} {
+				both.Go(func() {
+					_, err := state.Switch(key, fmt.Sprint(who), switched(float64(i), "dana", fmt.Sprint(who)))
+					if err != nil {
+						t.Error(err)
+					}
+				})
+			}
+			both.Wait()
+		}
+		all := intact(t, s)
+		same(t, len(all), 40)
+		for i := 0; i < len(all); i += 2 {
+			if first := strings.TrimPrefix(all[i].Detail, " -> "); !strings.HasPrefix(all[i+1].Detail, first+" -> ") {
+				t.Errorf("%q, then %q", all[i].Detail, all[i+1].Detail)
+			}
+		}
+	}},
 	{"a switch that cannot be logged is not made", func(t *testing.T, s store, at place) {
 		_, err := s.SetSetting("auto_approve", "off")
 		must(t, err)

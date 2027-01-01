@@ -358,7 +358,7 @@ func set(t tx, key, value string) (before string, err error) {
 // Switch sets a setting and logs it, in one transaction. The head is locked first, so that
 // of two switches at once the second finds what the first one set.
 func (s *State) Switch(key, value string, logged func(before string) domain.AuditEntry) (before string, err error) {
-	err = s.logging(func(t tx) error {
+	err = s.logging("the switch was not made", func(t tx) error {
 		head, err := s.lockHead(t)
 		if err != nil {
 			return err
@@ -605,7 +605,7 @@ const (
 
 // AppendAudit appends one entry, chained to the head, with the head row locked meanwhile.
 func (s *State) AppendAudit(at float64, session, user, tool, argsHash, outcome, detail string) (entry domain.AuditEntry, err error) {
-	err = s.logging(func(t tx) error {
+	err = s.logging("the audit entry was refused", func(t tx) error {
 		head, err := s.lockHead(t)
 		if err != nil {
 			return err
@@ -620,14 +620,15 @@ func (s *State) AppendAudit(at float64, session, user, tool, argsHash, outcome, 
 	return entry, nil
 }
 
-// logging is a transaction that appends to the audit log.
-func (s *State) logging(work func(tx) error) error {
+// logging is a transaction that appends to the audit log. refused is what it means if the
+// database does not take it.
+func (s *State) logging(refused string, work func(tx) error) error {
 	err := s.within(pgx.TxOptions{}, work)
 	var integrity AuditIntegrityError
 	if err == nil || errors.As(err, &integrity) || errors.Is(err, bypasses) {
 		return err
 	}
-	return AuditIntegrityError("the audit entry was refused: " + describe(err))
+	return AuditIntegrityError(refused + ": " + describe(err))
 }
 
 func (s *State) lockHead(t tx) (head domain.AuditHead, err error) {

@@ -408,7 +408,10 @@ def test_a_switch_is_logged_or_not_made(store: StateStore) -> None:
     assert store.get_setting("auto_approve") == "off"
     assert switch("on", "dana") == "off"
     entries, head = store.audit_snapshot()
-    assert [e.detail for e in entries] == ["None -> off", "off -> on"]
+    for entry, detail in zip(entries, ("None -> off", "off -> on"), strict=True):
+        assert (entry.at, entry.session, entry.user) == (1.0, "operator", "dana")
+        assert (entry.tool, entry.args_hash, entry.outcome) == ("auto-approve", "h", "changed")
+        assert entry.detail == detail
     assert first_problem(entries, head) is None
 
 
@@ -504,6 +507,17 @@ def test_a_whole_approved_change_runs_on_the_store(store: StateStore) -> None:
 
 
 # --- PostgreSQL only ------------------------------------------------------------------
+
+
+@needs_postgres
+def test_a_switch_that_is_not_stored_is_not_said_to_be_the_logs_fault(
+    pg_store: PostgresState, pg_schema: str
+) -> None:
+    with _connect() as conn:
+        conn.execute(f"ALTER TABLE {pg_schema}.settings ADD CHECK (value <> 'on')")
+    with pytest.raises(AuditIntegrityError, match=r"^the switch was not made: "):
+        pg_store.switch("mode", "on", 1.0, "dana", "mode", "h", lambda _: "")
+    assert pg_store.audit_entries() == []
 
 
 @needs_postgres

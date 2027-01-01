@@ -923,7 +923,7 @@ def test_the_go_server_says_at_startup_what_it_lacks(tmp_path: Path, keys_url: s
         said = server.log.read_text(encoding="utf-8")
     finally:
         server.close()
-    notice = [line for line in said.splitlines() if "not the whole server yet" in line]
+    notice = [line for line in said.splitlines() if "does not have every part" in line]
     assert len(notice) == 1, said
     assert "level=WARN" in notice[0]
     assert f'lacks="{", ".join(lacks)}"' in notice[0]

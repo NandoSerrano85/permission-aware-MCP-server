@@ -17,9 +17,12 @@ import (
 // Who the demo's audit entries are by.
 const demoAlice, demoBob, demoOperator = "demo-alice", "demo-bob", "operator"
 
+// demoFile is the demo's state file unless one is named.
+const demoFile = "state/demo.sqlite"
+
 // demo runs one scripted session on the sample tickets and shows its audit log. The sample
 // users and a state file of its own are all it uses: no setting changes it.
-func (a *App) demo(path string) error {
+func (a *App) demo(path string) (err error) {
 	policy, err := domain.ParsePolicy(samples.Scopes)
 	if err != nil {
 		return err
@@ -28,7 +31,12 @@ func (a *App) demo(path string) error {
 	if err != nil {
 		return err
 	}
-	defer func() { _ = state.Close() }()
+	defer func() {
+		_ = state.Close()
+		if sqlite.Failed(err) {
+			err = unusable(path, err)
+		}
+	}()
 	before, _, err := state.AuditSnapshot()
 	if err != nil {
 		return err
@@ -69,39 +77,39 @@ func demoState(path string) (*sqlite.State, error) {
 	if path == "" {
 		return nil, problem("argument --state: expected a file name")
 	}
-	taken := problem("%s is not a file of the demo, which would add made-up approvals to it: name a new one with --state",
-		domain.Visible(path))
-	found, err := os.Stat(path)
-	fresh := errors.Is(err, fs.ErrNotExist) || err == nil && found.Mode().IsRegular() && found.Size() == 0
-	if !fresh {
-		if err != nil {
-			return nil, unusable(path, err)
+	if err := isFile(path); err != nil {
+		return nil, err
+	}
+	seen := sqlite.Seen{Empty: true}
+	_, err := os.Stat(path)
+	if !errors.Is(err, fs.ErrNotExist) {
+		seen, err = sqlite.Peek(path, servesKey)
+	} else {
+		err = nil
+	}
+	if err == nil && seen.Empty {
+		var state *sqlite.State
+		if state, err = sqlite.Create(path, servesKey, servesDemo); err == nil {
+			return state, nil
 		}
-		serves, err := sqlite.Peek(path, servesKey)
-		if err != nil {
-			return nil, unusable(path, err)
+		if errors.Is(err, sqlite.ErrInUse) { // since the look at it: by a server, or by another demo
+			seen, err = sqlite.Peek(path, servesKey)
 		}
-		if serves != servesDemo {
-			return nil, taken
+	}
+	if err != nil {
+		return nil, unusable(path, err)
+	}
+	if seen.Value != servesDemo {
+		hint := "name a new one with --state"
+		if path == demoFile {
+			hint = "if the Python server's demo made it, delete it; or " + hint
 		}
+		return nil, problem("%s is not a file that this demo made, and it would add made-up approvals to it: %s",
+			domain.Visible(path), hint)
 	}
 	state, err := sqlite.Open(path)
 	if err != nil {
 		return nil, unusable(path, err)
-	}
-	if fresh {
-		// A server may have begun to use it in the meantime.
-		entries, _, err := state.AuditSnapshot()
-		if err == nil && len(entries) > 0 {
-			err = taken
-		}
-		if err == nil {
-			_, err = state.SetSetting(servesKey, servesDemo)
-		}
-		if err != nil {
-			_ = state.Close()
-			return nil, err
-		}
 	}
 	return state, nil
 }

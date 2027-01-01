@@ -4,10 +4,14 @@ import (
 	databaseSQL "database/sql"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
+	"sync"
+	"syscall"
 	"testing"
 
 	"github.com/NandoSerrano85/permission-aware-MCP-server/internal/adapters/sqlite"
@@ -241,16 +245,48 @@ func TestTheDemoHasAFileOfItsOwnUnlessNamed(t *testing.T) {
 	if _, err := os.Stat("state/demo.sqlite"); err != nil {
 		t.Error(err)
 	}
+	// The Python server's demo uses the same name.
+	t.Chdir(t.TempDir())
+	started(t, "state/demo.sqlite")
+	if code, _, said := oversightApp(t, nil, "demo"); code != exitError || !strings.HasSuffix(said,
+		"state/demo.sqlite is not a file that this demo made, and it would add made-up approvals to it: "+
+			"if the Python server's demo made it, delete it; or name a new one with --state\n") {
+		t.Errorf("%d %q", code, said)
+	}
 }
 
-// contents is every byte of a file, to see that it was left alone.
-func contents(t *testing.T, path string) string {
+// contents is every byte of every file beside a file, to see that they were left alone.
+func contents(t *testing.T, path string) map[string]string {
 	t.Helper()
-	data, err := os.ReadFile(path)
+	all := map[string]string{}
+	files, err := os.ReadDir(filepath.Dir(path))
+	for _, file := range files {
+		if !file.Type().IsRegular() {
+			continue
+		}
+		data, unread := os.ReadFile(filepath.Join(filepath.Dir(path), file.Name()))
+		err = errors.Join(err, unread)
+		all[file.Name()] = string(data)
+	}
 	if err != nil {
 		t.Fatal(err)
 	}
-	return string(data)
+	return all
+}
+
+// killed is a server's file as it is left when the server is killed: what it did last is in
+// the log beside the file, and not yet in the file.
+func killed(t *testing.T, path string) {
+	t.Helper()
+	live := filepath.Join(t.TempDir(), "live")
+	inState(t, live, func(state *sqlite.State) error {
+		_, err := state.AppendAudit(1, "s", "alice", "get_ticket", "h", "allowed", "")
+		for _, end := range []string{"", "-wal"} {
+			data, unread := os.ReadFile(live + end)
+			err = errors.Join(err, unread, os.WriteFile(path+end, data, 0o600))
+		}
+		return err
+	})
 }
 
 func TestTheDemoKeepsToItsOwnFile(t *testing.T) {
@@ -280,6 +316,8 @@ func TestTheDemoKeepsToItsOwnFile(t *testing.T) {
 				return err
 			})
 		},
+		"a server that was killed":               killed,
+		"a server that has made its first table": func(t *testing.T, path string) { sql(t, path, "CREATE TABLE pending (x)") },
 		"a tracker's": func(t *testing.T, path string) {
 			inState(t, path, func(state *sqlite.State) error { _, err := state.SetSetting(servesKey, servesTracker); return err })
 		},
@@ -296,11 +334,13 @@ func TestTheDemoKeepsToItsOwnFile(t *testing.T) {
 			before := contents(t, path)
 			code, out, said := oversightApp(t, nil, "demo", "--state", path)
 			if code != exitError || out != "" || strings.Contains(said, "\x1b") ||
-				!strings.HasSuffix(said, `a\x1b[31m.sqlite is not a file of the demo, which would add made-up approvals to it: name a new one with --state`+"\n") {
+				!strings.HasSuffix(said, `a\x1b[31m.sqlite is not a file that this demo made, and it would add made-up approvals to it: name a new one with --state`+"\n") {
 				t.Errorf("%d %q %q", code, out, said)
 			}
-			if contents(t, path) != before {
-				t.Error("the refused file was changed")
+			after := contents(t, path)
+			delete(after, filepath.Base(path)+"-shm") // where the log beside it had to be read, which takes this
+			if !maps.Equal(after, before) {
+				t.Errorf("the refused file was changed: %v, not %v", slices.Collect(maps.Keys(after)), slices.Collect(maps.Keys(before)))
 			}
 		})
 	}
@@ -311,6 +351,59 @@ func TestTheDemoKeepsToItsOwnFile(t *testing.T) {
 	}
 	if code, _, said := oversightApp(t, nil, "demo", "--state", path); code != exitOK {
 		t.Error(said)
+	}
+	// So is a database that a demo left empty when it was killed.
+	path = filepath.Join(t.TempDir(), "begun")
+	sql(t, path, "PRAGMA journal_mode = WAL")
+	if code, _, said := oversightApp(t, nil, "demo", "--state", path); code != exitOK {
+		t.Error(said)
+	}
+	// No character of a name means anything but itself, and its own file is found again.
+	path = filepath.Join(t.TempDir(), "a?b%41#c;d é.sqlite")
+	for range 2 {
+		if code, _, said := oversightApp(t, nil, "demo", "--state", path); code != exitOK {
+			t.Error(said)
+		}
+	}
+	if len(contents(t, path)) != 1 || contents(t, path)[filepath.Base(path)] == "" {
+		t.Error(contents(t, path))
+	}
+}
+
+// A server and the demo that start on a new file at once: one of them finds the other.
+func TestTheDemoAndAServerNeverShareANewFile(t *testing.T) {
+	both := 0
+	for range 60 {
+		path, env := stateFile(t)
+		var demo, server int
+		var done sync.WaitGroup
+		done.Go(func() { demo, _, _ = oversightApp(t, env, "demo", "--state", path) })
+		done.Go(func() { server, _, _ = oversightApp(t, env, "mode", "normal") })
+		done.Wait()
+		if demo == exitOK && server == exitOK {
+			both++
+		}
+		if demo != exitOK && server != exitOK {
+			t.Error("neither of them got the file")
+		}
+	}
+	if both > 0 {
+		t.Errorf("both wrote to one log, %d times of 60", both)
+	}
+}
+
+func TestDemosThatStartAtOnceShareTheirFile(t *testing.T) {
+	for range 20 {
+		path, env := stateFile(t)
+		var done sync.WaitGroup
+		for range 3 {
+			done.Go(func() {
+				if code, _, said := oversightApp(t, env, "demo", "--state", path); code != exitOK {
+					t.Error(said)
+				}
+			})
+		}
+		done.Wait()
 	}
 }
 
@@ -327,8 +420,20 @@ func TestNoServerUsesTheDemosFile(t *testing.T) {
 		}
 	}
 	// Its log is there to be looked at.
-	if code, out, said := oversightApp(t, env, "audit", "verify"); code != exitOK || !strings.Contains(out, "12 entries") {
-		t.Errorf("%d %q %q", code, out, said)
+	const note = "this is the demo's log, with made-up approvals in it"
+	for _, action := range []string{"verify", "show", "export"} {
+		if code, out, said := oversightApp(t, env, "audit", action); code != exitOK || out == "" || said != "note: "+note+"\n" {
+			t.Errorf("%s: %d %q %q", action, code, out, said)
+		}
+	}
+	// It is not there to be vouched for.
+	r := newAuditRig(t)
+	r.env["TICKET_MCP_STATE"] = path
+	if code, said := r.run("audit", "checkpoint", "--out", r.at("cp.json")); code != exitError || said != "error: "+note+": it is not signed\n" {
+		t.Errorf("%d %q", code, said)
+	}
+	if _, err := os.Stat(r.at("cp.json")); err == nil {
+		t.Error("it was signed")
 	}
 }
 
@@ -344,14 +449,25 @@ func TestTheAuditLogOfATrackersStoreIsNotReadAsATicketServers(t *testing.T) {
 
 func TestAStateFileThatCannotBeUsedIsNamed(t *testing.T) {
 	folder := t.TempDir()
-	text, locked := filepath.Join(folder, "text"), filepath.Join(folder, "locked")
+	text, locked, pipe, other := filepath.Join(folder, "text"), filepath.Join(folder, "locked"),
+		filepath.Join(folder, "pipe"), filepath.Join(folder, "other")
+	db, err := databaseSQL.Open("sqlite", other)
+	if err == nil {
+		_, err = db.Exec("CREATE TABLE other (x)")
+		err = errors.Join(err, db.Close(), syscall.Mkfifo(pipe, 0o600))
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
 	if err := errors.Join(os.WriteFile(text, []byte(strings.Repeat("not a database\n", 50)), 0o600), os.Mkdir(locked, 0o500)); err != nil {
 		t.Fatal(err)
 	}
 	for _, c := range []struct{ path, says string }{
 		{"", "error: argument --state: expected a file name\n"},
 		{folder, "error: cannot use the state file " + folder + ": it is a folder\n"},
-		{text, "error: cannot use the state file " + text + ": file is not a database"},
+		{filepath.Join(folder, "new") + "/", "error: cannot use the state file " + folder + "/new/: it is a folder\n"},
+		{pipe, "error: cannot use the state file " + pipe + ": it is not a regular file\n"},
+		{text, "error: cannot use the state file " + text + ": file is not a database\n"},
 		{filepath.Join(locked, "a\x1b[31m"), "error: cannot use the state file " + locked + `/a\x1b[31m: permission denied` + "\n"},
 	} {
 		if code, out, said := oversightApp(t, nil, "demo", "--state", c.path); code != exitError || out != "" || !strings.HasPrefix(said, c.says) {
@@ -364,6 +480,41 @@ func TestAStateFileThatCannotBeUsedIsNamed(t *testing.T) {
 		if code, out, said := oversightApp(t, env, "mode", "paused"); code != exitError || out != "" || !strings.HasPrefix(said, c.says) {
 			t.Errorf("%q: %d %q %q", c.path, code, out, said)
 		}
+	}
+	if _, err := os.Stat(filepath.Join(folder, "new")); err == nil {
+		t.Error("a folder was made")
+	}
+	// Another program's database is left as it is.
+	before := contents(t, text)["other"]
+	env := map[string]string{"TICKET_MCP_STATE": other, "LOGNAME": "dana", "TICKET_MCP_SCOPES": "../../config/scopes.toml", "TICKET_MCP_USER": "alice"}
+	for _, command := range []string{"mode", "mode paused", "auto-approve", "reviews", "approve chg_1", "audit show", "serve"} {
+		if code, out, said := oversightApp(t, env, strings.Fields(command)...); code != exitError || out != "" ||
+			said != "error: cannot use the state file "+other+": it is the database of another program\n" {
+			t.Errorf("%s: %d %q %q", command, code, out, said)
+		}
+	}
+	if contents(t, text)["other"] != before {
+		t.Error("it was changed")
+	}
+}
+
+// What is wrong with a file may show only once it is used.
+func TestAStateFileThatFailsInUseIsNamed(t *testing.T) {
+	r := newAuditRig(t)
+	path := r.env["TICKET_MCP_STATE"]
+	r.sql("CREATE TRIGGER stop BEFORE UPDATE ON settings BEGIN SELECT RAISE(ABORT, 'no \x1b[2Jroom'); END")
+	want := "error: cannot use the state file " + path + `: constraint failed: no \x1b[2Jroom` + "\n"
+	if code, said := r.run("mode", "paused"); code != exitError || said != want {
+		t.Errorf("%d %q, not %q", code, said, want)
+	}
+	demo := r.at("demo.sqlite")
+	r.ok("demo", "--state", demo)
+	if err := os.Chmod(demo, 0o400); err != nil {
+		t.Fatal(err)
+	}
+	if code, said := r.run("demo", "--state", demo); code != exitError ||
+		said != "error: cannot use the state file "+demo+": attempt to write a readonly database\n" {
+		t.Errorf("%d %q", code, said)
 	}
 }
 
@@ -382,14 +533,34 @@ func TestNothingIsShownFromAStateFileThatIsNotThere(t *testing.T) {
 	if _, err := os.Stat(path); !os.IsNotExist(err) {
 		t.Error("it was made:", err)
 	}
+	if err := os.WriteFile(path, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, command := range []string{"auto-approve", "audit verify"} {
+		code, out, said := oversightApp(t, env, strings.Fields(command)...)
+		if code != exitError || out != "" || !strings.HasPrefix(said, "error: there is nothing in the state file state.sqlite, so ") {
+			t.Errorf("%s: %d %q %q", command, code, out, said)
+		}
+	}
+	if found, err := os.Stat(path); err != nil || found.Size() != 0 {
+		t.Error("it was filled")
+	}
 	inState(t, path, func(state *sqlite.State) error { _, err := state.SetSetting("mode", "a\x1b[2J"); return err })
 	if code, out, said := oversightApp(t, env, "mode"); code != exitOK || out != `a\x1b[2J`+"\n" {
 		t.Errorf("%d %q %q", code, out, said)
 	}
+	if code, out, said := oversightApp(t, env, "mode", "paused"); code != exitOK || !strings.HasPrefix(out, `mode: a\x1b[2J -> paused. `) {
+		t.Errorf("%d %q %q", code, out, said)
+	}
+	if code, out, said := oversightApp(t, env, "audit", "export"); code != exitOK || !strings.Contains(out, `a\\x1b[2J -> paused`) {
+		t.Errorf("%d %q %q", code, out, said)
+	}
+	path = filepath.Join(filepath.Dir(path), "b\x1b[2J.sqlite")
+	env["TICKET_MCP_STATE"] = path
 	for _, command := range []string{"mode paused", "auto-approve on"} {
 		_ = os.Remove(path)
 		code, out, said := oversightApp(t, env, strings.Fields(command)...)
-		if code != exitOK || out == "" || said != "note: there was no state file "+path+", so it was made; if a server is running, it uses another one\n" {
+		if code != exitOK || out == "" || said != "note: there was no state in the file "+domain.Visible(path)+" before; if a server is running, it uses another one\n" {
 			t.Errorf("%s: %d %q %q", command, code, out, said)
 		}
 	}
@@ -419,7 +590,8 @@ func TestASwitchThatCannotBeReadOrLoggedIsAnError(t *testing.T) {
 	r.ok("mode", "normal")
 	fails := func(command ...string) {
 		t.Helper()
-		if code, said := r.run(command...); code != exitError || !strings.HasPrefix(said, "error: ") {
+		if code, said := r.run(command...); code != exitError || !strings.HasPrefix(said, "error: ") ||
+			strings.Contains(said, "sql") && !strings.HasPrefix(said, "error: cannot use the state file "+r.env["TICKET_MCP_STATE"]+": ") {
 			t.Errorf("%v: %d %q", command, code, said)
 		}
 	}

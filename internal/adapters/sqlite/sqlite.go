@@ -15,6 +15,8 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
+	"strings"
 	"sync"
 	"time"
 
@@ -101,30 +103,101 @@ func absolute(path string) (string, error) {
 	return directory + string(filepath.Separator) + path, err
 }
 
-// Peek reads one setting of a file that is there, or "", and changes nothing in it: Open
-// would upgrade it first. A database that is no state file has no settings.
-func Peek(path, key string) (value string, err error) {
+// Seen is what a look at a file found.
+type Seen struct {
+	Empty bool   // a database with nothing in it, or a file of no bytes
+	State bool   // a state store, if only the first of its tables: a server makes them one by one
+	Value string // of the setting asked for, or ""
+}
+
+// Peek looks at a file that is there and changes nothing in it, where Open would upgrade it.
+// It leaves no file beside it either: SQLite is told that nobody writes to it, unless a log
+// beside it says that somebody did. A server that starts at this very moment may be missed,
+// so what is decided by it must be checked again by what is done next, as Create does.
+func Peek(path, key string) (seen Seen, err error) {
 	if path, err = absolute(path); err != nil {
-		return "", err
+		return seen, err
 	}
-	db, err := sql.Open("sqlite", (&url.URL{Scheme: "file", Path: path}).String()+"?mode=ro&_pragma=busy_timeout(10000)")
+	alone := "&immutable=1"
+	beside := path
+	if target, err := filepath.EvalSymlinks(path); err == nil {
+		beside = target
+	}
+	for _, log := range []string{"-wal", "-journal"} {
+		if _, err := os.Lstat(beside + log); !errors.Is(err, fs.ErrNotExist) {
+			alone = ""
+		}
+	}
+	uri := (&url.URL{Scheme: "file", Path: path}).String() + "?mode=ro&_pragma=busy_timeout(10000)" + alone
+	db, err := sql.Open("sqlite", uri)
 	if err != nil {
-		return "", err
+		return seen, err
 	}
 	defer func() { _ = db.Close() }()
-	var tables int
-	if err := db.QueryRow("SELECT count(*) FROM sqlite_master WHERE name = 'settings'").Scan(&tables); err != nil || tables == 0 {
-		return "", err
+	var has int
+	err = db.QueryRow("SELECT count(*) = 0 AND (SELECT user_version FROM pragma_user_version) = 0, "+
+		"count(*) FILTER (WHERE name = 'pending') > 0, count(*) FILTER (WHERE name = 'settings') FROM sqlite_master").
+		Scan(&seen.Empty, &seen.State, &has)
+	if err != nil || !seen.State || has == 0 {
+		return seen, err
 	}
-	err = db.QueryRow("SELECT value FROM settings WHERE key = ?", key).Scan(&value)
+	err = db.QueryRow("SELECT value FROM settings WHERE key = ?", key).Scan(&seen.Value)
 	if errors.Is(err, sql.ErrNoRows) {
-		return "", nil
+		err = nil
 	}
-	return value, err
+	return seen, err
+}
+
+// Failed says whether an error is SQLite's own: of the file, or of what is in it.
+func Failed(err error) bool {
+	var failed *driver.Error
+	return errors.As(err, &failed) || err != nil && strings.HasPrefix(err.Error(), "sql: ")
+}
+
+var errorCode = regexp.MustCompile(` \(\d+\)$`)
+
+// Reason is the text of an error, without the number that SQLite's own end with.
+func Reason(err error) string {
+	if !Failed(err) {
+		return err.Error()
+	}
+	return errorCode.ReplaceAllString(err.Error(), "")
+}
+
+// ErrInUse is why Create made nothing.
+var ErrInUse = errors.New("there is something in the file already")
+
+// Create makes a state file with a setting that it has from the start. A server that opens
+// the file at the same moment either made the first table before, and this is refused with
+// ErrInUse, or finds the setting: it looks only after it has made or found the tables.
+func Create(path, key, value string) (*State, error) {
+	return open(path, func(s *State) error {
+		return s.transaction(func(c conn) error {
+			var things, found int
+			err := c.row("SELECT (SELECT count(*) FROM sqlite_master), (SELECT user_version FROM pragma_user_version)").
+				Scan(&things, &found)
+			if err != nil {
+				return err
+			}
+			if things > 0 || found > 0 {
+				return ErrInUse
+			}
+			if _, err := c.exec(schema); err != nil {
+				return err
+			}
+			if err := s.upgrade(c); err != nil {
+				return err
+			}
+			_, err = set(c, key, value)
+			return err
+		})
+	})
 }
 
 // Open opens the state file, creating or upgrading it.
-func Open(path string) (*State, error) {
+func Open(path string) (*State, error) { return open(path, (*State).prepare) }
+
+func open(path string, prepare func(*State) error) (*State, error) {
 	path, err := absolute(path)
 	if err != nil {
 		return nil, err
@@ -162,7 +235,7 @@ func Open(path string) (*State, error) {
 	state := &State{db: db}
 	err = state.useWAL()
 	if err == nil {
-		err = state.prepare()
+		err = prepare(state)
 	}
 	if err != nil {
 		_ = db.Close()
