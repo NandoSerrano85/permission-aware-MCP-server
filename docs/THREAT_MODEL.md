@@ -176,7 +176,8 @@ over an API with different ways to get them wrong. Both use one integration acco
 | | Threat | Answer |
 |---|---|---|
 | T | A tool description changes after people trusted the server | Tool-list hash published and tested (C13) |
-| T | The published package is not what this repository built | Releases are built in CI with provenance attestations and an SBOM (C13) |
+| T | The published package is not what this repository built | Releases are built in CI with provenance attestations and an SBOM (C13). One commit gives the same files on any machine, which CI checks by building them on two, so anyone can rebuild them and compare |
+| T | A dependency or an action in the release workflow is changed | Go modules are fixed by `go.sum`, actions by commit, and the base image by digest. The jobs that publish hold no stored secret |
 
 **8. Agent → tracker (`TICKET_MCP_BACKEND=tracker`).** The server fronts the Zentik issue
 tracker instead of a ticketing system. Two rules here are looser than the ticket server's,

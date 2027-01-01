@@ -76,6 +76,10 @@ jobs:
       # Known vulnerabilities that the Go code can reach fail the build.
       - run: go run golang.org/x/vuln/cmd/govulncheck@v1.11.0 ./...
 
+  # What a release is made of, used on Linux, macOS and Windows.
+  package:
+    uses: ./.github/workflows/package.yml
+
   audit-dependencies:
     runs-on: ubuntu-latest
     steps:

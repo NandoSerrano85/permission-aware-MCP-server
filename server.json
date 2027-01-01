@@ -2,7 +2,7 @@
   "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
   "name": "io.github.NandoSerrano85/ticketmcp",
   "title": "Permission-aware ticket server",
-  "description": "Scoped ticket reads, human-approved writes and a tamper-evident audit log for ServiceNow.",
+  "description": "Scoped ticket reads, human-approved writes and a tamper-evident audit log for support tickets.",
   "version": "0.3.0",
   "repository": {
     "url": "https://github.com/NandoSerrano85/permission-aware-MCP-server",
@@ -10,17 +10,17 @@
   },
   "packages": [
     {
-      "registryType": "pypi",
-      "registryBaseUrl": "https://pypi.org",
-      "identifier": "ticketmcp",
-      "version": "0.3.0",
-      "runtimeHint": "uvx",
+      "registryType": "oci",
+      "identifier": "ghcr.io/nandoserrano85/ticket-mcp:0.3.0",
+      "runtimeHint": "docker",
+      "runtimeArguments": [
+        { "type": "named", "name": "--mount", "value": "type=volume,source=ticket-mcp,target=/state", "description": "Keeps the pending changes and the audit log, and lets a second container approve a change" }
+      ],
       "transport": { "type": "stdio" },
       "packageArguments": [{ "type": "positional", "value": "serve" }],
       "environmentVariables": [
         { "name": "TICKET_MCP_USER", "description": "The user the agent acts for; must be in the scope file", "isRequired": true },
-        { "name": "TICKET_MCP_SCOPES", "description": "Path to the scope file", "isRequired": false },
-        { "name": "TICKET_MCP_STATE", "description": "Path to the state file (pending changes and audit log)", "isRequired": false },
+        { "name": "TICKET_MCP_SCOPES", "description": "Path to the scope file inside the container, which has to be mounted there. Unset: sample users, with sample data only", "isRequired": false },
         { "name": "TICKET_MCP_BACKEND", "description": "fake (sample data), servicenow, jira or zendesk", "isRequired": false, "default": "fake" },
         { "name": "TICKET_MCP_READ_ONLY", "description": "1 refuses every write", "isRequired": false },
         { "name": "TICKET_MCP_TOOLS", "description": "Comma-separated tools to offer; the rest are turned off", "isRequired": false },

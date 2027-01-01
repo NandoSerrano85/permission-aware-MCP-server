@@ -1,11 +1,9 @@
-"""The release metadata agrees with itself and with the code: package version, registry
-entry, desktop bundle manifest, README ownership line and packaged samples."""
+"""The Python package: its version and its samples. Releases are of the Go server, whose
+metadata is tested in internal/release."""
 
 from __future__ import annotations
 
-import json
 import os
-import re
 import subprocess
 import sys
 import tomllib
@@ -16,68 +14,14 @@ import pytest
 from conftest import ROOT
 
 import ticketmcp
-from ticketmcp import cli
-from ticketmcp.domain.models import TOOLS
 
 PROJECT = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))["project"]
-SERVER = json.loads((ROOT / "server.json").read_text(encoding="utf-8"))
-BUNDLE = json.loads((ROOT / "manifest.json").read_text(encoding="utf-8"))
 
 
 def test_every_version_is_the_same() -> None:
     version = PROJECT["version"]
     assert ticketmcp.__version__ == version
-    assert SERVER["version"] == version
-    assert SERVER["packages"][0]["version"] == version
-    assert BUNDLE["version"] == version
     assert f"\n## {version}\n" in (ROOT / "CHANGELOG.md").read_text(encoding="utf-8")
-
-
-def test_the_registry_entry_points_at_this_package() -> None:
-    (package,) = SERVER["packages"]
-    assert package["registryType"] == "pypi"
-    assert package["identifier"] == PROJECT["name"]
-    assert package["transport"] == {"type": "stdio"}
-    assert len(SERVER["description"]) <= 100
-    assert SERVER["name"].startswith("io.github.NandoSerrano85/")
-    readme = (ROOT / "README.md").read_text(encoding="utf-8")
-    assert f"<!-- mcp-name: {SERVER['name']} -->" in readme, "PyPI ownership check"
-
-
-def test_every_variable_offered_is_one_the_server_reads() -> None:
-    documented = set(re.findall(r"^\s{4}([A-Z_]{6,})\b", cli.__doc__ or "", re.MULTILINE))
-    documented |= {"SERVICENOW_INSTANCE_URL", "SERVICENOW_USER", "SERVICENOW_PASSWORD"}
-    offered = {v["name"] for v in SERVER["packages"][0]["environmentVariables"]}
-    assert offered <= documented
-    secrets = {
-        v["name"] for v in SERVER["packages"][0]["environmentVariables"] if v.get("isSecret")
-    }
-    assert secrets == {
-        "SERVICENOW_PASSWORD",
-        "JIRA_API_TOKEN",
-        "ZENDESK_CLIENT_SECRET",
-        "ZENDESK_OAUTH_TOKEN",
-    }
-    bundle_env = set(BUNDLE["server"]["mcp_config"]["env"])
-    assert bundle_env <= documented
-
-
-def test_the_bundle_manifest_is_complete() -> None:
-    for field in ("manifest_version", "name", "version", "description", "author", "server"):
-        assert BUNDLE[field], field
-    assert BUNDLE["manifest_version"] == "0.4"
-    assert BUNDLE["server"]["type"] == "uv"
-    assert (ROOT / BUNDLE["server"]["entry_point"]).is_file()
-    assert [tool["name"] for tool in BUNDLE["tools"]] == list(TOOLS)
-    referenced = set(re.findall(r"\$\{user_config\.(\w+)\}", json.dumps(BUNDLE)))
-    assert referenced == set(BUNDLE["user_config"])
-    sensitive = {k for k, v in BUNDLE["user_config"].items() if v.get("sensitive")}
-    assert sensitive == {
-        "servicenow_password",
-        "jira_api_token",
-        "zendesk_client_secret",
-        "zendesk_oauth_token",
-    }
 
 
 def test_the_packaged_sample_scopes_match_the_checkout() -> None:

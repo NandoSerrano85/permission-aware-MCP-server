@@ -1,9 +1,9 @@
 {
-  "manifest_version": "0.4",
+  "manifest_version": "0.3",
   "name": "ticketmcp",
   "display_name": "Permission-aware ticket server",
   "version": "0.3.0",
-  "description": "Scoped ticket reads, human-approved writes and a tamper-evident audit log for ServiceNow.",
+  "description": "Scoped ticket reads, human-approved writes and a tamper-evident audit log for support tickets.",
   "long_description": "Reads are limited to the assignment groups in a per-user scope file. A change needs a one-time token that an operator mints at a terminal, outside the conversation, for that exact change. Every call is written to a hash-chained audit log. Runs on sample data until ServiceNow, Jira Service Management or Zendesk is configured.",
   "author": { "name": "Fernando Serrano" },
   "repository": { "type": "git", "url": "https://github.com/NandoSerrano85/permission-aware-MCP-server" },
@@ -12,11 +12,11 @@
   "license": "MIT",
   "keywords": ["servicenow", "tickets", "authorization", "audit", "approval"],
   "server": {
-    "type": "uv",
-    "entry_point": "src/ticketmcp/__main__.py",
+    "type": "binary",
+    "entry_point": "server/ticket-mcp",
     "mcp_config": {
-      "command": "uv",
-      "args": ["run", "--directory", "${__dirname}", "python", "-m", "ticketmcp", "serve"],
+      "command": "${__dirname}/server/ticket-mcp",
+      "args": ["serve"],
       "env": {
         "TICKET_MCP_USER": "${user_config.user}",
         "TICKET_MCP_SCOPES": "${user_config.scopes_file}",
@@ -38,9 +38,9 @@
     }
   },
   "tools": [
-    { "name": "search_tickets", "description": "Search tickets in your assignment groups" },
     { "name": "get_ticket", "description": "Read one ticket in your assignment groups" },
     { "name": "search_knowledge", "description": "Search published knowledge articles" },
+    { "name": "search_tickets", "description": "Search tickets in your assignment groups" },
     { "name": "update_ticket", "description": "Preview a change, or commit one an operator approved" }
   ],
   "user_config": {
@@ -61,5 +61,5 @@
     "zendesk_url": { "type": "string", "title": "Zendesk address", "required": false, "default": "" },
     "zendesk_oauth_token": { "type": "string", "title": "Zendesk OAuth token", "sensitive": true, "required": false, "default": "" }
   },
-  "compatibility": { "platforms": ["darwin", "win32", "linux"], "runtimes": { "python": ">=3.11" } }
+  "compatibility": { "platforms": ["darwin", "win32"] }
 }

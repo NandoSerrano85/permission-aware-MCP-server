@@ -29,6 +29,7 @@ import (
 	"io/fs"
 	"math"
 	"os"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -237,11 +238,23 @@ func alone(block *pem.Block) bool {
 	return err == nil && len(rest) == 0
 }
 
+// onWindows refuses a signing key there: the permissions that Go reports say nothing about
+// who can read a file, so neither could the server.
+func onWindows() error {
+	if runtime.GOOS != "windows" {
+		return nil
+	}
+	return unusable("a checkpoint signing key cannot be made or used on Windows, where the server cannot tell who else can read it")
+}
+
 // PrivateKey reads the key that checkpoints are signed with, from an unencrypted PEM file
 // that only its owner can read.
 func PrivateKey(path string) (ed25519.PrivateKey, error) {
 	if path == "" {
 		return nil, unusable("%s must name the checkpoint signing key file", KeySetting)
+	}
+	if err := onWindows(); err != nil {
+		return nil, err
 	}
 	data, mode, err := read(path, true)
 	switch {
@@ -314,6 +327,9 @@ func PublicKey(path string) (ed25519.PublicKey, error) {
 // WriteKeyPair makes a key pair, the private key readable by its owner only, and returns
 // the key's short name. It never replaces a file, so that a key in use is not lost.
 func WriteKeyPair(privatePath, publicPath string) (string, error) {
+	if err := onWindows(); err != nil {
+		return "", err
+	}
 	for _, path := range []string{privatePath, publicPath} {
 		if _, err := os.Lstat(path); err == nil {
 			return "", unusable("%s exists; it is not replaced", FileName(path))
