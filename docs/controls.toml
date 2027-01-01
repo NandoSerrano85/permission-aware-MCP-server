@@ -350,7 +350,6 @@ evidence = [
   "internal/remote/page_test.go::TestAChangeDifferentFromTheOneShownIsNotApproved",
   "internal/remote/page_test.go::TestThePageIsServedWithAStrictPolicy",
   "internal/remote/page_test.go::TestThePageHasNoInlineScriptOrHTMLInjectionSink",
-  "internal/remote/page_test.go::TestThePagesFilesAreThePythonServersOwn",
   "internal/remote/page_test.go::TestUnsafePageSettingsAreRefused",
   "internal/remote/page_test.go::TestAHighRiskChangeTakesTwoOperatorsAndNeverTheRequester",
   "internal/remote/page_test.go::TestTwoOperatorsApprovingAtTheSameMomentAreBothRecorded",

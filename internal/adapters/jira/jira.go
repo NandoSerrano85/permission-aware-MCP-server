@@ -11,7 +11,7 @@
 // re-read says which half is missing.
 //
 // It is built from Atlassian's REST reference and tested against a stand-in transport, not
-// a live site, and sends what the Python server's adapter sends: evals/vectors.json holds
+// a live site, and sends what the Python server's adapter sends: recorded/vectors.json holds
 // the requests of both.
 //
 // Credentials are passed in by the caller, which reads them from the environment. They are

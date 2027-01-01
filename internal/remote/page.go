@@ -50,8 +50,6 @@ const (
 	changeIDMax = 64
 )
 
-// The page's files are the Python server's own, byte for byte: see TestThePagesFilesAreThePythonServersOwn.
-//
 //go:embed assets/index.html assets/app.css assets/app.js assets/dashboard.js assets/charts.js
 var assets embed.FS
 

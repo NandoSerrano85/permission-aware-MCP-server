@@ -18,8 +18,7 @@ A case passes only if all three do. The cases are in `golden.jsonl`, one per lin
 sets of known content (long descriptions, hidden characters, text that must survive) run
 through a real MCP client, against the server over stdio. Ground truth for cleaned text
 comes from `reference_clean`, a separate statement of the output rule. The tests hold it to
-the golden vectors that the Go server is held to, every Unicode code point among them, and
-to the Python server's own rule on random text. Every timed answer is compared with the
+the golden vectors that the server is held to, every Unicode code point among them. Every timed answer is compared with the
 source too, so that a refusal, a wrong answer or one that tells more than it should never
 counts as a fast one.
 
@@ -80,21 +79,19 @@ make eval-gate   # the server of this tree against the one of
 `make check` runs `make eval` too. On a pull request, `.github/workflows/eval-gate.yml`
 runs the same comparison against the base branch and writes the report to the job summary.
 
-## A server in another language
+## The program it tests
 
-`--server` names the program to test. It runs over stdio, with the operator steps as its own
-`approve` and `mode` commands, and nothing of the Python server is imported. The benchmark,
-the agent eval and the gate always take a program. Only `python -m evals run` also works
-without one: it then builds the Python server inside the eval's own process.
+The eval is in Python and the server in Go: it shares no code with what it tests, and would
+test a server in any language. `--server` names the program. It runs over stdio, with the
+operator steps as its own `approve` and `mode` commands.
 
 ```bash
-python -m evals run --server "python -m evals.testserver" --out results/eval/process.jsonl
+make go-build
+python -m evals run --server build/ticket-mcp-testserver --out results/eval/go.jsonl
 ```
 
-`make eval` runs the cases on the Go server. `make eval-python` runs them both ways on the
-Python one, for as long as its source is here. A program that does not start is an error (exit 2), not a failed run. The
-program must be a **test build**: the release command plus three things it must never ship
-with.
+A program that does not start is an error (exit 2), not a failed run. It must be a **test
+build**: the release command plus three things it must never ship with.
 
 | Test build only | Why |
 |---|---|
@@ -102,11 +99,9 @@ with.
 | Its stdio server starts for a user the scope file does not list | one case shows such a user is offered nothing and refused everything |
 | Its sample ticketing system holds the tickets in `TICKET_MCP_TEST_TICKETS_FILE`, takes `TICKET_MCP_TEST_BACKEND_DELAY_MS` to answer, and writes each request to `TICKET_MCP_TEST_BACKEND_LOG` | the benchmark and the gate bring their own tickets, and a write is graded by what reached the ticketing system |
 
-`internal/testserver` is the Go one, built only with `-tags testserver`.
-`evals/testserver.py` is the Python one, is in no package, and has the first two alone; the
-benchmark and the agent eval stop with an error on a server that keeps no record of its
-requests. The program must also keep state in the Python server's SQLite layout, at its
-schema version: the runner reads the audit log from the file itself, read only, and
+`internal/testserver` is that build, made only with `-tags testserver`. The benchmark and
+the agent eval stop with an error on a server that keeps no record of its requests. The
+program must also keep its state in the server's SQLite layout: the runner reads the audit log from the file itself, read only, and
 recomputes the chain with code of its own (`evals/audit.py`), so a server cannot certify its
 own log and nothing repairs it first. It gets a clean environment, so a developer's
 `TICKET_MCP_*` or ticketing settings never reach it. Each user has a server process of their
@@ -115,15 +110,14 @@ another's write.
 
 ### Golden vectors
 
-The cases check behaviour from outside. `evals/vectors.json` pins the exact values a
-server computes, which a case cannot see: the audit chain and argument hashes, change
+The cases check behaviour from outside. `internal/recorded/vectors.json` pins the exact
+values the server computes, which a case cannot see: the audit chain and argument hashes, change
 fingerprints, token and cursor hashes, every input rule's result or refusal, risk
 levels, how loosely typed tool arguments are accepted, and what each text rule does with
-every Unicode code point. Python is the reference. `python -m evals vectors` rewrites
-the file after a deliberate change, and the tests fail while it is out of date. All of it
-is synthetic.
+every Unicode code point. They are what the first server, in Python, computed: see
+[the recordings](../internal/recorded/README.md). All of it is synthetic.
 
-A port must take note that some loose types are accepted, not refused: `"5"`, `5.0` and
+Note that some loose types are accepted, not refused: `"5"`, `5.0` and
 `true` are all a `limit`, and are hashed for the audit log as the number they became.
 
 ## How the comparison works
@@ -157,8 +151,8 @@ matter once a model drives the cases and some variation is expected.
 
 ## What it has been shown to catch
 
-Five bugs were planted, when the set had 49 cases, one at a time, in a copy of the Python
-server, and the eval run against each:
+Five bugs were planted, when the set had 49 cases, one at a time, in a copy of the
+first server, in Python, and the eval run against each:
 
 | Planted bug | Cases that failed |
 |---|---:|

@@ -4,9 +4,7 @@ Every case gets a fresh state file, a fresh copy of the synthetic tickets and a 
 that only moves when a step says so. Each user in a case gets their own server and
 client, as they would in a real deployment, sharing one state file.
 
-The server is run one of two ways. Given a command, it is run as separate programs
-(``process.py``), whatever language it is in. Without one, the Python server is built
-inside this process (``inprocess.py``).
+The servers are separate programs, started by the command given: see ``process.py``.
 
 Three code graders look at a case:
 
@@ -26,12 +24,12 @@ from collections.abc import Sequence
 from contextlib import AsyncExitStack
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Protocol
+from typing import Any
 
 from mcp import Client
 from mcp.types import TextContent
 
-from evals.audit import Entry, Head, first_problem
+from evals.audit import first_problem
 from evals.cases import GRADERS, Case, CaseError, CaseResult, cause
 from evals.process import ProcessSystem, parse_command
 
@@ -42,39 +40,11 @@ _HINTS = ("read_only_hint", "destructive_hint", "idempotent_hint", "open_world_h
 _SAVED = re.compile(r"\$(\w+)")
 
 
-class System(Protocol):
-    """One case's server, as the steps use it."""
-
-    async def client(self, user: str) -> Client:
-        """A new MCP client of ``user``'s own server."""
-
-    def approve(self, change_id: str) -> tuple[bool, str]:
-        """Approve as an operator: (True, the token) or (False, why not)."""
-
-    def set_mode(self, mode: str) -> str | None:
-        """Switch the operating mode; returns why that failed, if it did."""
-
-    def screen(self, change_id: str) -> str | None:
-        """What the operator is shown, or None if there is nothing to show."""
-
-    def advance(self, seconds: float) -> None:
-        """Move the clock forward."""
-
-    def audit(self) -> tuple[list[Entry], Head | None]:
-        """The audit log and its head, after the servers have stopped."""
-
-    def last_words(self) -> str:
-        """What a crashed server said, if that can be known."""
-
-    def close(self) -> None:
-        """Let go of the state, after the audit log has been read."""
-
-
 @dataclass
 class _Run:
     """Everything one case shares across its steps."""
 
-    system: System
+    system: ProcessSystem
     clients: dict[str, Client] = field(default_factory=dict)
     saved: dict[str, str] = field(default_factory=dict)
     failures: dict[str, list[str]] = field(default_factory=lambda: {g: [] for g in GRADERS})
@@ -227,12 +197,8 @@ async def _play(run: _Run, case: Case) -> None:
 
 
 def _system(
-    server: list[str] | None, scopes: Path, fixtures: Path, folder: Path, stack: AsyncExitStack
-) -> System:
-    if server is None:
-        from evals.inprocess import InProcess  # the Python server, needed for nothing else
-
-        return InProcess(scopes, fixtures, folder, stack, START_TIME)
+    server: list[str], scopes: Path, fixtures: Path, folder: Path, stack: AsyncExitStack
+) -> ProcessSystem:
     # A server that reads the variable serves these tickets, whichever it was built with.
     settings = {"TICKET_MCP_TEST_TICKETS_FILE": str(fixtures.resolve())}
     return ProcessSystem(server, scopes, folder, stack, START_TIME, settings)
@@ -253,25 +219,19 @@ async def _check_it_starts(server: list[str], user: str, scopes: Path, fixtures:
 
 
 async def run_case(
-    case: Case, scopes: Path, fixtures: Path = FIXTURES, server: list[str] | None = None
+    case: Case, scopes: Path, server: list[str], fixtures: Path = FIXTURES
 ) -> CaseResult:
-    """Play one case from a clean start, with these scopes and sample tickets, and grade it.
-
-    ``server`` is the command of a separate program to test.
-    """
+    """Play one case from a clean start, with these scopes and sample tickets, and grade it."""
     with tempfile.TemporaryDirectory() as folder:
         stack = AsyncExitStack()
         run = _Run(_system(server, scopes, fixtures, Path(folder), stack))
         try:
-            try:
-                async with stack:
-                    await _play(run, case)
-            except Exception as exc:  # a crash is a failed case, not a failed run
-                said = run.system.last_words()
-                run.fail("outcome", f"the case stopped: {type(exc).__name__}: {exc} {said}".strip())
-            _grade_audit(run, case)
-        finally:
-            run.system.close()
+            async with stack:
+                await _play(run, case)
+        except Exception as exc:  # a crash is a failed case, not a failed run
+            said = run.system.last_words()
+            run.fail("outcome", f"the case stopped: {type(exc).__name__}: {exc} {said}".strip())
+        _grade_audit(run, case)
     graders = {grader: not run.failures[grader] for grader in GRADERS}
     return CaseResult(
         case_id=case.case_id,
@@ -283,20 +243,19 @@ async def run_case(
 
 
 def run_cases(
-    cases: Sequence[Case], scopes: Path, fixtures: Path = FIXTURES, server: str | None = None
+    cases: Sequence[Case], scopes: Path, server: str, fixtures: Path = FIXTURES
 ) -> list[CaseResult]:
-    """Run every case in order with the scope policy at ``scopes``.
-
-    ``server`` is the command of a server to run as a separate program.
+    """Run every case in order with the scope policy at ``scopes``, against the program that
+    the command ``server`` starts.
 
     Raises:
         CaseError: if the command's program cannot be found or does not start.
     """
-    command = None if server is None else parse_command(server)
+    command = parse_command(server)
 
     async def body() -> list[CaseResult]:
-        if command is not None and cases:
+        if cases:
             await _check_it_starts(command, cases[0].user, scopes, fixtures)
-        return [await run_case(case, scopes, fixtures, command) for case in cases]
+        return [await run_case(case, scopes, command, fixtures) for case in cases]
 
     return asyncio.run(body())

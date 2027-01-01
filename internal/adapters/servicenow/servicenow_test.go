@@ -1,9 +1,8 @@
 package servicenow_test
 
-// The ServiceNow adapter against a stand-in transport. The cases of evals/vectors.json are
+// The ServiceNow adapter against a stand-in transport. The cases of recorded/vectors.json are
 // what the Python server's adapter sends and reads: this one must do the same. The rest are
-// the cases of tests/test_servicenow.py and tests/test_identity.py that a list of requests
-// cannot hold. None of it shows that a live instance accepts these requests.
+// what a list of requests cannot hold. None of it shows that a live instance accepts these requests.
 
 import (
 	"context"
@@ -304,7 +303,7 @@ func TestItSendsAndReadsWhatThePythonAdapterDoes(t *testing.T) {
 			Cases    []vectorCase      `json:"cases"`
 		} `json:"servicenow"`
 	}
-	if err := json.Unmarshal(must(os.ReadFile("../../../evals/vectors.json")), &file); err != nil {
+	if err := json.Unmarshal(must(os.ReadFile("../../recorded/vectors.json")), &file); err != nil {
 		t.Fatal(err)
 	}
 	v := file.ServiceNow

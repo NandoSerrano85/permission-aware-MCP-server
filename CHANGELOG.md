@@ -5,6 +5,15 @@ change what tools return.
 
 ## Unreleased
 
+### Removed
+
+- The Python server, and with it the package `ticketmcp`. The Go server takes its place: the
+  same commands, settings, scope file and state, so that an existing SQLite file or PostgreSQL
+  schema goes on being used. Cedar policies are the one feature that did not come along, and
+  the server does not start with their settings. The last commit with the Python source has
+  the tag `python-final`. What that server answered is in `internal/recorded`, and the tests
+  replay it. The eval is still in Python, and needs only `requirements.txt`.
+
 ### Changed
 
 - The documents describe the Go server as the server. What was listed as its differences from

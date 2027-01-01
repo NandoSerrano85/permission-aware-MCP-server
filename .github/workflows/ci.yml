@@ -9,46 +9,30 @@ permissions:
   contents: read
 
 jobs:
-  check:
+  # The eval, which is in Python, and the tests that talk to a whole server with it.
+  tools:
     runs-on: ubuntu-latest
     strategy:
       matrix:
-        python-version: ["3.11", "3.12", "3.13", "3.14"]
-    # A throwaway database for the PostgreSQL state store's tests. It lives only for this
-    # job and is reachable only from it, so it takes connections without a password.
-    services:
-      postgres:
-        image: postgres:17
-        env:
-          POSTGRES_DB: ticketmcp_test
-          POSTGRES_HOST_AUTH_METHOD: trust
-        ports: ["5432:5432"]
-        options: >-
-          --health-cmd "pg_isready -U postgres" --health-interval 2s
-          --health-timeout 5s --health-retries 20
-    env:
-      TICKET_MCP_TEST_POSTGRES_URL: postgresql://postgres@localhost:5432/ticketmcp_test
+        python-version: ["3.11", "3.14"]
     steps:
       - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
       - uses: actions/setup-python@v7
         with:
           python-version: ${{ matrix.python-version }}
           cache: pip
-          cache-dependency-path: pyproject.toml
-      - run: pip install -e ".[dev]"
-      - run: ruff check .
-      - run: ruff format --check .
-      - run: mypy
-      - run: pytest --cov --cov-report=term-missing
-      - name: Run the scripted session and verify its audit chain
-        run: |
-          ticket-mcp demo --state state/ci.sqlite
-          TICKET_MCP_STATE=state/ci.sqlite ticket-mcp audit verify
+          cache-dependency-path: requirements.txt
+      - run: make lint
+      - run: make test
 
-  # The Go port, held to the same eval cases as the Python server. See `make go-check`.
+  # The server: its own tests and every eval case. See `make go-check`.
   go:
     runs-on: ubuntu-latest
-    # A throwaway database, as in the check job above.
+    # A throwaway database for the PostgreSQL state store's tests. It lives only for this
+    # job and is reachable only from it, so it takes connections without a password.
     services:
       postgres:
         image: postgres:17
@@ -70,7 +54,7 @@ jobs:
         with:
           python-version: "3.13"
           cache: pip
-          cache-dependency-path: pyproject.toml
+          cache-dependency-path: requirements.txt
       - run: make go-check
       - run: make go-fuzz FUZZTIME=10s
       # Known vulnerabilities that the Go code can reach fail the build.
@@ -87,7 +71,7 @@ jobs:
       - uses: actions/setup-python@v7
         with:
           python-version: "3.13"
-      # The cedar extra too, for as long as the Python source is here.
-      - run: pip install -e ".[cedar]" pip-audit
-      # Known vulnerabilities in the installed dependencies fail the build.
-      - run: pip-audit --skip-editable
+      - run: pip install pip-audit
+      # Known vulnerabilities in what the eval installs fail the build. The server's own
+      # dependencies are looked at in the go job.
+      - run: pip-audit -r requirements.txt

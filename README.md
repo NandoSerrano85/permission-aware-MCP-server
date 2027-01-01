@@ -11,7 +11,7 @@ It exposes four tools over a ticketing system (ServiceNow, Jira Service Manageme
 - **The "agent" in the tests is a script, not a model.** That is deliberate: the scripted agent does whatever the ticket text tells it to, which is the worst case a real model can reach. No model has been connected in these tests.
 - **All tickets in the repository are synthetic.** One of them contains a prompt-injection attempt on purpose.
 - **Over stdio, identity is a configured user name.** There is no sign-in there. In [remote mode](#remote-mode-one-server-for-many-users) it comes from a token that your own authorization server issued; that has been tested with tokens made by the tests, not with a real identity provider.
-- **It is written in Go.** The first version was written in Python. Its source is still in `src/`, for the tests that compare the two, and will be removed; nothing below describes it.
+- **It is written in Go.** The first version was written in Python. Its source is in the repository's history, at the tag `python-final`, and what it answered is [recorded](internal/recorded/README.md) and still tested against.
 
 ## Threat model
 
@@ -965,6 +965,7 @@ so. CI has one, and fails if a test that a control rests on was skipped.
 - **Requests to each vendor** pinned (path, query, fields, authentication) with each failure path, and a test that no error carries a credential or an address.
 - **Fuzz tests** (`make go-fuzz`) of whatever reads text from outside: protocol messages, search terms, ticket numbers, notes, tickets, exports of the log, requests to the approval page, Slack's requests, an identity provider's answers.
 - **A benchmark** of speed, the size of results, scale and accuracy, with limits (`make quality`).
+- **What the first server answered**, in Python, [recorded](internal/recorded/README.md) and replayed: over stdio and HTTP, on the approval page, to Slack and to each ticketing system, with what it wrote to the log.
 - **The repository itself:** no string shaped like a key of the services it works with, no address of a ServiceNow, Jira or Zendesk site but the made-up ones, every link, test, eval case and control number these pages name exists, and every [control](docs/controls.toml) has evidence.
 
 ## Limits

@@ -10,6 +10,7 @@ Python server said in those tests, so that the Go server is still held to it.
 | `stdio.json` | Whole sessions on stdio, well formed and not | `internal/mcpserver/recorded_test.go` |
 | `refusals.json` | Settings that a server must not start with | `internal/cli/recorded_test.go` |
 | `state.json` | A state file that the Python server left, as SQL | `internal/service/recorded_test.go` |
+| `vectors.json` | What it computed (hashes, fingerprints, tokens, every rule for input and for text), and what it sent to and read from each ticketing system, Slack, an identity provider and the approval page | the `vectors_test.go` and adapter tests of each package |
 
 The data is synthetic: the sample tickets, and credentials that are nobody's.
 

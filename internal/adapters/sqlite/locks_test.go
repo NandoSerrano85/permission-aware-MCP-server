@@ -4,8 +4,7 @@ package sqlite_test
 
 // SQLite's locks must survive the server opening its own state file again. Closing any
 // descriptor of a file drops all of a process's POSIX locks on it; the Python server once
-// did that, and another process's audit entry could vanish while the chain still verified
-// (tests/test_state_locks.py).
+// did that, and another process's audit entry could vanish while the chain still verified.
 
 import (
 	"database/sql"

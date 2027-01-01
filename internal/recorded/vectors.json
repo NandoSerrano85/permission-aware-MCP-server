@@ -1,5 +1,5 @@
 {
- "about": "Synthetic golden vectors written by evals/vectors.py. Do not edit by hand.",
+ "about": "What the Python server computed, sent and read, on synthetic data. See README.md.",
  "audit_chain": [
   {"prev_hash":"0000000000000000000000000000000000000000000000000000000000000000","seq":1,"at":1735000000.123456,"session":"session-1","user":"plain","tool":"get_ticket","args_hash":"e18eac8ad6636e520dfcf361b302e40e4a5b9fe5b9942c020c5382d59b508dc4","outcome":"allowed","detail":"plain","hash":"d624eb5861c2145f33e7c0f878aa55c794ef9eb4c4aa9c7d4365e84ef77337b1"},
   {"prev_hash":"d624eb5861c2145f33e7c0f878aa55c794ef9eb4c4aa9c7d4365e84ef77337b1","seq":2,"at":0.1,"session":"session-2","user":"","tool":"get_ticket","args_hash":"63be7e41e020bc00ee1c7926929730c6f0a0b9c0c3d83427c76eb5acfba8dc67","outcome":"allowed","detail":"","hash":"5e9d24846de2a2d63935e962be5c30fcfdcbec0d2b721470fbe0c4e373235c1a"},

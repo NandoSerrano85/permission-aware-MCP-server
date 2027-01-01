@@ -1,6 +1,6 @@
 package service_test
 
-// Approval levels (tests/test_approval_levels.py) and review health (test_oversight.py).
+// Approval levels and review health.
 
 import (
 	"context"

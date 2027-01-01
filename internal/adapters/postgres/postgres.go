@@ -1,5 +1,5 @@
 // Package postgres keeps pending changes, search cursors, the mode switch and the audit log
-// in PostgreSQL, in the schema the Python server uses, so that both can share one database.
+// in PostgreSQL, in the schema of the Python server before it, whose databases it carries on.
 //
 // It is for more than one server process: they all share one store, so an approval made
 // through any of them is seen by all, a change is committed at most once, and the audit

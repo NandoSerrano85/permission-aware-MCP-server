@@ -1,6 +1,6 @@
 package domain
 
-// The Go form of tests/test_properties.py: what must be true of whatever a validator
+// What must be true of whatever a validator
 // accepts, for any input. "go test" runs the seeds; "go test -fuzz" searches.
 
 import (

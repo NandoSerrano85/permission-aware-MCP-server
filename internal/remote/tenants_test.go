@@ -1,7 +1,6 @@
 package remote_test
 
-// One server, several tenants: the cases of tests/test_tenancy.py that are about remote
-// mode. The same people, with the same subjects, are users at both tenants, so that only
+// One server, several tenants: what remote mode keeps apart. The same people, with the same subjects, are users at both tenants, so that only
 // the tenant can be what keeps a token out. All data here is synthetic.
 
 import (

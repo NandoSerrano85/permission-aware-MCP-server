@@ -1,5 +1,5 @@
 // Package sqlite keeps pending changes and the audit log in one SQLite file, the same
-// file and schema the Python server uses, so that either can read what the other wrote.
+// file and schema of the Python server before it, whose files it carries on.
 //
 // SQLite is used because two processes write here: the server and the operator's approve
 // command. Its transactions make "append the next audit entry" and "use this approval

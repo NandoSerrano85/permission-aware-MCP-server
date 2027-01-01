@@ -1,8 +1,8 @@
 package slack_test
 
-// The Slack channel's message, signature and client, as tests/test_slack.py tests the
-// Python server's. What the Python server cuts, posts and takes for Slack's is replayed
-// from evals/vectors.json; what a replay cannot show has tests of its own below.
+// The Slack channel's message, signature and client. What the Python server cut, posted and
+// took for Slack's is replayed
+// from recorded/vectors.json; what a replay cannot show has tests of its own below.
 
 import (
 	"bytes"
@@ -92,7 +92,7 @@ type recorded struct {
 
 func vectors(t *testing.T) recorded {
 	t.Helper()
-	data, err := os.ReadFile("../../../evals/vectors.json")
+	data, err := os.ReadFile("../../recorded/vectors.json")
 	if err != nil {
 		t.Fatal(err)
 	}

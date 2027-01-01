@@ -1,7 +1,6 @@
 package mcpserver_test
 
-// What a request puts in a trace. tests/test_go_tracing.py compares it with what the Python
-// server puts in one.
+// What a request puts in a trace.
 
 import (
 	"context"

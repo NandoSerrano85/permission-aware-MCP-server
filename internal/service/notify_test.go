@@ -1,6 +1,6 @@
 package service_test
 
-// Telling operators that a change awaits them (tests/test_slack.py: what the service does
+// Telling operators that a change awaits them (what the service does
 // with a notifier, whatever the notifier is).
 
 import (

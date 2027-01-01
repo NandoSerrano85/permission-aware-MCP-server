@@ -1,7 +1,6 @@
 package remote_test
 
-// Remote mode, as tests/test_remote.py and tests/test_machine_clients.py test the Python
-// server: tokens signed by a key made for the test, sent to the real handler.
+// Remote mode: tokens signed by a key made for the test, sent to the real handler.
 
 import (
 	"bytes"

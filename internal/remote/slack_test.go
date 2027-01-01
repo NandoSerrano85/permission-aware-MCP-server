@@ -1,8 +1,7 @@
 package remote_test
 
-// Approving in Slack, as tests/test_slack.py tests the Python server's. What the Python
-// server's endpoint answered, and what it then sent to Slack, is replayed from
-// evals/vectors.json; what a replay cannot show has tests of its own below. Slack is a
+// Approving in Slack. What the Python server's endpoint answered, and what it then sent to Slack, is replayed from
+// recorded/vectors.json; what a replay cannot show has tests of its own below. Slack is a
 // stand-in that records what it is sent: no test here reaches the network.
 
 import (
@@ -187,7 +186,7 @@ func recordedSlackCases(t *testing.T) recordedSlack {
 	var vectors struct {
 		Slack recordedSlack `json:"slack"`
 	}
-	if err := json.Unmarshal(must(os.ReadFile("../../evals/vectors.json")), &vectors); err != nil {
+	if err := json.Unmarshal(must(os.ReadFile("../recorded/vectors.json")), &vectors); err != nil {
 		t.Fatal(err)
 	}
 	if len(vectors.Slack.Cases) < 6 {

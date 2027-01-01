@@ -1,7 +1,7 @@
 package service_test
 
-// What the service does with approval by push, whatever sends the pushes
-// (tests/test_push_approvals.py): what a preview says of one, and which commits may come
+// What the service does with approval by push, whatever sends the pushes:
+// what a preview says of one, and which commits may come
 // without a token.
 
 import (

@@ -2,6 +2,10 @@ package remote_test
 
 import (
 	"bufio"
+	"crypto"
+	"crypto/rsa"
+	"crypto/sha256"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -14,8 +18,6 @@ import (
 	"strings"
 	"testing"
 	"time"
-
-	"github.com/go-jose/go-jose/v4"
 
 	"github.com/NandoSerrano85/permission-aware-MCP-server/internal/domain"
 	python "github.com/NandoSerrano85/permission-aware-MCP-server/internal/recorded"
@@ -36,7 +38,7 @@ func (c *recordedToken) signed(t *testing.T) string {
 	at := time.Now().Unix()
 	all := map[string]any{"iss": issuer, "aud": publicURL, "sub": alice, "scope": readWrite,
 		"client_id": "test-client", "iat": at, "exp": at + 300}
-	options := (&jose.SignerOptions{}).WithType("JWT").WithHeader("kid", "k1")
+	header := map[string]any{"alg": "RS256", "typ": "JWT", "kid": "k1"}
 	if c != nil {
 		for name, value := range c.Claims {
 			all[name] = value
@@ -48,11 +50,14 @@ func (c *recordedToken) signed(t *testing.T) string {
 			delete(all, name)
 		}
 		for name, value := range c.Header {
-			options.WithHeader(jose.HeaderKey(name), value)
+			header[name] = value
 		}
 	}
-	signer := must(jose.NewSigner(jose.SigningKey{Algorithm: jose.RS256, Key: key}, options))
-	return must(must(signer.Sign(must(json.Marshal(all)))).CompactSerialize())
+	// By hand, since a library would not sign every one of these.
+	part := func(of any) string { return base64.RawURLEncoding.EncodeToString(must(json.Marshal(of))) }
+	text := part(header) + "." + part(all)
+	sum := sha256.Sum256([]byte(text))
+	return text + "." + base64.RawURLEncoding.EncodeToString(must(rsa.SignPKCS1v15(nil, key, crypto.SHA256, sum[:])))
 }
 
 // Requests in each version of the protocol, well formed and not, with every header and token

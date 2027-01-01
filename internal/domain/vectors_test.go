@@ -1,7 +1,7 @@
 package domain
 
-// The golden vectors in evals/vectors.json: what the Python server computes for the same
-// input. A failure here is a behaviour difference between the two servers.
+// The golden vectors in recorded/vectors.json: what the Python server computed for the same
+// input. A failure here means that the server behaves otherwise than it did.
 
 import (
 	"encoding/json"
@@ -102,7 +102,7 @@ type vectors struct {
 
 func load(t testing.TB) vectors {
 	t.Helper()
-	data, err := os.ReadFile("../../evals/vectors.json")
+	data, err := os.ReadFile("../recorded/vectors.json")
 	if err != nil {
 		t.Fatal(err)
 	}

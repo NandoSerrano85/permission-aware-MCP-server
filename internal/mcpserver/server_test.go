@@ -248,10 +248,10 @@ func TestACrashIsAuditedBeforeItIsLogged(t *testing.T) {
 // The vectors leave out the links to the validation library, which hold its version.
 var moreInformation = regexp.MustCompile(`\n +For further information visit \S+`)
 
-// TestToolArgumentsMatchThePythonServer replays evals/vectors.json: what each call is
+// TestToolArgumentsMatchThePythonServer replays recorded/vectors.json: what each call is
 // accepted as, what is refused and in which words, and what is logged.
 func TestToolArgumentsMatchThePythonServer(t *testing.T) {
-	data, err := os.ReadFile("../../evals/vectors.json")
+	data, err := os.ReadFile("../recorded/vectors.json")
 	if err != nil {
 		t.Fatal(err)
 	}

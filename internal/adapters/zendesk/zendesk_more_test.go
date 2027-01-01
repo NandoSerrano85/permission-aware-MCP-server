@@ -1,6 +1,6 @@
 package zendesk_test
 
-// What the cases of evals/vectors.json cannot hold: where credentials go, what is shown
+// What the cases of recorded/vectors.json cannot hold: where credentials go, what is shown
 // when something fails, and calls made at the same time.
 
 import (

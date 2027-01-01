@@ -6,14 +6,13 @@ import (
 	"testing"
 )
 
-func TestSamplesMatchThePythonServers(t *testing.T) {
-	for name, embedded := range map[string][]byte{"tickets.json": Tickets, "scopes.toml": Scopes} {
-		original, err := os.ReadFile("../../src/ticketmcp/samples/" + name)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if !bytes.Equal(original, embedded) {
-			t.Errorf("internal/samples/%s differs from src/ticketmcp/samples/%s", name, name)
-		}
+// The server uses the one in a checkout and the other outside it.
+func TestTheSampleScopeFileIsTheRepositorys(t *testing.T) {
+	original, err := os.ReadFile("../../config/scopes.toml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(original, Scopes) {
+		t.Error("internal/samples/scopes.toml differs from config/scopes.toml")
 	}
 }

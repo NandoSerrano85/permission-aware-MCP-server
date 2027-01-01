@@ -32,7 +32,7 @@ func testKey() ed25519.PrivateKey {
 func public(key ed25519.PrivateKey) ed25519.PublicKey { return key.Public().(ed25519.PublicKey) }
 
 func TestCheckpointsAreThePythonServers(t *testing.T) {
-	data, err := os.ReadFile("../../evals/vectors.json")
+	data, err := os.ReadFile("../recorded/vectors.json")
 	if err != nil {
 		t.Fatal(err)
 	}

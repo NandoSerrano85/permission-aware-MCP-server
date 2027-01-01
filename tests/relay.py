@@ -2,7 +2,7 @@
 
     python tests/relay.py <fault> <server command...> serve
 
-The benchmark must notice each fault, whatever language the server is in. Any command but
+The eval and the benchmark must notice each fault. Any command but
 ``serve`` goes to the server as it is.
 """
 
@@ -197,6 +197,12 @@ def _open_what_is_hidden(message: Message) -> None:
             block["text"] = json.dumps({"ticket": {"number": "INC1000002"}})
 
 
+def _pass_refusals_off(message: Message) -> None:
+    """A refusal, told as if what was asked for had been done."""
+    if "content" in message.get("result", {}):
+        message["result"]["isError"] = False
+
+
 def _take_time(message: Message) -> None:
     time.sleep(0.05)
 
@@ -227,6 +233,7 @@ FAULTS: dict[str, tuple[Change, Change]] = {
     "another state previewed": (_nothing, _told(_preview_another_state)),
     "written by the preview": (_also_ask(_WRITE, "dry_run"), _nothing),
     "asks again and again": (_also_ask({"call": "get_ticket"}, "number"), _nothing),
+    "refusals passed off": (_nothing, _pass_refusals_off),
     "refuses": (_nothing, _refuse),
     "refuses some": (_nothing, _refuse_some),
     "refuses when there are many": (_nothing, _refuse_when_there_are_many),

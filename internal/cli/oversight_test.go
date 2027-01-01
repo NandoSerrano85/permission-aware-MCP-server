@@ -260,7 +260,7 @@ func TestTheDemoHasAFileOfItsOwnUnlessNamed(t *testing.T) {
 	started(t, "state/demo.sqlite")
 	if code, _, said := oversightApp(t, nil, "demo"); code != exitError || !strings.HasSuffix(said,
 		"state/demo.sqlite is not a file that this demo made, and it would add made-up approvals to it: "+
-			"if the Python server's demo made it, delete it; or name a new one with --state\n") {
+			"if an earlier version's demo made it, delete it; or name a new one with --state\n") {
 		t.Errorf("%d %q", code, said)
 	}
 }

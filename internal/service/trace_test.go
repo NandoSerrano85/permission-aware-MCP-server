@@ -1,6 +1,6 @@
 package service_test
 
-// What the service puts in a trace, as tests/test_tracing.py tests the Python server's.
+// What the service puts in a trace.
 
 import (
 	"context"

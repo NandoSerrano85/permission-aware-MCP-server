@@ -148,7 +148,7 @@ func (a *App) remoteSettings(tenant string) (*remoteSettings, error) {
 	if err := a.settled(); err != nil {
 		return nil, err
 	}
-	if err := a.unportedServer(); err != nil {
+	if err := a.withoutCedar(); err != nil {
 		return nil, err
 	}
 	config, err := a.remoteConfig(tenant)

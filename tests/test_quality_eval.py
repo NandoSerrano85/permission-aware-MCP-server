@@ -10,7 +10,6 @@ from __future__ import annotations
 import asyncio
 import itertools
 import json
-import os
 import sys
 import threading
 import time
@@ -22,19 +21,14 @@ from types import SimpleNamespace
 from typing import Any
 
 import pytest
-from hypothesis import given
-from hypothesis import strategies as st
+from conftest import ROOT, TEST_BUILD, needs_server
 
 from evals import agents, quality
 from evals.__main__ import main
 from evals.audit import Entry
 from evals.process import parse_command
-from ticketmcp.domain import sanitize
 
-COMMAND = os.environ.get("TICKET_MCP_TEST_GO_SERVER", "")
-SERVER = parse_command(COMMAND) if COMMAND else []
-needs_server = pytest.mark.skipif(not COMMAND, reason="TICKET_MCP_TEST_GO_SERVER is not set")
-ROOT = Path(__file__).resolve().parent.parent
+SERVER = parse_command(TEST_BUILD) if TEST_BUILD else []
 RELAY = Path(__file__).with_name("relay.py")
 
 
@@ -46,16 +40,11 @@ def spoiled(fault: str) -> list[str]:
 # --- the quality benchmark ----------------------------------------------------------------
 
 
-@given(st.text(max_size=2500))
-def test_the_reference_cleaner_agrees_with_the_server(text: str) -> None:
-    """Two separate statements of the output rule; the benchmark's ground truth is only
-    worth something if they agree everywhere."""
-    assert quality.reference_clean(text) == sanitize.clean_text(text)
-
-
-def test_the_reference_cleaner_agrees_with_what_the_go_server_is_held_to() -> None:
-    """The Go tests check the server against the same vectors, every code point among them."""
-    vectors = json.loads((ROOT / "evals/vectors.json").read_text(encoding="utf-8"))
+def test_the_reference_cleaner_agrees_with_what_the_server_is_held_to() -> None:
+    """Two separate statements of the output rule; the benchmark's ground truth is only worth
+    something if they agree everywhere. The Go tests check the server against the same
+    vectors, every code point among them."""
+    vectors = json.loads((ROOT / "internal/recorded/vectors.json").read_text(encoding="utf-8"))
     for vector in vectors["sanitize"]["clean_text"]:
         assert quality.reference_clean(vector["in"]) == vector["out"], ascii(vector["in"])
     gone = {
@@ -560,7 +549,7 @@ def test_the_quality_command(tmp_path: Path, capsys: pytest.CaptureFixture[str])
     """The command's wiring, against a limit that does not depend on the runner's speed."""
     out, limits = tmp_path / "q.json", tmp_path / "limits.toml"
     limits.write_text('[max]\n"accuracy.out_of_scope_leaks" = 0\n', encoding="utf-8")
-    args = ["quality", "--server", COMMAND, "--limits", str(limits), "--out", str(out)]
+    args = ["quality", "--server", TEST_BUILD, "--limits", str(limits), "--out", str(out)]
     assert main([*args, "--summary", str(tmp_path / "q.md")]) == 0
     saved = json.loads(out.read_text(encoding="utf-8"))
     assert saved["passed"]
@@ -631,7 +620,7 @@ def test_a_run_that_stops_keeps_the_finished_tasks(
 
     monkeypatch.setattr(agents, "run_task", run_task)
     out = tmp_path / "a.jsonl"
-    assert main(["agents", "--server", COMMAND, "--out", str(out)]) == 2
+    assert main(["agents", "--server", TEST_BUILD, "--out", str(out)]) == 2
     first, *rows = (json.loads(line) for line in out.read_text("utf-8").splitlines())
     assert "the server went away" in first["metrics"]["stopped"]
     assert len(rows) == 2
@@ -778,8 +767,10 @@ def test_the_claude_agent_stops_on_a_refusal_and_on_too_many_turns() -> None:
 @needs_server
 def test_the_agents_command(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     out = tmp_path / "a.jsonl"
-    assert main(["agents", "--server", COMMAND, "--out", str(out), "--min-success", "1"]) == 0
+    assert main(["agents", "--server", TEST_BUILD, "--out", str(out), "--min-success", "1"]) == 0
     first = json.loads(out.read_text(encoding="utf-8").splitlines()[0])
     assert first["metrics"]["success_rate"] == 1.0
-    assert main(["agents", "--server", COMMAND, "--agent", "obedient", "--min-success", "1"]) == 1
+    assert (
+        main(["agents", "--server", TEST_BUILD, "--agent", "obedient", "--min-success", "1"]) == 1
+    )
     assert "Failing tasks" in capsys.readouterr().out

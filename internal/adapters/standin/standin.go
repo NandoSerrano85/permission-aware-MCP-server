@@ -1,6 +1,5 @@
 // Package standin is a stand-in ticketing system for the adapters' tests, and the replay
-// of what the Python server's adapters send and read (evals/vectors.json, written by
-// evals/adapter_vectors.py). It is used by tests only, and reaches no network.
+// of what the Python server's adapters sent and read (recorded/vectors.json). It is used by tests only, and reaches no network.
 package standin
 
 import (
@@ -168,11 +167,11 @@ type Case struct {
 // Now is when the cases begin, in seconds since 1970.
 const Now = 1_800_000_000.0
 
-// Load reads one section of evals/vectors.json into a value. path is the way to the
+// Load reads one section of recorded/vectors.json into a value. path is the way to the
 // repository's root.
 func Load(t *testing.T, root, section string, into any) {
 	t.Helper()
-	data, err := os.ReadFile(root + "/evals/vectors.json")
+	data, err := os.ReadFile(root + "/internal/recorded/vectors.json")
 	if err != nil {
 		t.Fatal(err)
 	}

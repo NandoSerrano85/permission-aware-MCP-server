@@ -26,13 +26,9 @@ func Strip(s string) string { return strings.TrimFunc(s, IsSpace) }
 func Words(s string) []string { return strings.FieldsFunc(s, IsSpace) }
 
 // newer is every character that Go's Unicode tables, version 17, have and that version 16
-// does not. evals/vectors.json is written with version 16, that of Python 3.14, and rules
-// that change with the toolchain are no rules: to both servers these characters do not
-// exist yet.
-//
-// Drop this, and isNewer with it, once the vectors are written with version 17: Python 3.15
-// has it. TestUnicodeVectors fails when either side's tables move, and says how to work the
-// table out again if Go has moved on by then.
+// does not. The recorded vectors are of version 16, and rules that change with the toolchain
+// are no rules: to this server these characters do not exist yet. TestUnicodeVectors fails
+// when Go's tables move on, and says how to work this one out again.
 var newer = &unicode.RangeTable{
 	R16: []unicode.Range16{
 		{0x088f, 0x088f, 1}, {0x0c5c, 0x0c5c, 1}, {0x0cdc, 0x0cdc, 1}, {0x1acf, 0x1add, 1},

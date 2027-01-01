@@ -2,7 +2,7 @@
 
 Stated here a second time, apart from the server's own code, so that a log is checked by
 something that does not share the server's mistakes. ``docs`` and the README describe the
-chain; the eval's own tests hold this against both servers.
+chain; the eval's own tests hold this against what the server finds in the same logs.
 """
 
 from __future__ import annotations

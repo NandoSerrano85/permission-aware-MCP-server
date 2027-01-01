@@ -3,7 +3,7 @@
 
    Brand: every colour and both type stacks are set in the two blocks below. Swap them
    when the brand arrives. A self-hosted typeface also needs `font-src 'self'` in the
-   page's Content Security Policy (approval_page.py). */
+   page's Content Security Policy (page.go). */
 
 :root {
   color-scheme: light dark;

@@ -13,7 +13,8 @@ import (
 // SchemaVersion is the schema this server needs.
 const SchemaVersion = 7
 
-// Copies of src/ticketmcp/adapters/postgres/*.sql; a test fails if they differ.
+// A script that was released is not changed: a database that has run it would not run it
+// again. What is to be different goes into a new one. A test fails if one was edited.
 //
 //go:embed sql/*.sql
 var scripts embed.FS

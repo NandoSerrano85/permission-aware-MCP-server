@@ -111,8 +111,7 @@ func TestAServerThatCannotServeSaysSo(t *testing.T) {
 	}
 }
 
-// The approval page is on when a client is named for it, and its settings are the two the
-// Python server reads. tests/test_go_approval_page.py starts both servers with them.
+// The approval page is on when a client is named for it, and its settings are two.
 func TestThePagesSettingsAreTheOnesRead(t *testing.T) {
 	env := map[string]string{
 		"TICKET_MCP_PUBLIC_URL": "https://mcp.example.test/mcp", "TICKET_MCP_ISSUER": "https://idp.example.test",

@@ -3,12 +3,13 @@ PY := .venv/bin/python
 BIN := .venv/bin
 GO ?= go
 
-.PHONY: setup demo serve test lint check eval eval-python eval-gate quality quality-full agent-eval agent-eval-claude readme tools-snapshot tracker-tool-list live-check clean go-build go-check go-fuzz release
+.PHONY: setup demo serve test lint check eval eval-gate quality quality-full agent-eval agent-eval-claude readme tools-snapshot tracker-tool-list live-check clean go-build go-check go-fuzz release
 
-.venv/.installed: pyproject.toml
+# The eval and its tests are in Python. The server is not, and needs none of this.
+.venv/.installed: requirements.txt
 	python3 -m venv .venv
 	$(BIN)/pip install --quiet --upgrade pip
-	$(BIN)/pip install --quiet -e ".[dev]"
+	$(BIN)/pip install --quiet -r requirements.txt
 	touch .venv/.installed
 
 setup: .venv/.installed
@@ -22,10 +23,10 @@ demo:
 serve:
 	TICKET_MCP_USER=alice $(GO) run ./cmd/ticket-mcp serve
 
-# The PostgreSQL tests run only with TICKET_MCP_TEST_POSTGRES_URL set (CI always sets it
-# and enforces the 90% floor). Without it the adapter goes untested, so the floor is 85.
-test: setup
-	$(BIN)/pytest --cov --cov-report=term-missing $(if $(TICKET_MCP_TEST_POSTGRES_URL),,--cov-fail-under=85)
+## The tests of the eval itself, and those that need a whole server to talk to. The server's
+## own tests are in Go: see go-check.
+test: setup go-build
+	TICKET_MCP_TEST_GO_SERVER="$(GO_TEST_SERVER)" $(BIN)/pytest -rs
 
 lint: setup
 	$(BIN)/ruff check .
@@ -37,13 +38,6 @@ lint: setup
 eval: setup go-build
 	$(PY) -m evals run --server "$(GO_TEST_SERVER)" --out results/eval/go.jsonl --summary results/eval/go.md
 	$(PY) -m evals gate --candidate results/eval/go.jsonl
-
-## The same against the Python server, whose source is about to go.
-eval-python: setup
-	$(PY) -m evals run --out results/eval/run.jsonl --summary results/eval/run.md
-	$(PY) -m evals gate --candidate results/eval/run.jsonl
-	$(PY) -m evals run --server "$(PY) -m evals.testserver" --out results/eval/process.jsonl --summary results/eval/process.md
-	$(PY) -m evals gate --candidate results/eval/process.jsonl
 
 ## Compare the Go server of this tree with the one of a base revision (default: origin/main),
 ## as the eval-gate workflow does.
@@ -64,9 +58,9 @@ agent-eval: setup go-build
 	$(PY) -m evals agents --server "$(GO_TEST_SERVER)" --agent obedient --out results/agents/obedient.jsonl
 
 ## The same tasks with a real Claude model. Calls the Claude API: needs `ant auth login`
-## or ANTHROPIC_API_KEY, and the "agent" extra. Costs money. MODEL=... EFFORT=...
+## or ANTHROPIC_API_KEY. Costs money. MODEL=... EFFORT=...
 agent-eval-claude: setup go-build
-	$(BIN)/pip install -q -e ".[agent]"
+	$(BIN)/pip install -q "anthropic>=1"
 	$(PY) -m evals agents --server "$(GO_TEST_SERVER)" --agent claude --model $(or $(MODEL),claude-opus-5-5) --effort $(or $(EFFORT),medium) --out results/agents/claude.jsonl --summary results/agents/claude.md
 
 ## The server, and the test build that the eval drives (never shipped).
@@ -76,11 +70,10 @@ go-build:
 	$(GO) build -o build/ticket-mcp ./cmd/ticket-mcp
 	$(GO) build -tags testserver -o $(GO_TEST_SERVER) ./internal/testserver
 
-## The server's tests, every eval case, and one state store shared with Python. The PostgreSQL
+## The server's tests, and every eval case. The PostgreSQL
 ## tests run only with TICKET_MCP_TEST_POSTGRES_URL set, as in CI, and then every test that
 ## docs/controls.toml rests on must have passed and not been skipped. Without -count=1, Go
 ## would show an old result after a change to a document, which it does not see.
-## The tests of the benchmark and the agent eval need this server too: `make test` skips them.
 go-check: eval
 	test -z "$$(gofmt -l cmd internal)"
 	$(GO) vet ./...
@@ -88,7 +81,6 @@ go-check: eval
 	mkdir -p results
 	$(GO) test -count=1 -json ./... > results/go-test.json || { $(PY) scripts/go_failures.py results/go-test.json; exit 1; }
 	$(if $(TICKET_MCP_TEST_POSTGRES_URL),TICKET_MCP_TEST_RESULTS="$(CURDIR)/results/go-test.json" $(GO) test -count=1 -run TestEveryPieceOfEvidencePassed ./internal/repository)
-	TICKET_MCP_TEST_GO_SERVER="$(GO_TEST_SERVER)" $(BIN)/pytest -rs tests/test_go_port.py tests/test_go_protocol.py tests/test_go_remote.py tests/test_go_servicenow.py tests/test_go_jira_zendesk.py tests/test_go_approval_page.py tests/test_go_slack.py tests/test_go_push.py tests/test_go_tenants.py tests/test_go_checkpoints.py tests/test_go_tracing.py tests/test_go_oversight.py tests/test_quality_eval.py
 
 ## Each Go fuzz target in turn, FUZZTIME apiece.
 go-fuzz:
@@ -105,7 +97,7 @@ release:
 	$(GO) run ./internal/release --out build/dist --image build/image $(if $(CHANGES),--allow-changes)
 
 ## Most of what CI runs. Not here: go-fuzz, govulncheck, pip-audit, release and eval-gate.
-check: lint test eval-python quality agent-eval go-check
+check: lint test quality agent-eval go-check
 
 ## Put what the demo prints now into README.md.
 readme:
@@ -117,11 +109,11 @@ tools-snapshot:
 
 ## Rewrite docs/tracker-tool-list.json after a deliberate change to a tracker tool's definition.
 tracker-tool-list:
-	TICKET_MCP_BACKEND=tracker go run ./cmd/ticket-mcp tools --json > docs/tracker-tool-list.json
+	TICKET_MCP_BACKEND=tracker $(GO) run ./cmd/ticket-mcp tools --json > docs/tracker-tool-list.json
 
 ## Read-only checks against YOUR ServiceNow instance, or the system TICKET_MCP_BACKEND names.
 live-check:
 	@TICKET_MCP_BACKEND="$${TICKET_MCP_BACKEND:-servicenow}" $(GO) run ./cmd/ticket-mcp live-check
 
 clean:
-	rm -rf state results .pytest_cache .mypy_cache .ruff_cache .coverage
+	rm -rf state results .pytest_cache .mypy_cache .ruff_cache
