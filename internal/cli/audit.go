@@ -111,12 +111,18 @@ func (a *App) audit(p parsed) error {
 }
 
 func (a *App) auditLog() ([]domain.AuditEntry, *domain.AuditHead, error) {
-	if err := a.hasState(); err != nil {
+	if err := a.hasState("there is no audit log"); err != nil {
 		return nil, nil, err
 	}
-	state, err := a.openState()
+	state, err := a.openStore()
 	if err != nil {
 		return nil, nil, err
+	}
+	// The demo's log is there to be looked at.
+	if serves, _, err := state.Setting(servesKey); err != nil || serves != servesDemo {
+		if state, err = a.ownStore(state); err != nil {
+			return nil, nil, err
+		}
 	}
 	defer func() { _ = state.Close() }()
 	return state.AuditSnapshot()
@@ -349,8 +355,9 @@ func (a *App) checkpoint(p parsed) error {
 }
 
 // hasState refuses to go on where a state file would be made to be looked into. A log that is
-// not there is not an intact one, and a job with a wrong path must not report success.
-func (a *App) hasState() error {
+// not there is not an intact one, a switch in a file nobody uses is not off, and a job with a
+// wrong path must not report success. so is what follows from the file not being there.
+func (a *App) hasState(so string) error {
 	if a.Getenv("TICKET_MCP_STATE_URL") != "" || a.tenant != "" { // a tenant needs a database: openState says so
 		return nil
 	}
@@ -359,7 +366,7 @@ func (a *App) hasState() error {
 		return err
 	}
 	if _, err := os.Stat(path); errors.Is(err, os.ErrNotExist) {
-		return problem("there is no state file %s, so there is no audit log", checkpoints.FileName(path))
+		return problem("there is no state file %s, so %s", checkpoints.FileName(path), so)
 	}
 	return nil
 }

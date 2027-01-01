@@ -40,6 +40,13 @@ def opened(pair: Pair) -> SqliteState | PostgresState:
     return SqliteState(pair.folder / "state.sqlite")
 
 
+def begun(pair: Pair) -> None:
+    """Makes the state file, as a server does: the Go commands look into no file that is not
+    there."""
+    with opened(pair):
+        pass
+
+
 @BOTH_WAYS
 def test_a_switch_set_by_one_is_obeyed_and_shown_by_the_other(
     tmp_path: Path,
@@ -49,6 +56,7 @@ def test_a_switch_set_by_one_is_obeyed_and_shown_by_the_other(
 ) -> None:
     async def body(pair: Pair) -> None:
         said = {}
+        begun(pair)
         for language in (first, second):
             assert pair.same("auto-approve") == (0, "off\n")
             said[language] = pair.operate(language, "auto-approve", "on")
@@ -90,6 +98,7 @@ def test_both_report_the_same_reviews(
     settings: dict[str, str],  # noqa: F811
 ) -> None:
     async def body(pair: Pair) -> None:
+        begun(pair)
         code, nobody = pair.same("reviews")
         assert (code, "No approvals by people in this time." in nobody) == (0, True)
         reports = []
@@ -121,6 +130,12 @@ def test_both_run_the_same_demo(tmp_path: Path) -> None:
             assert pair.same("audit", "verify")[0] == 0
         assert said["go"] == said["python"]
         assert said["go"][1].count("REFUSED") == 5
+        # The Go demo leaves a file alone that it did not make, and a server one it did.
+        code, words = pair.operate("go", "demo", "--state", str(tmp_path / "python.sqlite"))
+        assert (code, "is not a file of the demo" in words) == (2, True), words
+        pair.settings["TICKET_MCP_STATE"] = str(tmp_path / "go.sqlite")
+        code, words = pair.operate("go", "mode")
+        assert (code, "this state store is the demo's" in words) == (2, True), words
 
     with_pair(tmp_path, body)
 

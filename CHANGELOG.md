@@ -7,6 +7,10 @@ change what tools return.
 
 ### Security
 
+- Both servers: `mode` and `auto-approve` store the switch and its audit entry in one
+  transaction. They were two steps, so that an entry the store refused left a switch that
+  was made and not logged.
+
 - Go server: what is sent to `localhost` over plain HTTP goes to a loopback address or is
   not sent, whatever the name resolves to, and never through a proxy named in the
   environment, however the name is spelled.
@@ -16,10 +20,11 @@ change what tools return.
 
 ### Added
 
-- Go server: `ticket-mcp auto-approve`, `reviews` and `demo`. Both servers say the same about
-  one state store, and the switch that one sets is the one the other obeys:
-  `tests/test_go_oversight.py` runs both, on SQLite and PostgreSQL. `demo` refuses a state
-  file that holds a server's records.
+- Go server: `ticket-mcp auto-approve`, `reviews` and `demo`. Both servers report the same
+  from one state store, and the switch that one sets is the one the other obeys:
+  `tests/test_go_oversight.py` runs both, on SQLite and PostgreSQL. `auto-approve` and
+  `reviews` are refused for the issue tracker. `demo` uses the sample users whatever the
+  scope file says, and only a state file of its own. The README lists every difference.
 
 - Go server: OpenTelemetry tracing, off by default, with the Python server's setting
   (`TICKET_MCP_TRACING=otlp` or `console`) and the standard `OTEL_*` variables. The spans

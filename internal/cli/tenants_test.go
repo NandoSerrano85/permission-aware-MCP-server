@@ -370,6 +370,13 @@ func TestACommandForATenantSetUpAsATrackerLeavesItsStoreAsItWas(t *testing.T) {
 			t.Errorf("%v: %d %s", command, code, said)
 		}
 	}
+	for _, command := range [][]string{{"auto-approve", "on"}, {"auto-approve"}, {"reviews"}} {
+		app, out, said := tenantApp(env)
+		if code := app.Run(command); code != exitError || out.String() != "" ||
+			said.String() != "error: "+command[0]+" is for a ticket server, and TENANT_ACME__TICKET_MCP_BACKEND is tracker\n" {
+			t.Errorf("%v: %d %s%s", command, code, out, said)
+		}
+	}
 	env["TENANT_ACME__TICKET_MCP_BACKEND"], env["TICKET_MCP_TENANT"] = "fake", ""
 	app, _, _ := tenantApp(env)
 	_, closeAll, err := app.tenants(slog.New(slog.DiscardHandler))

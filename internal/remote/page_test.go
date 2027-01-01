@@ -165,7 +165,7 @@ func seed(t *testing.T, state ports.StateStore, steps [][]json.RawMessage) (chan
 		case "decided":
 			check(state.NoteDecided(text(1), text(2), text(3), text(4), read[int](t, step[5]), number(6)))
 		case "mode":
-			_, err := state.SetMode(text(1))
+			_, err := state.SetSetting("mode", text(1))
 			check(err)
 		case "setting":
 			_, err := state.SetSetting(text(1), text(2))

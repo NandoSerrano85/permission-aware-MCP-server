@@ -12,10 +12,13 @@ import (
 // ticketsOnly refuses a command that a tracker server has no use for: there a person decides
 // on every proposal, in the tracker.
 func (a *App) ticketsOnly(command string) error {
-	if a.backendKind() == trackerKind {
-		return problem("%s is for a ticket server, and TICKET_MCP_BACKEND is %s", command, trackerKind)
+	where := ""
+	if a.trackerTenant {
+		where = domain.TenantPrefix(a.tenant)
+	} else if a.backendKind() != trackerKind {
+		return nil
 	}
-	return nil
+	return problem("%s is for a ticket server, and %sTICKET_MCP_BACKEND is %s", command, where, trackerKind)
 }
 
 // autoApprove shows or switches automatic approval of low-risk changes.
@@ -30,32 +33,18 @@ func (a *App) autoApprove(positional []string) error {
 	if err := a.ticketsOnly("auto-approve"); err != nil {
 		return err
 	}
-	operator, err := a.operator()
-	if err != nil {
-		return err
-	}
-	state, err := a.openState()
-	if err != nil {
-		return err
-	}
-	defer func() { _ = state.Close() }()
 	word := map[bool]string{true: "on", false: "off"}
 	if len(positional) == 0 {
-		on, err := service.AutoApprovalOn(state)
-		if err != nil {
-			return err
-		}
-		fmt.Fprintln(a.Stdout, word[on])
-		return nil
+		return a.show(func(state stateStore) (string, error) {
+			on, err := service.AutoApprovalOn(state)
+			return word[on], err
+		})
 	}
-	before, err := service.SetAutoApproval(state, positional[0] == "on", operator, a.Clock)
-	if err != nil {
-		return err
-	}
-	fmt.Fprintf(a.Stdout, "automatic approval of low-risk changes%s: %s -> %s. Applies to changes previewed from now on.\n",
-		a.ofTenant(), word[before], positional[0])
-	a.noteUnserved()
-	return nil
+	return a.turn(func(state stateStore, operator string) (string, error) {
+		before, err := service.SetAutoApproval(state, positional[0] == "on", operator, a.Clock)
+		return fmt.Sprintf("automatic approval of low-risk changes%s: %s -> %s. Applies to changes previewed from now on.",
+			a.ofTenant(), word[before], positional[0]), err
+	})
 }
 
 // reviews says how carefully each operator read changes before approving them, this week.
@@ -69,6 +58,9 @@ func (a *App) reviews() error {
 	}
 	policy, err := a.policy()
 	if err != nil {
+		return err
+	}
+	if err := a.hasState("nobody approved anything in it"); err != nil {
 		return err
 	}
 	state, err := a.openState()

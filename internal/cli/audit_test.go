@@ -286,7 +286,7 @@ func TestALogThatIsNotThereIsNotSigned(t *testing.T) {
 	}
 	// One that is there and empty is signed, with a word about what that is worth.
 	r.env["TICKET_MCP_STATE"] = r.at("new.sqlite")
-	r.ok("mode") // which makes it
+	started(t, r.env["TICKET_MCP_STATE"])
 	app, out, said := tenantApp(r.env)
 	if code := app.Run([]string{"audit", "checkpoint"}); code != exitOK || !strings.HasPrefix(out.String(), "{") ||
 		said.String() != "warning: the log is empty, so this checkpoint matches every log\n" {
@@ -373,7 +373,7 @@ func TestVerifySaysHowFarACheckpointGoes(t *testing.T) {
 	}
 	// One of an empty log speaks for no entry of any log.
 	r.env["TICKET_MCP_STATE"] = r.at("new.sqlite")
-	r.ok("mode")
+	started(t, r.env["TICKET_MCP_STATE"])
 	r.ok("audit", "checkpoint", "--out", r.at("none.json"))
 	r.says(exitOK, caution, verify(whole, r.at("none.json"))...)
 }

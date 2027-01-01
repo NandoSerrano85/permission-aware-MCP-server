@@ -334,6 +334,10 @@ evidence = [
   "internal/service/approvals_test.go::TestLoweringTheNumberNeededInTheStoreBreaksTheChange",
   "internal/service/approvals_test.go::TestAutomaticApprovalCoversOnlyLowRisk",
   "internal/cli/oversight_test.go::TestAutomaticApprovalIsShownAndSwitched",
+  "internal/cli/oversight_test.go::TestASwitchThatCannotBeReadOrLoggedIsAnError",
+  "tests/test_go_oversight.py::test_a_low_risk_change_needs_no_person_once_the_other_switched_it_on",
+  "tests/test_go_tenants.py::test_automatic_approval_is_switched_and_obeyed_for_one_tenant_alone",
+  "tests/test_state_contract.py::test_a_switch_is_logged_or_not_made",
   "tests/test_state_contract.py::test_operators_approving_at_once_from_many_processes_are_all_recorded",
 ]
 
@@ -477,6 +481,7 @@ evidence = [
   "internal/service/approvals_test.go::TestAnApprovalIsTimedFromTheFirstShowing",
   "internal/service/approvals_test.go::TestOneAlertWhenAnOperatorTipsIntoRubberStamping",
   "internal/cli/oversight_test.go::TestReviewsNamesWhoIsFlaggedAndWhy",
+  "tests/test_go_oversight.py::test_both_report_the_same_reviews",
   "internal/remote/page_test.go::TestTheConsoleListsWaitingChangesAndNeverANoteOrAToken",
 ]
 

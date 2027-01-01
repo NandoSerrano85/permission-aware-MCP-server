@@ -23,6 +23,7 @@ from cryptography.hazmat.primitives.asymmetric import ec, ed448, rsa
 from test_go_port import Pair, call, pg_settings, settings, with_pair
 from test_go_protocol import GO
 
+from ticketmcp.adapters.state_sqlite import SqliteState
 from ticketmcp.domain.audit import GENESIS, chain_hash
 from ticketmcp.domain.audit_export import read_lines, to_line
 
@@ -103,7 +104,8 @@ def test_a_checkpoint_signed_by_either_verifies_with_both(
         private, public = keys(pair, maker)
         assert os.stat(private).st_mode & 0o777 == 0o600
         empty = str(tmp_path / "empty.json")
-        assert made(pair, "go", "mode") == "normal\n"  # which makes the state
+        with SqliteState(tmp_path / "state.sqlite"):
+            pass
         made(pair, signer, "audit", "checkpoint", "--out", empty)
         await logged(pair)
         # The signature is deterministic, so the files are the same to the byte.
@@ -382,7 +384,8 @@ def test_go_refuses_what_no_server_writes(tmp_path: Path) -> None:
 def test_go_signs_no_log_that_is_not_there(tmp_path: Path) -> None:
     async def body(pair: Pair) -> None:
         keys(pair, "go")
-        assert pair.operate("go", "mode") == (0, "normal\n")
+        with SqliteState(tmp_path / "state.sqlite"):
+            pass
         code, said = pair.operate("go", "audit", "checkpoint")
         assert code == 0
         assert said.endswith("warning: the log is empty, so this checkpoint matches every log\n")

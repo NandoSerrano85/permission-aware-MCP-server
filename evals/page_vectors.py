@@ -183,7 +183,7 @@ def _seed(state: Any, ops: list[list[Any]]) -> None:
         "outcome": state.record_outcome,
         "shown": state.note_shown,
         "decided": state.note_decided,
-        "mode": state.set_mode,
+        "mode": lambda mode: state.set_setting("mode", mode),
         "setting": state.set_setting,
         "calls": lambda keys, start, forget: state.count_calls(
             [(key, limit) for key, limit in keys], start, forget

@@ -130,7 +130,7 @@ def test_it_never_carries_a_note_or_a_token(page: Page) -> None:
 
 
 def test_it_reports_mode_switches_and_limits(page: Page) -> None:
-    page.state.set_mode("read-only")
+    page.state.set_setting("mode", "read-only")
     page.service("alice").get_ticket("INC0010001")
     view = _get(page).json()
     assert view["server"] == {"mode": "read-only", "auto_approval": False}
