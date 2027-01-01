@@ -4,6 +4,7 @@ package service_test
 // overview, compared with the Python server's, is in internal/remote/page_test.go.
 
 import (
+	"context"
 	"errors"
 	"strings"
 	"testing"
@@ -14,7 +15,7 @@ import (
 )
 
 func (w *world) asShown(changeID, approver, fingerprint string) (service.Progress, error) {
-	return service.ApproveAsShown(w.state, changeID, approver, fingerprint, w.policy.Limits, w.clock,
+	return service.ApproveAsShown(context.Background(), w.state, changeID, approver, fingerprint, w.policy.Limits, w.clock,
 		"approval page", "approval-page")
 }
 
@@ -151,7 +152,7 @@ func TestAChangeAlteredBetweenTheComparisonAndTheApprovalIsNotApproved(t *testin
 	changeID := w.preview(moderate, "Rebooted the AP.", nil)
 	shown := w.pending(changeID)
 	store := &changing{StateStore: w.state}
-	_, err := service.ApproveAsShown(store, changeID, "bob", shown.Fingerprint, w.policy.Limits, w.clock,
+	_, err := service.ApproveAsShown(context.Background(), store, changeID, "bob", shown.Fingerprint, w.policy.Limits, w.clock,
 		"approval page", "approval-page")
 	refused(t, err, "this change was altered after it was shown; nothing was approved")
 	if store.read != 2 {

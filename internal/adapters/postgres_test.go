@@ -117,7 +117,7 @@ func TestTheServerRoleHasOnlyItsGrants(t *testing.T) {
 	must(t, state.PurgeReviews(10))
 	must(t, state.PurgePending(9_000))
 	must(t, state.PurgeCursors(10))
-	_, err = state.SetMode("paused")
+	_, err = state.SetSetting("mode", "paused")
 	must(t, err)
 	refusedWith(t, url, schema, "42501",
 		"UPDATE audit SET detail = 'x'", "DELETE FROM audit", "CREATE TABLE sneaky (x int)",
@@ -490,4 +490,29 @@ func TestABadSchemaNameIsRefused(t *testing.T) {
 		_, err = postgres.Migrate("postgresql://x@127.0.0.1:1/y", name, "")
 		unavailable(t, err, "schema name")
 	}
+}
+
+// The database refuses the entry after the setting is set: both go.
+func TestASwitchWhoseEntryTheDatabaseRefusesIsNotMade(t *testing.T) {
+	state := opened(t, "postgres", newSchema(t))
+	_, err := state.Switch("auto_approve", "on", switched(1, "da\xffna", "on"))
+	var integrity postgres.AuditIntegrityError
+	if !errors.As(err, &integrity) || !strings.Contains(err.Error(), "the switch was not made: SQLSTATE 22021") {
+		t.Fatal(err)
+	}
+	_, set, err := state.Setting("auto_approve")
+	must(t, err)
+	same(t, set, false)
+	same(t, len(intact(t, state)), 0)
+}
+
+// Nor is one that the database does not store, and it is not said to be the log's fault.
+func TestASwitchThatTheDatabaseDoesNotStoreIsSaidToBeThat(t *testing.T) {
+	schema := newSchema(t)
+	state := opened(t, "postgres", schema)
+	owner(t, "ALTER TABLE "+schema+".settings ADD CHECK (value <> 'on')")
+	if _, err := state.Switch("auto_approve", "on", switched(1, "dana", "on")); err == nil || err.Error() != "the switch was not made: SQLSTATE 23514" {
+		t.Error(err)
+	}
+	same(t, len(intact(t, state)), 0)
 }

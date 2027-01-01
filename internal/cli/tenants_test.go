@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"io"
+	"io/fs"
 	"log/slog"
 	"maps"
 	"net/http"
@@ -18,6 +19,7 @@ import (
 	"github.com/jackc/pgx/v5"
 
 	"github.com/NandoSerrano85/permission-aware-MCP-server/internal/adapters/postgres"
+	"github.com/NandoSerrano85/permission-aware-MCP-server/internal/checkpoints"
 	"github.com/NandoSerrano85/permission-aware-MCP-server/internal/domain"
 )
 
@@ -95,6 +97,9 @@ func TestATenantSetupThatWouldNotHoldIsRefused(t *testing.T) {
 		{map[string]string{"TICKET_MCP_TENANT": "Bad Name"}, []string{"mode"}, "TICKET_MCP_TENANT: a tenant name is"},
 		{map[string]string{"TICKET_MCP_TENANT": "Bad Name"}, []string{"audit", "verify"}, "TICKET_MCP_TENANT: a tenant name is"},
 		{map[string]string{"TICKET_MCP_TENANT": "Bad Name"}, []string{"approve", "chg_1"}, "TICKET_MCP_TENANT: a tenant name is"},
+		{map[string]string{"TICKET_MCP_TENANT": "Bad Name"}, []string{"auto-approve"}, "TICKET_MCP_TENANT: a tenant name is"},
+		{map[string]string{"TICKET_MCP_TENANT": "Bad Name"}, []string{"reviews"}, "TICKET_MCP_TENANT: a tenant name is"},
+		{map[string]string{"TICKET_MCP_TENANT": "initech"}, []string{"reviews"}, "tenant 'initech' needs TENANT_INITECH__"},
 		{map[string]string{"TICKET_MCP_TENANT": "Bad Name"}, []string{"approvals"}, "TICKET_MCP_TENANT: a tenant name is"},
 		{map[string]string{"TICKET_MCP_TENANT": "initech"}, []string{"approve", "chg_1"}, "tenant 'initech' needs TENANT_INITECH__"},
 		{map[string]string{"TICKET_MCP_TENANT": "acme", "TICKET_MCP_TENANTS": "", "TICKET_MCP_SCOPES": "x"}, []string{"serve"},
@@ -105,6 +110,8 @@ func TestATenantSetupThatWouldNotHoldIsRefused(t *testing.T) {
 			"set TICKET_MCP_BACKEND for each tenant"},
 		{nil, []string{"mode", "paused"}, "TICKET_MCP_TENANTS is set, so set TICKET_MCP_TENANT to the tenant this is for: globex,acme"},
 		{nil, []string{"audit", "verify"}, "set TICKET_MCP_TENANT to the tenant this is for"},
+		{nil, []string{"auto-approve", "on"}, "set TICKET_MCP_TENANT to the tenant this is for"},
+		{nil, []string{"reviews"}, "set TICKET_MCP_TENANT to the tenant this is for"},
 		{nil, []string{"approve", "chg_1"}, "set TICKET_MCP_TENANT to the tenant this is for"},
 		{nil, []string{"approvals"}, "set TICKET_MCP_TENANT to the tenant this is for"},
 		{nil, []string{"state", "add-tenant"}, "use: ticket-mcp state add-tenant NAME"},
@@ -160,13 +167,36 @@ var serverWide = map[string]string{
 	"TICKET_MCP_USER": "of serve over stdio, for one user", "TICKET_MCP_STATE": "a file, and never a tenant's",
 	"TICKET_MCP_STATE_URL": "one database, which keeps them apart", "TICKET_MCP_STATE_OWNER_URL": "the same",
 	"TICKET_MCP_STATE_SCHEMA": "the same", "TICKET_MCP_TRACING": "one process, one tracer",
+	"OTEL_SERVICE_NAME": "of the tracer", "OTEL_SDK_DISABLED": "the same",
+	"OTEL_EXPORTER_OTLP_ENDPOINT": "the same", "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT": "the same",
+	"OTEL_EXPORTER_OTLP_HEADERS": "the same", "OTEL_EXPORTER_OTLP_TRACES_HEADERS": "the same",
+	"OTEL_EXPORTER_OTLP_CERTIFICATE": "the same", "OTEL_EXPORTER_OTLP_TRACES_CERTIFICATE": "the same",
+	"OTEL_EXPORTER_OTLP_CLIENT_CERTIFICATE": "the same", "OTEL_EXPORTER_OTLP_TRACES_CLIENT_CERTIFICATE": "the same",
+	"OTEL_EXPORTER_OTLP_CLIENT_KEY": "the same", "OTEL_EXPORTER_OTLP_TRACES_CLIENT_KEY": "the same",
+	"OTEL_EXPORTER_OTLP_TIMEOUT": "the same", "OTEL_EXPORTER_OTLP_TRACES_TIMEOUT": "the same",
+	"OTEL_EXPORTER_OTLP_COMPRESSION": "the same", "OTEL_EXPORTER_OTLP_TRACES_COMPRESSION": "the same",
+	"OTEL_EXPORTER_OTLP_PROTOCOL": "the same", "OTEL_EXPORTER_OTLP_TRACES_PROTOCOL": "the same",
+	"OTEL_BSP_SCHEDULE_DELAY": "the same", "OTEL_BSP_EXPORT_TIMEOUT": "the same",
+	"OTEL_BSP_MAX_QUEUE_SIZE": "the same", "OTEL_BSP_MAX_EXPORT_BATCH_SIZE": "the same",
+	"OTEL_TRACES_SAMPLER": "the same", "OTEL_TRACES_SAMPLER_ARG": "the same",
+	"OTEL_ATTRIBUTE_COUNT_LIMIT": "the same", "OTEL_ATTRIBUTE_VALUE_LENGTH_LIMIT": "the same",
+	"OTEL_SPAN_ATTRIBUTE_COUNT_LIMIT": "the same", "OTEL_SPAN_ATTRIBUTE_VALUE_LENGTH_LIMIT": "the same",
+	"OTEL_SPAN_EVENT_COUNT_LIMIT": "the same", "OTEL_SPAN_LINK_COUNT_LIMIT": "the same",
+	"OTEL_EVENT_ATTRIBUTE_COUNT_LIMIT": "the same", "OTEL_LINK_ATTRIBUTE_COUNT_LIMIT": "the same",
 	"TICKET_MCP_MAX_MESSAGE_BYTES": "a limit of the process", "TICKET_MCP_TRACKER_URL": "a tracker server has no tenants",
+	checkpoints.KeySetting:      "a file of whoever signs, not a tenant's",
 	"TICKET_MCP_TRACKER_SECRET": "the same", "TICKET_MCP_TRACKER_SECRET_FILE": "the same",
 }
 
 func TestEverySettingIsATenantsOwnOrTheWholeServersForAReason(t *testing.T) {
 	setting := regexp.MustCompile(`"((?:TICKET_MCP|SLACK|OTEL|SERVICENOW|JIRA|ZENDESK)_[A-Z0-9_]+)"`)
-	files, err := filepath.Glob("*.go")
+	var files []string
+	err := filepath.WalkDir("..", func(path string, _ fs.DirEntry, err error) error {
+		if strings.HasSuffix(path, ".go") && !strings.Contains(path, "testserver") && !strings.HasSuffix(path, "domain/tenants.go") {
+			files = append(files, path)
+		}
+		return err
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -340,6 +370,22 @@ func TestACommandForATenantSetUpAsATrackerLeavesItsStoreAsItWas(t *testing.T) {
 			t.Errorf("%v: %d %s", command, code, said)
 		}
 	}
+	// Whatever else is wrong with its settings.
+	for _, change := range []map[string]string{{}, {"TENANT_ACME__TICKET_MCP_SCOPES": ""}, {"TICKET_MCP_BACKEND": "tracker"}, {"TENANT_ACME__FOO": "x"}} {
+		changed := maps.Clone(env)
+		for name, value := range change {
+			if changed[name] = value; value == "" {
+				delete(changed, name)
+			}
+		}
+		for _, command := range [][]string{{"auto-approve", "on"}, {"auto-approve"}, {"reviews"}} {
+			app, out, said := tenantApp(changed)
+			if code := app.Run(command); code != exitError || out.String() != "" ||
+				said.String() != "error: "+command[0]+" is for a ticket server, and TENANT_ACME__TICKET_MCP_BACKEND is tracker\n" {
+				t.Errorf("%v with %v: %d %s%s", command, change, code, out, said)
+			}
+		}
+	}
 	env["TENANT_ACME__TICKET_MCP_BACKEND"], env["TICKET_MCP_TENANT"] = "fake", ""
 	app, _, _ := tenantApp(env)
 	_, closeAll, err := app.tenants(slog.New(slog.DiscardHandler))
@@ -359,9 +405,16 @@ func TestSettingAModeSaysWhereAndWhetherItIsServed(t *testing.T) {
 		{"globex", "note: tenant acme is not in TICKET_MCP_TENANTS, so a server with these settings does not serve it\n"},
 	} {
 		env["TICKET_MCP_TENANTS"], env["TICKET_MCP_TENANT"] = c.listed, "acme"
-		for _, command := range [][]string{{"mode", "paused"}, {"mode", "normal"}} {
+		for _, set := range []struct {
+			command []string
+			begins  string
+		}{
+			{[]string{"mode", "paused"}, "mode of tenant acme: "}, {[]string{"mode", "normal"}, "mode of tenant acme: "},
+			{[]string{"auto-approve", "on"}, "automatic approval of low-risk changes of tenant acme: off -> on. "},
+			{[]string{"auto-approve", "off"}, "automatic approval of low-risk changes of tenant acme: on -> off. "},
+		} {
 			app, out, said := tenantApp(env)
-			if code := app.Run(command); code != exitOK || !strings.HasPrefix(out.String(), "mode of tenant acme: ") || said.String() != c.note {
+			if code := app.Run(set.command); code != exitOK || !strings.HasPrefix(out.String(), set.begins) || said.String() != c.note {
 				t.Errorf("%q: %d %q %q", c.listed, code, out, said)
 			}
 		}
@@ -380,7 +433,11 @@ func TestCommandsActOnTheSelectedTenantOnly(t *testing.T) {
 		{"acme", []string{"mode", "paused"}, exitOK, "mode of tenant acme: normal -> paused. Takes effect on the next call."},
 		{"acme", []string{"audit", "verify"}, exitOK, "1 entries"},
 		{"globex", []string{"mode"}, exitOK, "normal\n"},
-		{"globex", []string{"audit", "verify"}, exitOK, "0 entries"},
+		{"globex", []string{"auto-approve", "on"}, exitOK, "of tenant globex: off -> on"},
+		{"acme", []string{"auto-approve"}, exitOK, "off\n"},
+		{"globex", []string{"auto-approve"}, exitOK, "on\n"},
+		{"globex", []string{"reviews"}, exitOK, "No approvals by people in this time.\n"},
+		{"globex", []string{"audit", "verify"}, exitOK, "1 entries"},
 		{"", []string{"mode"}, exitOK, "normal\n"},
 		{"default", []string{"mode"}, exitOK, "normal\n"},
 		{"initech", []string{"mode"}, exitError, "tenant 'initech' is not set up in this database"},

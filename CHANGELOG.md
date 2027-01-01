@@ -23,6 +23,9 @@ change what tools return.
   so the proposal waits again instead of being used up.
 - Go server in front of the Zentik tracker: the approval API says when the tracker is too old
   for it, and logs why the tracker could not be asked.
+- Both servers: `mode` and `auto-approve` store the switch and its audit entry in one
+  transaction. They were two steps, so that an entry the store refused left a switch that
+  was made and not logged.
 - Go server: what is sent to `localhost` over plain HTTP goes to a loopback address or is
   not sent, whatever the name resolves to, and never through a proxy named in the
   environment, however the name is spelled.
@@ -31,6 +34,31 @@ change what tools return.
   when the state store fails for a moment.
 
 ### Added
+
+- Go server: `ticket-mcp auto-approve`, `reviews` and `demo`. Both servers report the same
+  from one state store, and the switch that one sets is the one the other obeys:
+  `tests/test_go_oversight.py` runs both, on SQLite and PostgreSQL. `auto-approve` and
+  `reviews` are refused for the issue tracker. `demo` uses the sample users whatever the
+  scope file says, and only a state file of its own. The README lists every difference.
+
+- Go server: OpenTelemetry tracing, off by default, with the Python server's setting
+  (`TICKET_MCP_TRACING=otlp` or `console`) and the standard `OTEL_*` variables. The spans
+  have the same names, attributes and events, and hold no argument, ticket text, note,
+  token, user name or error message: `tests/test_go_tracing.py` compares what both servers
+  send for the same requests, and Go tests put marker text everywhere a caller, a ticket or
+  an operator can write. It follows no redirect from the collector, logs nothing that the
+  collector says, and does not start with an exporter setting it cannot use. The README
+  lists what differs.
+
+- Go server: `ticket-mcp audit keygen`, `checkpoint` and `export` (JSON lines or OCSF), and
+  `audit verify` with `--log`, `--checkpoint` and `--public-key`, with the Python server's
+  settings (`TICKET_MCP_AUDIT_SIGNING_KEY`, `TICKET_MCP_AUDIT_LOG_NAME`). The files are the
+  same to the byte, and each server verifies what the other wrote:
+  `tests/test_go_checkpoints.py` runs both on whole, rewritten, shortened and damaged logs,
+  altered checkpoints and wrong keys. `evals/vectors.json` holds recorded checkpoints and
+  exports, which the Go tests replay. A log that is not there is an error and not an
+  empty log, `audit verify` says which entry the newest checkpoint is of, and a command whose
+  answer cannot be written fails. README.md lists what else differs.
 
 - Go server: several tenants, with the Python server's settings (`TICKET_MCP_TENANTS`,
   `TICKET_MCP_TENANT`, `TENANT_<NAME>__...`), `ticket-mcp state add-tenant`, and the same
@@ -93,8 +121,7 @@ change what tools return.
   themselves, with a list of every field an answer may carry.
 
 - Go server: in remote mode it logs a warning each time it starts that names the parts
-  it lacks (Cedar policies, tracing, signed audit
-  checkpoints). A setting for one of them still stops it at startup.
+  it lacks (Cedar policies). A setting for one of them still stops it at startup.
 
 - Go server: `TICKET_MCP_BACKEND=jira` and `zendesk`, with the Python server's settings
   (`JIRA_SITE_URL`, `JIRA_EMAIL`, `JIRA_API_TOKEN`, `JIRA_CLOUD_ID`, `JIRA_TRANSITIONS`;
@@ -111,6 +138,13 @@ change what tools return.
   site before using either backend on one that matters.
 
 ### Changed
+
+- Go server: `mode` without an argument, and `approve`, no longer make a state file that is
+  not there. They say so and exit 2, as `audit` does. **A script that runs `mode` before the
+  server's first start must set a mode (`mode normal`) instead.** The same now holds for an
+  empty file, and no command or server adds its tables to another program's database.
+
+- Go server: an error from the state file names the file.
 
 - Where `TICKET_MCP_TENANTS` is set, `approve`, `mode`, `reviews`, `auto-approve`,
   `audit`, `policy compile` and `policy check` need `TICKET_MCP_TENANT` to say which tenant

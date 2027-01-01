@@ -4,6 +4,7 @@ package service_test
 // scope file, a state file of its own and a clock the test moves by hand.
 
 import (
+	"context"
 	"database/sql"
 	"encoding/json"
 	"errors"
@@ -180,7 +181,7 @@ func (w *world) preview(number, note string, state *string) string {
 func (w *world) approved(state *string) (changeID, token string) {
 	w.t.Helper()
 	changeID = w.preview("INC0010001", "Rebooted the AP.", state)
-	token, err := service.Approve(w.state, changeID, "bob", w.policy.Limits, w.clock)
+	token, err := service.Approve(context.Background(), w.state, changeID, "bob", w.policy.Limits, w.clock)
 	if err != nil {
 		w.t.Fatal(err)
 	}

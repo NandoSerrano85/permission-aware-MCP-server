@@ -42,6 +42,9 @@ pytestmark = [
 ]
 
 
+LOW_RISK = {"mode": "dry_run", "number": "INC0010003", "work_note": "Changed the toner."}
+
+
 def settings(folder: Path, keys: str, database: Database) -> dict[str, str]:
     made = {
         "TICKET_MCP_TENANTS": ",".join(TENANTS),
@@ -55,9 +58,12 @@ def settings(folder: Path, keys: str, database: Database) -> dict[str, str]:
         "TICKET_MCP_SCOPES": "",
     }
     for tenant in TENANTS:
+        scopes = _scope_file(folder, tenant)
+        with scopes.open("a", encoding="utf-8") as file:
+            file.write('\n[approvals]\nlow_risk_priorities = ["4 - Low"]\n')
         made |= _settings(
             tenant,
-            TICKET_MCP_SCOPES=str(_scope_file(folder, tenant)),
+            TICKET_MCP_SCOPES=str(scopes),
             TICKET_MCP_BACKEND="fake",
             TICKET_MCP_PUBLIC_URL=_url(tenant),
             TICKET_MCP_ISSUER=_issuer(tenant),
@@ -285,6 +291,39 @@ def test_commands_for_one_tenant_say_and_do_the_same(
         )
 
 
+@pytest.mark.parametrize(("first", "second"), [("go", "python"), ("python", "go")])
+def test_automatic_approval_is_switched_and_obeyed_for_one_tenant_alone(
+    servers: dict[str, Remote], first: str, second: str
+) -> None:
+    def run(language: str, tenant: str, *arguments: str) -> str:
+        server = servers[language]
+        before = dict(server.env)
+        server.env["TICKET_MCP_TENANT"] = tenant
+        code, said = server.run(*arguments)
+        server.env = before
+        assert code == 0, said
+        return said
+
+    low = "automatic approval of low-risk changes"
+    named = {"go": " of tenant acme", "python": ""}
+    for switch, was in (("on", "off"), ("off", "on")):
+        said = run(first, "acme", "auto-approve", switch)
+        assert said.startswith(f"{low}{named[first]}: {was} -> {switch}. ")
+        for language, server in servers.items():
+            assert run(language, "acme", "auto-approve") == f"{switch}\n"
+            assert run(language, "globex", "auto-approve") == "off\n"
+            if language == second:
+                for tenant in TENANTS:
+                    bearer = _bearer(tenant, f"{tenant}-alice", WRITE)
+                    refused, text = call(server, tenant, bearer, LOW_RISK)
+                    assert not refused, text
+                    preview = json.loads(text)
+                    given = tenant == "acme" and switch == "on"
+                    assert (preview["risk"], "approval_token" in preview) == ("low", given)
+    for tenant in TENANTS:
+        assert run("go", tenant, "reviews") == run("python", tenant, "reviews")
+
+
 @pytest.mark.parametrize(
     "changes",
     [
@@ -342,3 +381,49 @@ def test_both_give_a_tenant_the_same_settings_of_its_own() -> None:
         tenant_names(" , ")
     with pytest.raises(TenantConfigError):
         tenant_environment({"SERVICENOW_USER": "x"}, "acme")
+
+
+def test_each_tenants_log_is_exported_and_signed_alike(
+    servers: dict[str, Remote], tmp_path: Path
+) -> None:
+    """From PostgreSQL, and under the tenant's own name: one tenant's checkpoint is not of
+    another's log, and both servers say so."""
+    pair = list(servers.values())
+    private, public = str(tmp_path / "a.pem"), str(tmp_path / "a.pub")
+    # With several tenants and none selected: a key is nobody's in particular.
+    made = pair[0].run("audit", "keygen", "--private-key", private, "--public-key", public)
+    assert made[0] == 0, made
+    for tenant in TENANTS:
+        call(pair[0], tenant, _bearer(tenant, f"{tenant}-alice", f"{WRITE}"), DRY_RUN)
+    files: dict[str, tuple[str, str]] = {}
+    for tenant in TENANTS:
+        said = {}
+        for server in pair:
+            server.env |= {"TICKET_MCP_TENANT": tenant, "TICKET_MCP_AUDIT_SIGNING_KEY": private}
+            said[server.language] = [
+                server.run("audit", "export"),
+                server.run("audit", "export", "--format", "ocsf"),
+                server.run("audit", "checkpoint"),
+            ]
+        # A checkpoint holds the second it was made in.
+        for answers in said.values():
+            code, text = answers[2]
+            whole = json.loads(text)
+            assert (code, whole["log"]) == (0, f"ticket-mcp/{tenant}")
+            answers[2] = (code, whole["seq"], whole["head"], whole["key"])
+        assert said["go"] == said["python"]
+        code, export = said["go"][0]
+        assert (code, len(export.splitlines()) >= 1) == (0, True), export
+        log, signed = tmp_path / f"{tenant}.jsonl", tmp_path / f"{tenant}.json"
+        log.write_text(export)
+        signed.write_text(text)
+        files[tenant] = (str(log), str(signed))
+    one, two = TENANTS[:2]
+    for server in pair:
+        for name in ("TICKET_MCP_TENANT", "TICKET_MCP_AUDIT_SIGNING_KEY"):
+            del server.env[name]
+        given = ("audit", "verify", "--public-key", public, "--log", files[one][0], "--checkpoint")
+        assert server.run(*given, files[one][1])[0] == 0
+        code, answer = server.run(*given, files[two][1])
+        assert code == 1, answer
+        assert "AUDIT LOG BROKEN" in answer

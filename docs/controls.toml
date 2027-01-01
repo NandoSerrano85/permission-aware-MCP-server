@@ -329,6 +329,15 @@ evidence = [
   "tests/test_approval_levels.py::test_lowering_the_number_needed_in_the_store_leaves_a_change_no_one_can_approve",
   "tests/test_approval_levels.py::test_with_automatic_approval_on_a_low_risk_preview_carries_its_token",
   "tests/test_approval_levels.py::test_automatic_approval_never_covers_a_normal_or_high_risk_change",
+  "internal/service/approvals_test.go::TestAHighRiskChangeNeedsTwoDifferentOperators",
+  "internal/service/approvals_test.go::TestTheRequesterCannotApproveAHighRiskChange",
+  "internal/service/approvals_test.go::TestLoweringTheNumberNeededInTheStoreBreaksTheChange",
+  "internal/service/approvals_test.go::TestAutomaticApprovalCoversOnlyLowRisk",
+  "internal/cli/oversight_test.go::TestAutomaticApprovalIsShownAndSwitched",
+  "internal/cli/oversight_test.go::TestASwitchThatCannotBeReadOrLoggedIsAnError",
+  "tests/test_go_oversight.py::test_a_low_risk_change_needs_no_person_once_the_other_switched_it_on",
+  "tests/test_go_tenants.py::test_automatic_approval_is_switched_and_obeyed_for_one_tenant_alone",
+  "tests/test_state_contract.py::test_a_switch_is_logged_or_not_made",
   "tests/test_state_contract.py::test_operators_approving_at_once_from_many_processes_are_all_recorded",
 ]
 
@@ -406,7 +415,7 @@ evidence = [
 [[control]]
 id = "C24"
 threat = "Traces sent to a collector, often readable by more people than the audit log, carry ticket text, work notes, search text, arguments, approval tokens, credentials, the ServiceNow address, an exception's message or the names of users and operators."
-control = "Spans hold only method and tool names, routes, outcomes, the change id, risk, counts, status codes, the random session id and the sequence numbers of the audit entries a call wrote. A tool name the server does not have is recorded as unknown. Exceptions are recorded by type, never message. ServiceNow spans name the table only. The MCP SDK's tracing middleware, which records exception messages and caller-chosen tool names, is replaced. Tracing is off unless TICKET_MCP_TRACING is set."
+control = "Spans hold only method and tool names, routes, outcomes, the change id, risk, counts, status codes, the random session id and the sequence numbers of the audit entries a call wrote. A tool name the server does not have is recorded as unknown. Exceptions are recorded by type, never message. ServiceNow spans name the table only. The MCP SDK's tracing middleware, which records exception messages and caller-chosen tool names, is replaced. Tracing is off unless TICKET_MCP_TRACING is set. The Go server sends spans to the configured collector only: it follows no redirect, logs nothing the collector answers and no address, does not start with an exporter setting it cannot use, and a slow collector holds up no call."
 owasp_mcp = ["MCP01", "MCP08", "MCP10"]
 owasp_asi = ["ASI03"]
 cosai = ["T5", "T12"]
@@ -416,6 +425,24 @@ evidence = [
   "tests/test_tracing.py::test_a_servicenow_request_is_a_client_span_naming_the_table_only",
   "tests/test_tracing.py::test_an_exception_is_recorded_by_its_type_never_its_message",
   "tests/test_tracing.py::test_a_tool_call_is_one_server_span_that_names_its_audit_entry",
+  "internal/mcpserver/trace_test.go::TestNothingTheCallerTheTicketOrTheOperatorWroteReachesASpan",
+  "internal/mcpserver/trace_test.go::TestOnlyAnIDThatHoldsNoTextIsRecorded",
+  "internal/remote/trace_test.go::TestAnHTTPRequestIsASpanWithItsRouteAndStatusOnly",
+  "internal/remote/trace_test.go::TestOnlyThisServersOwnPathsAndMethodsAreNamed",
+  "internal/adapters/trace_test.go::TestAServiceNowRequestIsASpanThatNamesItsTableOnly",
+  "internal/adapters/trace_test.go::TestAJiraRequestIsASpanThatNamesItsOperationOnly",
+  "internal/adapters/trace_test.go::TestAZendeskRequestIsASpanThatNamesItsOperationOnly",
+  "internal/adapters/trace_test.go::TestWhatIsSentToSlackIsInTheTraceOfWhatAskedForIt",
+  "internal/telemetry/telemetry_test.go::TestAnErrorIsRecordedByItsTypeNeverItsMessage",
+  "internal/telemetry/sending_test.go::TestSpansAreSentWhereTheSettingsSay",
+  "internal/telemetry/sending_test.go::TestARedirectIsNotFollowed",
+  "internal/telemetry/sending_test.go::TestNothingTheCollectorSaysIsLogged",
+  "internal/telemetry/sending_test.go::TestWhatTracingCannotBeSetUpWithIsRefused",
+  "internal/telemetry/again_test.go::TestWhatIsSaidOfAFailureAndWhetherItMayPass",
+  "internal/telemetry/again_test.go::TestStoppingSendsWhatWaitsForABusyCollectorOnceMore",
+  "internal/telemetry/sending_test.go::TestACollectorThatDoesNotAnswerCostsNoCallAndDoesNotKeepTheServer",
+  "tests/test_go_tracing.py::test_every_http_request_makes_the_same_spans",
+  "tests/test_go_tracing.py::test_a_change_can_be_followed_from_its_preview_to_its_write",
 ]
 
 [[control]]
@@ -451,6 +478,10 @@ evidence = [
   "tests/test_oversight.py::test_a_quick_approval_is_timed_from_the_first_showing",
   "tests/test_oversight.py::test_the_terminal_report_names_who_is_flagged_and_why",
   "tests/test_dashboard.py::test_review_health_is_timed_from_the_page_showing_the_change",
+  "internal/service/approvals_test.go::TestAnApprovalIsTimedFromTheFirstShowing",
+  "internal/service/approvals_test.go::TestOneAlertWhenAnOperatorTipsIntoRubberStamping",
+  "internal/cli/oversight_test.go::TestReviewsNamesWhoIsFlaggedAndWhy",
+  "tests/test_go_oversight.py::test_both_report_the_same_reviews",
   "internal/remote/page_test.go::TestTheConsoleListsWaitingChangesAndNeverANoteOrAToken",
 ]
 
@@ -468,6 +499,13 @@ evidence = [
   "tests/test_checkpoints.py::test_a_checkpoint_can_be_checked_without_this_package",
   "tests/test_checkpoints.py::test_a_broken_log_is_never_signed",
   "tests/test_checkpoints.py::test_each_entry_is_an_ocsf_api_activity_event",
+  "internal/cli/audit_test.go::TestALogRewrittenFromTheStartFailsItsCheckpoint",
+  "internal/cli/audit_test.go::TestABrokenLogIsNeverSigned",
+  "internal/checkpoints/checkpoints_test.go::TestAnyChangeToACheckpointIsCaught",
+  "internal/checkpoints/checkpoints_test.go::TestASigningKeyOthersCanReadIsRefused",
+  "tests/test_go_checkpoints.py::test_a_checkpoint_signed_by_either_verifies_with_both",
+  "tests/test_go_checkpoints.py::test_both_say_the_same_of_a_log_that_was_tampered_with",
+  "tests/test_go_tenants.py::test_each_tenants_log_is_exported_and_signed_alike",
 ]
 
 [[control]]
@@ -491,7 +529,7 @@ evidence = [
 [[control]]
 id = "C29"
 threat = "On a server shared by several customers, one mistake lets one customer's user or operator read, approve or change what belongs to another, or a missing setting leaves a tenant running on another's credentials or rules."
-control = "Each tenant is its own resource at /t/<tenant>/, with its own authorization server, audience, scope file, ticketing credentials, policy engine, approval page and state, so a token for one tenant is refused at the others. Every stored row carries its tenant and keys begin with it; PostgreSQL row-level security, forced on the tables' owner too, returns and accepts only the tenant named in the transaction, and none when none is named. The server refuses to serve tenants with a role that bypasses row-level security, which it checks in every transaction, or a tenant that was never added. A setting for tenants that is left unprefixed is refused, and a tenant must name its own scope file and backend. Each tenant has its own audit hash chain and checkpoint log name. In the environment of a server with several tenants, an operator's command that names none is refused. The Go server has no policy engine and no checkpoints yet."
+control = "Each tenant is its own resource at /t/<tenant>/, with its own authorization server, audience, scope file, ticketing credentials, policy engine, approval page and state, so a token for one tenant is refused at the others. Every stored row carries its tenant and keys begin with it; PostgreSQL row-level security, forced on the tables' owner too, returns and accepts only the tenant named in the transaction, and none when none is named. The server refuses to serve tenants with a role that bypasses row-level security, which it checks in every transaction, or a tenant that was never added. A setting for tenants that is left unprefixed is refused, and a tenant must name its own scope file and backend. Each tenant has its own audit hash chain and checkpoint log name. In the environment of a server with several tenants, an operator's command that names none is refused. The Go server has no policy engine yet."
 owasp_mcp = ["MCP02", "MCP07", "MCP10"]
 owasp_asi = ["ASI03"]
 cosai = ["T2"]
@@ -587,8 +625,8 @@ evidence = [
   "internal/push/push_test.go::TestAnIDTokenIsCheckedAgainstWhenItsOperatorWasAsked",
   "internal/push/push_test.go::TestTheLimitsAndThePauseOutliveAProcessAndAreSharedByAll",
   "internal/push/push_test.go::TestTheLargestChangeIsAnOrdinaryRequest",
-  "internal/adapters/httpcall/here_test.go::TestTheNameLocalhostConnectsToThisMachineOrNotAtAll",
-  "internal/adapters/httpcall/here_test.go::TestNothingForThisMachineGoesThroughAProxy",
+  "internal/outbound/here_test.go::TestTheNameLocalhostConnectsToThisMachineOrNotAtAll",
+  "internal/outbound/here_test.go::TestNothingForThisMachineGoesThroughAProxy",
   "internal/adapters/ciba/ciba_test.go::TestEveryCallHasAnEnd",
   "internal/adapters/ciba/ciba_test.go::TestTheSecretIsShownByNothingThatPrintsTheSettings",
   "internal/service/outcomes_test.go::TestACommitThatLosesToARejectionIsToldSo",

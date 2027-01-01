@@ -4,6 +4,7 @@ package service_test
 // with a notifier, whatever the notifier is).
 
 import (
+	"context"
 	"reflect"
 	"testing"
 
@@ -16,7 +17,7 @@ type told struct {
 	fails   bool
 }
 
-func (n *told) AwaitingApproval(pending domain.PendingChange) {
+func (n *told) AwaitingApproval(_ context.Context, pending domain.PendingChange) {
 	n.changes = append(n.changes, pending)
 	if n.fails {
 		panic("the notifier fell over, holding " + *pending.Change.WorkNote)
@@ -86,7 +87,7 @@ func TestANotifierThatFailsCostsThePreviewNothing(t *testing.T) {
 	if e := w.last(); e.Outcome != "previewed" {
 		t.Errorf("logged as %q", e.Outcome)
 	}
-	token, err := service.Approve(w.state, changeID, "bob", w.policy.Limits, w.clock)
+	token, err := service.Approve(context.Background(), w.state, changeID, "bob", w.policy.Limits, w.clock)
 	must(t, err)
 	_, err = w.commit(changeID, token)
 	must(t, err)

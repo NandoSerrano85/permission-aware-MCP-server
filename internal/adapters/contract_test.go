@@ -7,6 +7,7 @@ package adapters_test
 import (
 	"context"
 	"crypto/rand"
+	"database/sql"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -207,18 +208,40 @@ func found(t *testing.T, state store, id string) *domain.PendingChange {
 
 type place struct{ kind, where string }
 
+// switched makes the audit entry of a switch to value.
+func switched(at float64, user, value string) func(string) domain.AuditEntry {
+	return func(before string) domain.AuditEntry {
+		return domain.AuditEntry{At: at, Session: "operator", User: user, Tool: "auto-approve", ArgsHash: "h",
+			Outcome: "changed", Detail: before + " -> " + value}
+	}
+}
+
+// loseHead takes the head of the audit log away, so that nothing can be logged.
+func loseHead(t *testing.T, at place) {
+	t.Helper()
+	if at.kind != "sqlite" {
+		owner(t, "ALTER TABLE "+at.where+".audit_head DISABLE TRIGGER USER", "DELETE FROM "+at.where+".audit_head")
+		return
+	}
+	db, err := sql.Open("sqlite", at.where)
+	must(t, err)
+	defer func() { _ = db.Close() }()
+	_, err = db.Exec("DELETE FROM audit_head")
+	must(t, err)
+}
+
 var contract = []struct {
 	name string
 	test func(*testing.T, store, place)
 }{
-	{"mode defaults to normal and reports what it replaced", func(t *testing.T, s store, _ place) {
-		for _, step := range [][2]string{{"", "normal"}, {"paused", "normal"}, {"read-only", "paused"}, {"", "read-only"}} {
+	{"mode defaults to normal and is a setting", func(t *testing.T, s store, _ place) {
+		for _, step := range [][2]string{{"", "normal"}, {"paused", ""}, {"read-only", "paused"}, {"", "read-only"}} {
 			var got string
 			var err error
 			if step[0] == "" {
 				got, err = s.Mode()
 			} else {
-				got, err = s.SetMode(step[0])
+				got, err = s.SetSetting("mode", step[0])
 			}
 			must(t, err)
 			same(t, got, step[1])
@@ -578,6 +601,59 @@ var contract = []struct {
 		must(t, err)
 		same(t, mode, "normal") // other settings are left alone
 	}},
+	{"a switch is logged with what it replaced", func(t *testing.T, s store, _ place) {
+		for i, step := range [][2]string{{"on", ""}, {"off", "on"}, {"off", "off"}} {
+			before, err := s.Switch("auto_approve", step[0], switched(float64(i), "dana", step[0]))
+			must(t, err)
+			same(t, before, step[1])
+			value, _, err := s.Setting("auto_approve")
+			must(t, err)
+			same(t, value, step[0])
+		}
+		var got []string
+		for _, e := range intact(t, s) {
+			got = append(got, fmt.Sprintf("%v %s %s %s %s %s", e.At, e.Session, e.User, e.Tool, e.Outcome, e.Detail))
+		}
+		same(t, got, []string{"0 operator dana auto-approve changed  -> on", "1 operator dana auto-approve changed on -> off",
+			"2 operator dana auto-approve changed off -> off"})
+	}},
+	{"of two switches at once, one finds what the other set", func(t *testing.T, s store, at place) {
+		other := opened(t, at.kind, at.where)
+		for i := range 20 {
+			key := fmt.Sprintf("switch %d", i)
+			var both sync.WaitGroup
+			for who, state := range []store{s, other} {
+				both.Go(func() {
+					_, err := state.Switch(key, fmt.Sprint(who), switched(float64(i), "dana", fmt.Sprint(who)))
+					if err != nil {
+						t.Error(err)
+					}
+				})
+			}
+			both.Wait()
+		}
+		all := intact(t, s)
+		same(t, len(all), 40)
+		for i := 0; i < len(all); i += 2 {
+			if first := strings.TrimPrefix(all[i].Detail, " -> "); !strings.HasPrefix(all[i+1].Detail, first+" -> ") {
+				t.Errorf("%q, then %q", all[i].Detail, all[i+1].Detail)
+			}
+		}
+	}},
+	{"a switch that cannot be logged is not made", func(t *testing.T, s store, at place) {
+		_, err := s.SetSetting("auto_approve", "off")
+		must(t, err)
+		loseHead(t, at)
+		if _, err := s.Switch("auto_approve", "on", switched(1, "dana", "on")); err == nil || !strings.Contains(err.Error(), "head is missing") {
+			t.Fatal(err)
+		}
+		value, _, err := s.Setting("auto_approve")
+		must(t, err)
+		same(t, value, "off")
+		all, err := s.AuditEntries("")
+		must(t, err)
+		same(t, len(all), 0)
+	}},
 	{"a call refused for its shape is audited and counted", func(t *testing.T, s store, _ place) {
 		alice := serviceOn(t, s, func(p *domain.ScopePolicy) { p.Limits.CallsPerMinute = 2 })
 		must(t, alice.RejectMalformed(service.Unnamed, nil, "Parse error"))
@@ -599,7 +675,7 @@ var contract = []struct {
 		preview, err := alice.PreviewChange("INC0010001", text("checked the VPN logs"), nil)
 		must(t, err)
 		id, _ := preview.Get("change_id")
-		token, err := service.Approve(s, id.(string), "operator", policy(t).Limits, clock)
+		token, err := service.Approve(context.Background(), s, id.(string), "operator", policy(t).Limits, clock)
 		must(t, err)
 		first, err := alice.CommitChange(id.(string), token)
 		must(t, err)

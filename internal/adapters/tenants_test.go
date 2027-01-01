@@ -39,7 +39,7 @@ func fill(t *testing.T, s store) {
 	t.Helper()
 	must(t, s.AddPending(pending("chg_1", 2_000)))
 	must(t, s.AddCursor(domain.SearchCursor{Key: "k", User: "alice", Binding: "b", Position: 1, CreatedAt: 1, ExpiresAt: 2_000}))
-	_, err := s.SetMode("paused")
+	_, err := s.SetSetting("mode", "paused")
 	must(t, err)
 	_, err = s.SetSetting("auto_approve", "on")
 	must(t, err)

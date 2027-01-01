@@ -12,7 +12,7 @@ import os
 import sqlite3
 import threading
 import time
-from collections.abc import Iterator, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
@@ -173,16 +173,6 @@ class SqliteState:
         row = self._db.execute("SELECT value FROM settings WHERE key = 'mode'").fetchone()
         return str(row[0]) if row else "normal"
 
-    def set_mode(self, mode: str) -> str:
-        with self._transaction():
-            before = self.get_mode()
-            self._db.execute(
-                "INSERT INTO settings VALUES ('mode', ?) "
-                "ON CONFLICT (key) DO UPDATE SET value = excluded.value",
-                (mode,),
-            )
-        return before
-
     def add_pending(self, pending: PendingChange) -> None:
         self._db.execute(
             "INSERT INTO pending (change_id, user, ticket_number, ticket_sys_id, "
@@ -280,12 +270,30 @@ class SqliteState:
 
     def set_setting(self, key: str, value: str) -> str | None:
         with self._transaction():
-            before = self.get_setting(key)
-            self._db.execute(
-                "INSERT INTO settings VALUES (?, ?) "
-                "ON CONFLICT (key) DO UPDATE SET value = excluded.value",
-                (key, value),
-            )
+            return self._set(key, value)
+
+    def _set(self, key: str, value: str) -> str | None:
+        before = self.get_setting(key)
+        self._db.execute(
+            "INSERT INTO settings VALUES (?, ?) "
+            "ON CONFLICT (key) DO UPDATE SET value = excluded.value",
+            (key, value),
+        )
+        return before
+
+    def switch(
+        self,
+        key: str,
+        value: str,
+        at: float,
+        operator: str,
+        tool: str,
+        args_hash: str,
+        detail: Callable[[str | None], str],
+    ) -> str | None:
+        with self._transaction():
+            before = self._set(key, value)
+            self._append(at, "operator", operator, tool, args_hash, "changed", detail(before))
         return before
 
     def add_cursor(self, cursor: SearchCursor) -> None:
@@ -414,18 +422,29 @@ class SqliteState:
         newest lines were deleted leaves a visible gap instead of covering it.
         """
         with self._transaction():
-            head = self._head()
-            if head is None:
-                raise sqlite3.IntegrityError("the audit log's head is missing")
-            seq, prev_hash = head.seq + 1, head.entry_hash
-            entry_hash = chain_hash(
-                prev_hash, seq, at, session, user, tool, args_hash, outcome, detail
-            )
-            self._db.execute(
-                "INSERT INTO audit VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                (seq, at, session, user, tool, args_hash, outcome, detail, prev_hash, entry_hash),
-            )
-            self._db.execute("UPDATE audit_head SET seq = ?, entry_hash = ?", (seq, entry_hash))
+            return self._append(at, session, user, tool, args_hash, outcome, detail)
+
+    def _append(
+        self,
+        at: float,
+        session: str,
+        user: str,
+        tool: str,
+        args_hash: str,
+        outcome: str,
+        detail: str,
+    ) -> AuditEntry:
+        """Append one entry. Call it inside a transaction."""
+        head = self._head()
+        if head is None:
+            raise sqlite3.IntegrityError("the audit log's head is missing")
+        seq, prev_hash = head.seq + 1, head.entry_hash
+        entry_hash = chain_hash(prev_hash, seq, at, session, user, tool, args_hash, outcome, detail)
+        self._db.execute(
+            "INSERT INTO audit VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (seq, at, session, user, tool, args_hash, outcome, detail, prev_hash, entry_hash),
+        )
+        self._db.execute("UPDATE audit_head SET seq = ?, entry_hash = ?", (seq, entry_hash))
         return AuditEntry(
             seq, at, session, user, tool, args_hash, outcome, detail, prev_hash, entry_hash
         )

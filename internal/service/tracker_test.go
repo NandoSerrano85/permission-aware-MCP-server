@@ -4,9 +4,11 @@ package service_test
 // own rules are tested in its repository, and the two are run together there.
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -381,7 +383,7 @@ func TestAProposalGivesTheAgentNothingThatCouldApplyIt(t *testing.T) {
 		t.Error("a proposal has an approval token")
 	}
 	// The ticket server's ways to approve and commit do not reach a proposal.
-	_, err = service.RecordApproval(d.state, id, "ana", d.policy.Limits, d.clock, nil, "terminal")
+	_, err = service.RecordApproval(context.Background(), d.state, id, "ana", d.policy.Limits, d.clock, nil, "terminal")
 	refused(t, err, "a person approves it in the tracker's own inbox")
 	// Had a token been minted for it all the same, no commit would find the proposal.
 	token := "tok-" + domain.Random(12)
@@ -457,6 +459,21 @@ func TestOnlyAnApproversOwnTokenAppliesAProposal(t *testing.T) {
 	}
 	if got := d.outcomes(domain.ProposeChange); strings.Join(got, ",") != "previewed,approved,committed" {
 		t.Errorf("audited as %v", got)
+	}
+	// In an export, what the agent did and what a person did are told apart.
+	entries, err := d.state.AuditEntries("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var did []any
+	for _, e := range entries {
+		if e.Tool == domain.ProposeChange {
+			activity, _ := domain.OCSF(e, "log", "v").Get("activity_name")
+			did = append(did, activity)
+		}
+	}
+	if !slices.Equal(did, []any{"Update", "Other", "Other"}) {
+		t.Errorf("exported as %v", did)
 	}
 }
 
@@ -719,7 +736,7 @@ func TestAPausedServerDecidesNothingAndAReadOnlyOneApprovesNothing(t *testing.T)
 	d := newDesk(t)
 	id := d.propose("builder", service.Proposed{Kind: "close", Issue: str(d.two)})
 	people := d.people()
-	if _, err := d.state.SetMode("paused"); err != nil {
+	if _, err := d.state.SetSetting("mode", "paused"); err != nil {
 		t.Fatal(err)
 	}
 	_, err := people.Approve(d.ana, "team", id)
@@ -729,12 +746,12 @@ func TestAPausedServerDecidesNothingAndAReadOnlyOneApprovesNothing(t *testing.T)
 	_, err = people.Waiting(d.ana, "team")
 	deskRefused(t, err, "paused")
 
-	if _, err := d.state.SetMode("read-only"); err != nil {
+	if _, err := d.state.SetSetting("mode", "read-only"); err != nil {
 		t.Fatal(err)
 	}
 	_, err = people.Approve(d.ana, "team", id)
 	deskRefused(t, err, "paused")
-	if _, err := d.state.SetMode("normal"); err != nil {
+	if _, err := d.state.SetSetting("mode", "normal"); err != nil {
 		t.Fatal(err)
 	}
 	// The deployment's own switch, whatever the store says.

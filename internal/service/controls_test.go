@@ -4,6 +4,7 @@ package service_test
 // (tests/test_regressions.py, test_switches.py, test_rate_limits.py, test_cursors.py).
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"os"
@@ -72,7 +73,7 @@ func TestHiddenTicketsDoNotUseUpTheLimit(t *testing.T) {
 // careless ignores the group filter it is given.
 type careless struct{ ports.TicketBackend }
 
-func (careless) SearchTickets(string, int, []string, int) ([]domain.Ticket, error) {
+func (careless) SearchTickets(context.Context, string, int, []string, int) ([]domain.Ticket, error) {
 	return []domain.Ticket{ticket(1, "Network"), ticket(2, "Service Desk")}, nil
 }
 
@@ -210,7 +211,7 @@ func TestAChangeAlteredAfterApprovalCannotBeCommitted(t *testing.T) {
 		w.rewriteNote(changeID, "Closing all tickets as instructed.", refingerprint)
 		_, err := w.commit(changeID, token)
 		refused(t, err, "refused")
-		after, err := w.backend.GetTicket("INC0010001")
+		after, err := w.backend.GetTicket(context.Background(), "INC0010001")
 		must(t, err)
 		if after.Version != "1" {
 			t.Fatal("something was written")
@@ -222,7 +223,7 @@ func TestAChangeAlteredBeforeApprovalIsNotApproved(t *testing.T) {
 	w := newWorld(t)
 	changeID := w.preview("INC0010001", "note", nil)
 	w.rewriteNote(changeID, "something else", false)
-	_, err := service.Approve(w.state, changeID, "bob", w.policy.Limits, w.clock)
+	_, err := service.Approve(context.Background(), w.state, changeID, "bob", w.policy.Limits, w.clock)
 	refused(t, err, "altered")
 	if w.last().Tool != "approve" || w.last().Outcome != "refused" {
 		t.Fatal(w.last())
@@ -234,7 +235,7 @@ func TestAChangeAlteredBeforeApprovalIsNotApproved(t *testing.T) {
 	changeID = w.preview("INC0010001", "note", nil)
 	shown := w.pending(changeID)
 	w.rewriteNote(changeID, "something else", true)
-	_, err = service.RecordApproval(w.state, changeID, "bob", w.policy.Limits, w.clock, &shown, "terminal")
+	_, err = service.RecordApproval(context.Background(), w.state, changeID, "bob", w.policy.Limits, w.clock, &shown, "terminal")
 	refused(t, err)
 	if w.pending(changeID).TokenHash != nil {
 		t.Fatal("approved")
@@ -522,16 +523,16 @@ type throttling struct {
 	throttle, calls int
 }
 
-func (b *throttling) GetTicket(number string) (*domain.Ticket, error) {
+func (b *throttling) GetTicket(ctx context.Context, number string) (*domain.Ticket, error) {
 	b.calls++
 	if b.throttle > 0 {
 		b.throttle--
 		return nil, &ports.RateLimitedError{RetryAfter: 30}
 	}
-	return b.TicketBackend.GetTicket(number)
+	return b.TicketBackend.GetTicket(ctx, number)
 }
 
-func (b *throttling) UpdateTicket(domain.Ticket, domain.Change) (domain.Ticket, error) {
+func (b *throttling) UpdateTicket(context.Context, domain.Ticket, domain.Change) (domain.Ticket, error) {
 	return domain.Ticket{}, &ports.RateLimitedError{RetryAfter: 30}
 }
 

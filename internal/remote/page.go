@@ -120,6 +120,12 @@ func (p *page) has(path string) bool {
 	return isFile || isChange || path == p.path+"/api/overview"
 }
 
+// fixed reports a path of the page that is the same for every change.
+func (p *page) fixed(path string) bool {
+	_, isChange := p.changeIn(path)
+	return p.has(path) && !isChange
+}
+
 // changeIn is the change id that ends a path, which is any text without a slash.
 func (p *page) changeIn(path string) (id string, found bool) {
 	id, found = strings.CutPrefix(path, p.path+changesPath)
@@ -385,7 +391,7 @@ func (p *page) approve(w http.ResponseWriter, r *http.Request, operator, changeI
 	if !sent {
 		return nil, refuse(http.StatusBadRequest, "send the fingerprint of the change you were shown")
 	}
-	progress, err := service.ApproveAsShown(p.state, changeID, operator, shown, p.scopes.Limits, p.clock,
+	progress, err := service.ApproveAsShown(r.Context(), p.state, changeID, operator, shown, p.scopes.Limits, p.clock,
 		pageChannel, pageSession)
 	var cannot service.ApprovalError
 	switch {

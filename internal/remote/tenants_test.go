@@ -5,6 +5,7 @@ package remote_test
 // the tenant can be what keeps a token out. All data here is synthetic.
 
 import (
+	"context"
 	"encoding/json"
 	"io"
 	"log/slog"
@@ -287,4 +288,4 @@ func TestEachTenantHasItsOwnSlack(t *testing.T) {
 
 type nowhere struct{}
 
-func (nowhere) Respond(string, domain.Object) error { return nil }
+func (nowhere) Respond(context.Context, string, domain.Object) error { return nil }

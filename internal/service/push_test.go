@@ -5,6 +5,7 @@ package service_test
 // without a token.
 
 import (
+	"context"
 	"fmt"
 	"maps"
 	"strings"
@@ -46,7 +47,9 @@ func (p *pusher) Released(pending domain.PendingChange) bool {
 // inOrder is a notifier that says when it was told.
 type inOrder struct{ order *[]string }
 
-func (n inOrder) AwaitingApproval(domain.PendingChange) { *n.order = append(*n.order, "notifier") }
+func (n inOrder) AwaitingApproval(context.Context, domain.PendingChange) {
+	*n.order = append(*n.order, "notifier")
+}
 
 func (w *world) pushing(p *pusher, user string) *service.Service {
 	return w.serviceWith(service.Config{User: user, Push: p})
@@ -54,7 +57,7 @@ func (w *world) pushing(p *pusher, user string) *service.Service {
 
 // released has bob approve a change on his own device.
 func (w *world) released(p *pusher, changeID string) error {
-	return service.ReleaseAsShown(w.state, changeID, "bob", w.pending(changeID).Fingerprint, w.policy.Limits,
+	return service.ReleaseAsShown(context.Background(), w.state, changeID, "bob", w.pending(changeID).Fingerprint, w.policy.Limits,
 		w.clock, "push", p.ReleaseToken(changeID))
 }
 
@@ -242,7 +245,7 @@ func TestACommitWithoutATokenIsToldWhyItIsNotReleased(t *testing.T) {
 		}
 	}
 	atTheTerminal, byPush := propose(), propose()
-	typed, err := service.Approve(w.state, atTheTerminal, "bob", w.policy.Limits, w.clock)
+	typed, err := service.Approve(context.Background(), w.state, atTheTerminal, "bob", w.policy.Limits, w.clock)
 	must(t, err)
 	must(t, w.released(p, byPush))
 	why(atTheTerminal, elsewhere)
@@ -267,7 +270,7 @@ func TestAReleasedChangeThatIsAlteredIsNotWritten(t *testing.T) {
 	must(t, err)
 	changeID := text(t, result, "change_id")
 	must(t, w.released(p, changeID))
-	before, err := w.backend.GetTicket(moderate)
+	before, err := w.backend.GetTicket(context.Background(), moderate)
 	must(t, err)
 	w.sql("UPDATE pending SET work_note = 'slipped in' WHERE change_id = ?", changeID)
 	_, err = alice.CommitChange(changeID, "")
@@ -278,7 +281,7 @@ func TestAReleasedChangeThatIsAlteredIsNotWritten(t *testing.T) {
 		altered.TicketNumber, altered.TicketVersion, altered.Change, altered.ApprovalsNeeded), changeID)
 	_, err = alice.CommitChange(changeID, "")
 	refused(t, err, "was not released by push")
-	after, err := w.backend.GetTicket(moderate)
+	after, err := w.backend.GetTicket(context.Background(), moderate)
 	must(t, err)
 	if after.State != before.State || after.Version != before.Version {
 		t.Error("an altered change was written")
@@ -309,7 +312,7 @@ func TestAReleaseIsOnlyOfTheChangeThatWasPushed(t *testing.T) {
 	result, err := w.pushing(p, "alice").PreviewChange(moderate, nil, inProgress)
 	must(t, err)
 	changeID := text(t, result, "change_id")
-	err = service.ReleaseAsShown(w.state, changeID, "bob", strings.Repeat("0", 64), w.policy.Limits, w.clock,
+	err = service.ReleaseAsShown(context.Background(), w.state, changeID, "bob", strings.Repeat("0", 64), w.policy.Limits, w.clock,
 		"push", p.ReleaseToken(changeID))
 	refused(t, err, "this change differs from the one you were shown")
 	if e := w.last(); e.Session != "push" || e.Outcome != "refused" || e.User != "bob" ||

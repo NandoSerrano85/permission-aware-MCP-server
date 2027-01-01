@@ -304,15 +304,15 @@ func TestNoFailureOfTheRealHTTPStackNamesTheSiteOrTheAccount(t *testing.T) {
 				if account.kind == "zendesk" {
 					ticket.SysID = account.number
 				}
-				_, err = backend.SearchTickets("printer", 5, []string{account.group}, 0)
+				_, err = backend.SearchTickets(context.Background(), "printer", 5, []string{account.group}, 0)
 				hidesItsCause(t, "a search", err, failure.says)
-				_, err = backend.GetTicket(account.number)
+				_, err = backend.GetTicket(context.Background(), account.number)
 				hidesItsCause(t, "a read", err, failure.says)
-				_, err = backend.SearchKnowledge("printer", 3)
+				_, err = backend.SearchKnowledge(context.Background(), "printer", 3)
 				hidesItsCause(t, "a search of articles", err, failure.says)
-				_, err = backend.UpdateTicket(ticket, domain.Change{WorkNote: &note})
+				_, err = backend.UpdateTicket(context.Background(), ticket, domain.Change{WorkNote: &note})
 				hidesItsCause(t, "a write", err, failure.says)
-				_, err = backend.ReadBack(ticket, "marker")
+				_, err = backend.ReadBack(context.Background(), ticket, "marker")
 				hidesItsCause(t, "a read back", err, failure.says)
 			})
 		}

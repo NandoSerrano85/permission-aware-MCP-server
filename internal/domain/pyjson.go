@@ -51,7 +51,8 @@ func (o Object) Set(key string, value any) Object {
 type Format struct {
 	ASCII    bool // escape every character outside printable ASCII, as Python does by default
 	SortKeys bool
-	Indent   int // spaces per level; 0 writes compactly, with no spaces at all
+	Indent   int  // spaces per level; 0 writes on one line
+	Spaced   bool // on one line, a space after each comma and colon, as Python does by default
 }
 
 var (
@@ -115,7 +116,7 @@ func (f Format) write(out *strings.Builder, value any, depth int) {
 			f.next(out, i, depth+1)
 			f.writeString(out, field.Key)
 			out.WriteByte(':')
-			if f.Indent > 0 {
+			if f.Indent > 0 || f.Spaced {
 				out.WriteByte(' ')
 			}
 			f.write(out, field.Value, depth+1)
@@ -131,6 +132,9 @@ func (f Format) open(out *strings.Builder, bracket byte, _ int) { out.WriteByte(
 func (f Format) next(out *strings.Builder, index, depth int) {
 	if index > 0 {
 		out.WriteByte(',')
+		if f.Spaced {
+			out.WriteByte(' ')
+		}
 	}
 	if f.Indent > 0 {
 		out.WriteByte('\n')
@@ -251,19 +255,29 @@ func NumberText(n json.Number) string {
 //
 // It also reads NaN, Infinity and -Infinity, which are not JSON but which Python accepts:
 // NaN as a float64, the only one returned, and the infinities as numbers out of range.
-func Decode(data []byte) (any, error) { return decode(data, nil) }
+func Decode(data []byte) (any, error) { return decode(data, reading{}) }
 
 // DecodeWithin is Decode for data that is trusted less than its length: it gives up with
 // ErrTooMany at more than most values. A value costs memory far beyond the bytes it is
 // written in, so that a list of a million zeros is two megabytes to receive and a
 // hundred to hold. A member of an object is one value and so is each item of a list.
-func DecodeWithin(data []byte, most int) (any, error) { return decode(data, &most) }
+func DecodeWithin(data []byte, most int) (any, error) { return decode(data, reading{left: &most}) }
 
-func decode(data []byte, left *int) (any, error) {
+// decodeOnce is Decode for a file that people read as well: it refuses an object that names
+// a member twice, of which a person may see the one and a program the other.
+func decodeOnce(data []byte) (any, error) { return decode(data, reading{once: true}) }
+
+// reading is how strictly JSON is read.
+type reading struct {
+	left *int // how many more values may be read, or nil for any number
+	once bool // whether a name may be given only once
+}
+
+func decode(data []byte, how reading) (any, error) {
 	data, nan := constants(data)
 	decoder := json.NewDecoder(bytes.NewReader(data))
 	decoder.UseNumber()
-	value, err := decodeValue(decoder, 0, nan, left)
+	value, err := decodeValue(decoder, 0, nan, how)
 	if err != nil {
 		return nil, err
 	}
@@ -288,7 +302,8 @@ var (
 	ErrTooBig      = errors.New("JSON nested too deeply, or a number too long")
 	ErrLongInteger = errors.New("JSON with a whole number that is too long")
 	// ErrTooMany reports more values than DecodeWithin was told to read.
-	ErrTooMany = errors.New("JSON with too many values")
+	ErrTooMany    = errors.New("JSON with too many values")
+	errNamedTwice = errors.New("names a field twice")
 )
 
 func checkLength(number []byte) error {
@@ -302,16 +317,15 @@ func checkLength(number []byte) error {
 	return nil
 }
 
-// left is how many more values may be read, or nil for any number.
-func decodeValue(decoder *json.Decoder, depth int, nan json.Number, left *int) (any, error) {
+func decodeValue(decoder *json.Decoder, depth int, nan json.Number, how reading) (any, error) {
 	if depth > maxDepth {
 		return nil, ErrTooBig
 	}
-	if left != nil {
-		if *left <= 0 {
+	if how.left != nil {
+		if *how.left <= 0 {
 			return nil, ErrTooMany
 		}
-		*left--
+		*how.left--
 	}
 	token, err := decoder.Token()
 	if err != nil {
@@ -336,12 +350,15 @@ func decodeValue(decoder *json.Decoder, depth int, nan json.Number, left *int) (
 			if err != nil {
 				return nil, err
 			}
-			value, err := decodeValue(decoder, depth+1, nan, left)
+			value, err := decodeValue(decoder, depth+1, nan, how)
 			if err != nil {
 				return nil, err
 			}
 			name := key.(string)
 			if i, seen := at[name]; seen {
+				if how.once {
+					return nil, errNamedTwice
+				}
 				object[i].Value = value
 				continue
 			}
@@ -353,7 +370,7 @@ func decodeValue(decoder *json.Decoder, depth int, nan json.Number, left *int) (
 	case '[':
 		list := []any{}
 		for decoder.More() {
-			value, err := decodeValue(decoder, depth+1, nan, left)
+			value, err := decodeValue(decoder, depth+1, nan, how)
 			if err != nil {
 				return nil, err
 			}
