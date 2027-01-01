@@ -254,13 +254,12 @@ func logged(log *slog.Logger, w http.ResponseWriter, r *http.Request, route stri
 		inTrace = "_OTHER" // the word OpenTelemetry has for it
 	}
 	r, span := followed(r, inTrace, route)
-	defer span.Crashed()
+	defer span.Done(nil)
 	answers(answer, r)
 	span.Set(telemetry.Number("http.response.status_code", status()))
 	if status() >= http.StatusInternalServerError {
 		span.Fail(strconv.Itoa(status()))
 	}
-	span.End()
 }
 
 func (h *Handler) route(w http.ResponseWriter, r *http.Request) {

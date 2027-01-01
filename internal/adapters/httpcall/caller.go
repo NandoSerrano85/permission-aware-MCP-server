@@ -108,7 +108,7 @@ func (c *Caller) JSON(ctx context.Context, operation, method, path string, query
 func (c *Caller) once(ctx context.Context, operation, method, path string, query url.Values, body any, missingIsNil bool) (_ any, err error) {
 	_, span := telemetry.Start(ctx, c.System+" "+method+" "+operation, telemetry.Client,
 		telemetry.Text("http.request.method", method), telemetry.Text("ticketmcp.backend.operation", operation))
-	defer func() { span.Close(err) }()
+	defer span.Done(&err)
 	var content []byte
 	if body != nil {
 		content = []byte(domain.Result.Encode(body))

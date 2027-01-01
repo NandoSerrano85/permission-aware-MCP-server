@@ -138,8 +138,8 @@ func TestTheCallersTraceContinuesFromMeta(t *testing.T) {
 	if span := spans.One("tools/list"); span.Trace != inTrace || span.Parent != "b7ad6b7169203331" {
 		t.Errorf("%+v", span)
 	}
-	if found := spans.Named("server/discover"); found != nil { // whose caller does not sample it
-		t.Errorf("%+v", found)
+	if span := spans.One("server/discover"); span.Trace != inTrace { // recorded, whatever its caller does with the trace
+		t.Errorf("%+v", span)
 	}
 	if span := spans.One("prompts/list"); span.Trace == inTrace || span.Parent != "0000000000000000" {
 		t.Errorf("%+v", span)

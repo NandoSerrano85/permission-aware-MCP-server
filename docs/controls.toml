@@ -425,6 +425,11 @@ evidence = [
   "internal/adapters/trace_test.go::TestAZendeskRequestIsASpanThatNamesItsOperationOnly",
   "internal/adapters/trace_test.go::TestWhatIsSentToSlackIsInTheTraceOfWhatAskedForIt",
   "internal/telemetry/telemetry_test.go::TestAnErrorIsRecordedByItsTypeNeverItsMessage",
+  "internal/telemetry/sending_test.go::TestSpansAreSentWhereTheSettingsSay",
+  "internal/telemetry/sending_test.go::TestARedirectIsNotFollowed",
+  "internal/telemetry/sending_test.go::TestNothingTheCollectorSaysIsLogged",
+  "internal/telemetry/sending_test.go::TestWhatTracingCannotBeSetUpWithIsRefused",
+  "internal/telemetry/sending_test.go::TestACollectorThatDoesNotAnswerCostsNoCallAndDoesNotKeepTheServer",
   "tests/test_go_tracing.py::test_every_http_request_makes_the_same_spans",
   "tests/test_go_tracing.py::test_a_change_can_be_followed_from_its_preview_to_its_write",
 ]

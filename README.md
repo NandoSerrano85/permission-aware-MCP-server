@@ -708,7 +708,8 @@ You get one span for each HTTP request in remote mode (method, route and status)
 it is one span for each MCP request, named and shaped like the MCP SDK's own
 (`tools/call get_ticket`). It continues the trace a client sends in `_meta` or a
 `traceparent` header. Below that come a span for each ServiceNow request (method, table,
-status), one for each approval, and one for each call to Slack.
+status), one for each approval, and one for each call to Slack. Only `serve` is traced: an
+approval given with `ticket-mcp approve` is in the audit log and in no trace.
 
 A tool call's span carries the outcome, the risk and change id where there is one, the
 random session id, and an event for each audit entry the call wrote, with its sequence
@@ -903,11 +904,28 @@ to 20 digits or a UUID, and a `tracestate` not at all. What differs:
 - A subscription that the client cancels, or that ends with the session, is not marked
   failed.
 - Calls to the issue tracker (`TICKET_MCP_BACKEND=tracker`) have no span of their own.
-- An address in `OTEL_EXPORTER_OTLP_ENDPOINT` or `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` that is
-  not `http` or `https`, or that holds a user name or a query, stops the server at startup.
-  Credentials for a collector go in `OTEL_EXPORTER_OTLP_HEADERS`.
+- Every request is recorded unless `OTEL_TRACES_SAMPLER` says otherwise. A caller's
+  `traceparent` can say that the caller does not record the trace. That is followed only
+  with one of the `parentbased_` samplers.
+- A `traceparent` that is not in the standard's form is ignored: unknown flags, a space
+  after it, or the header sent twice.
+- With several tenants, a request for none of them and one for a tenant's metadata have
+  spans too. Neither names the path unless it is the server's own.
+- A setting of the exporter that cannot be used stops the server at startup, with an error
+  that names the variable and not its value: an address that is not `http` or `https` or
+  that holds a user name or a query, headers that are not `name=value`, a certificate or key
+  that cannot be read, a compression other than `gzip` or `none`, an unknown sampler, and
+  a number out of range in an `OTEL_BSP_*` variable. Credentials for a collector go in
+  `OTEL_EXPORTER_OTLP_HEADERS`.
+- `OTEL_EXPORTER_OTLP_TIMEOUT` is in milliseconds, as the standard has it. The Python
+  exporter takes it as seconds.
+- A redirect from the collector is not followed: the spans are lost and the log says why.
+  No line in the log holds the collector's address or anything it answered.
+- Spans that are dropped, because more end than can be sent, are counted in the log.
 - With `OTEL_SDK_DISABLED=true` tracing stays off, and the log says so.
-- When the server stops it sends the spans it still has, for up to 5 seconds.
+- When the server stops it sends the spans it still has, for up to 5 seconds. Over stdio
+  that is when its standard input closes: a signal ends it at once, and the spans of the
+  last few seconds are lost.
 - `console` writes one line of JSON for each span.
 
 Its approval page serves the Python server's own five files, byte for byte, and answers

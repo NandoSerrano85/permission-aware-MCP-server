@@ -12,6 +12,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/NandoSerrano85/permission-aware-MCP-server/internal/adapters/httpcall"
 	"github.com/NandoSerrano85/permission-aware-MCP-server/internal/adapters/jira"
 	"github.com/NandoSerrano85/permission-aware-MCP-server/internal/adapters/servicenow"
 	"github.com/NandoSerrano85/permission-aware-MCP-server/internal/adapters/slack"
@@ -110,6 +111,35 @@ func TestAServiceNowRequestIsASpanThatNamesItsTableOnly(t *testing.T) {
 		"ServiceNow GET incident RateLimitedError 429", "ServiceNow GET incident BackendError 500",
 		"ServiceNow GET incident BackendError 200", "ServiceNow GET incident BackendError")
 	spans.Hold(canary, word, "svc_user", "service-now", "INC0010001", "a1a1")
+}
+
+func TestARequestThatPanicsIsMarked(t *testing.T) {
+	spans := tracetest.Record(t)
+	broken := transport(func(*http.Request) (*http.Response, error) { panic(canary) })
+	backend, err := servicenow.New("https://dev00000.service-now.com", "svc_user", word, servicenow.Options{Transport: broken})
+	if err != nil {
+		t.Fatal(err)
+	}
+	caller := &httpcall.Caller{System: "Example", Base: "https://site.example", Client: httpcall.NewClient(broken), Sign: httpcall.Bearer(word)}
+	for name, call := range map[string]func(){
+		"ServiceNow GET incident": func() { _, _ = backend.GetTicket(context.Background(), "INC0010001") },
+		"Example GET ticket": func() {
+			_, _ = caller.JSON(context.Background(), "ticket", "GET", "/", nil, nil, false)
+		},
+	} {
+		func() {
+			defer func() {
+				if got := recover(); got != canary {
+					t.Errorf("%s: the panic went on as %v", name, got)
+				}
+			}()
+			call()
+		}()
+		if span := spans.One(name); !span.Failed || !strings.HasPrefix(span.Says, "error.type=panic ") {
+			t.Errorf("%+v", span)
+		}
+	}
+	spans.Hold(canary)
 }
 
 func ptr(s string) *string { return &s }

@@ -218,7 +218,7 @@ func RecordApproval(ctx context.Context, state ports.StateStore, changeID, appro
 func recordApproval(ctx context.Context, state ports.StateStore, changeID, approver string, limits domain.Limits,
 	clock Clock, shown *domain.PendingChange, channel, token string) (_ Progress, err error) {
 	ctx, span := telemetry.Start(ctx, "ticketmcp approve", telemetry.Internal)
-	defer func() { span.Close(err) }()
+	defer span.Done(&err)
 	var none Progress
 	pending, err := state.Pending(changeID)
 	if err != nil {

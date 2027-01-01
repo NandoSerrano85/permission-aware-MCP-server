@@ -73,23 +73,19 @@ func (s Span) Fail(errorType string) {
 // End ends the span.
 func (s Span) End() { s.span.End() }
 
-// Close ends the span of a function that is returning err: failed, with the kind of error,
-// if there is one.
-func (s Span) Close(err error) {
-	if err != nil {
-		s.Fail(Kind(err))
-	}
-	s.End()
-}
-
-// Crashed ends the span of a function that is panicking, and lets it go on. It does nothing
-// when there is no panic. It must be deferred.
-func (s Span) Crashed() {
+// Done ends the span of a function that is returning, and marks it failed with the kind of
+// error if *err is one. A function that is panicking goes on doing so, and its span is
+// marked too. err may be nil. Done must itself be what is deferred.
+func (s Span) Done(err *error) {
 	if crash := recover(); crash != nil {
 		s.Fail("panic")
 		s.End()
 		panic(crash)
 	}
+	if err != nil && *err != nil {
+		s.Fail(Kind(*err))
+	}
+	s.End()
 }
 
 // Kind is the name of an error's type, which holds nothing anybody wrote.

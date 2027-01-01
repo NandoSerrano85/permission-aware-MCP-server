@@ -21,7 +21,9 @@ change what tools return.
   have the same names, attributes and events, and hold no argument, ticket text, note,
   token, user name or error message: `tests/test_go_tracing.py` compares what both servers
   send for the same requests, and Go tests put marker text everywhere a caller, a ticket or
-  an operator can write. The README lists what differs.
+  an operator can write. It follows no redirect from the collector, logs nothing that the
+  collector says, and does not start with an exporter setting it cannot use. The README
+  lists what differs.
 
 - Go server: `ticket-mcp audit keygen`, `checkpoint` and `export` (JSON lines or OCSF), and
   `audit verify` with `--log`, `--checkpoint` and `--public-key`, with the Python server's

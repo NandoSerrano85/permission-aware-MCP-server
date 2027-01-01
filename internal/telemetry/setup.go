@@ -4,13 +4,13 @@ import (
 	"context"
 	"io"
 	"log/slog"
-	"net/url"
 	"strings"
+	"sync"
 	"time"
 
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
-	"go.opentelemetry.io/otel/exporters/otlp/otlptrace/otlptracehttp"
+	"go.opentelemetry.io/otel/exporters/otlp/otlptrace"
 	"go.opentelemetry.io/otel/exporters/stdout/stdouttrace"
 	"go.opentelemetry.io/otel/sdk/resource"
 	sdk "go.opentelemetry.io/otel/sdk/trace"
@@ -20,12 +20,6 @@ import (
 
 // Setting is the variable that turns tracing on.
 const Setting = "TICKET_MCP_TRACING"
-
-const (
-	endpointVariable = "OTEL_EXPORTER_OTLP_ENDPOINT"
-	tracesVariable   = "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT"
-	defaultEndpoint  = "http://localhost:4318"
-)
 
 // How long the last spans may take to be sent once the server has stopped serving. A
 // collector that does not answer must not keep it from ending. Only a test changes it.
@@ -39,8 +33,6 @@ func (e ConfigError) Error() string { return string(e) }
 // SetUp turns tracing on as TICKET_MCP_TRACING says. What it returns sends the spans that
 // are left and turns tracing off again: it is for when the server stops. console is where
 // spans go in console mode, which over stdio must not be standard output.
-//
-// The exporter reads the other standard OTEL_* variables itself, from the environment.
 func SetUp(getenv func(string) string, console io.Writer, log *slog.Logger) (stop func(), err error) {
 	mode := domain.Lower(domain.Strip(getenv(Setting)))
 	if mode == "" || mode == "off" {
@@ -53,64 +45,65 @@ func SetUp(getenv func(string) string, console io.Writer, log *slog.Logger) (sto
 		log.Warn("tracing stays off: OTEL_SDK_DISABLED is true", "mode", mode)
 		return func() {}, nil
 	}
+	get := settings(getenv)
+	sampler, err := get.sampler()
+	if err != nil {
+		return nil, err
+	}
+	batch, err := get.batches()
+	if err != nil {
+		return nil, err
+	}
+	ending := func() {}
 	var exporter sdk.SpanExporter
 	if mode == "otlp" {
-		address, problem := endpoint(getenv)
+		to, problem := get.collector()
 		if problem != nil {
 			return nil, problem
 		}
-		exporter, err = otlptracehttp.New(context.Background(), otlptracehttp.WithEndpointURL(address))
+		if name, asked := get.either("OTEL_EXPORTER_OTLP_TRACES_PROTOCOL", "OTEL_EXPORTER_OTLP_PROTOCOL"); asked != "" && asked != "http/protobuf" {
+			log.Warn("spans are sent as http/protobuf, whatever "+name+" says", "asked", domain.Truncate(asked, 40))
+		}
+		ending = to.ended
+		exporter, err = otlptrace.New(context.Background(), to)
 	} else {
 		exporter, err = stdouttrace.New(stdouttrace.WithWriter(console))
 	}
 	if err != nil {
-		return nil, ConfigError("tracing cannot be set up: " + err.Error())
+		return nil, ConfigError("tracing cannot be set up: " + Kind(err))
 	}
 	name := getenv("OTEL_SERVICE_NAME")
 	if name == "" {
 		name = "ticket-mcp"
 	}
-	// The host, the user and the command line are left out: the library would add them.
-	described, err := resource.New(context.Background(), resource.WithFromEnv(), resource.WithTelemetrySDK(),
+	// The host, the user and the command line are left out. The library adds what
+	// OTEL_RESOURCE_ATTRIBUTES names, which the operator chose to send.
+	described, err := resource.New(context.Background(), resource.WithTelemetrySDK(),
 		resource.WithAttributes(attribute.String("service.name", name),
 			attribute.String("service.version", domain.Version)))
 	if err != nil {
-		log.Warn("part of OTEL_RESOURCE_ATTRIBUTES cannot be read", "error", err)
+		return nil, ConfigError("tracing cannot be set up: " + Kind(err))
 	}
-	// What goes wrong with sending is logged, and costs no call: spans wait in a queue of
-	// limited length, and those that do not fit are dropped.
-	otel.SetErrorHandler(otel.ErrorHandlerFunc(func(err error) { log.Warn("tracing", "error", err) }))
-	provider := sdk.NewTracerProvider(sdk.WithBatcher(exporter), sdk.WithResource(described))
+	count := &tally{log: log, room: int64(batch.room)}
+	// What the library itself finds wrong, such as part of OTEL_RESOURCE_ATTRIBUTES.
+	otel.SetErrorHandler(otel.ErrorHandlerFunc(func(err error) { count.warn("tracing", "error", err) }))
+	provider := sdk.NewTracerProvider(sdk.WithResource(described), sdk.WithSampler(sampler),
+		sdk.WithSpanProcessor(entrance{sdk.NewBatchSpanProcessor(exit{exporter, count},
+			sdk.WithBatchTimeout(batch.every), sdk.WithExportTimeout(batch.within),
+			sdk.WithMaxQueueSize(batch.room), sdk.WithMaxExportBatchSize(batch.most)), count}))
 	before := otel.GetTracerProvider()
 	otel.SetTracerProvider(provider)
 	log.Info("tracing on", "mode", mode)
-	return func() {
+	return sync.OnceFunc(func() {
 		otel.SetTracerProvider(before)
+		ending()
 		limit, cancel := context.WithTimeout(context.Background(), flushWithin)
 		defer cancel()
-		if err := provider.Shutdown(limit); err != nil {
-			log.Warn("the last spans were not sent", "error", err)
+		err := provider.Shutdown(limit)
+		count.lost()
+		if left := count.waiting.Load() + count.sending.Load(); err != nil || left > 0 {
+			count.warn("the last spans were not sent", "spans", left)
 		}
-	}, nil
-}
-
-// endpoint is where spans are sent: the address for traces as it is, or the one for every
-// signal with the path for traces after it. The library sends to its default address when it
-// cannot read one, and drops a user name in one without a word, so both are refused here.
-func endpoint(getenv func(string) string) (string, error) {
-	name, path := tracesVariable, ""
-	given := strings.TrimSpace(getenv(name))
-	if given == "" {
-		name, path = endpointVariable, "/v1/traces"
-		if given = strings.TrimSpace(getenv(name)); given == "" {
-			given = defaultEndpoint
-		}
-	}
-	address, err := url.Parse(given)
-	if err != nil || (address.Scheme != "http" && address.Scheme != "https") || address.Host == "" ||
-		address.User != nil || address.RawQuery != "" || address.Fragment != "" {
-		return "", ConfigError(name + " must be an http or https address, with no user name and no query; " +
-			"credentials go in OTEL_EXPORTER_OTLP_HEADERS")
-	}
-	return strings.TrimSuffix(given, "/") + path, nil
+		count.over.Store(true)
+	}), nil
 }

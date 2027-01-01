@@ -199,3 +199,21 @@ func TestACallIsCarriedThroughWhateverBecomesOfWhoeverMadeIt(t *testing.T) {
 		t.Error("the call to the ticketing system would end with the client's request")
 	}
 }
+
+// broken is a state store whose every method panics.
+type broken struct{ ports.StateStore }
+
+func TestAnApprovalThatPanicsIsMarked(t *testing.T) {
+	spans := tracetest.Record(t)
+	func() {
+		defer func() {
+			if recover() == nil {
+				t.Error("the panic did not go on")
+			}
+		}()
+		_, _ = service.RecordApproval(context.Background(), broken{}, "chg_x", "carol", domain.Limits{}, func() float64 { return 1 }, nil, "cli")
+	}()
+	if span := spans.One("ticketmcp approve"); !span.Failed || span.Says != "error.type=panic" {
+		t.Errorf("%+v", span)
+	}
+}

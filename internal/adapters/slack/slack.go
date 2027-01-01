@@ -262,7 +262,7 @@ func begin(ctx context.Context, name string) telemetry.Span {
 // Post posts a message to a channel. Its error is an Error.
 func (c *Client) Post(ctx context.Context, channel string, message domain.Object) error {
 	span := begin(ctx, "Slack chat.postMessage")
-	defer span.End()
+	defer span.Done(nil)
 	body := append(domain.Object{{Key: "channel", Value: channel}, {Key: "unfurl_links", Value: false}}, message...)
 	status, answer, err := c.send(apiURL, body, c.token, "could not post to Slack")
 	if err != nil {
@@ -330,7 +330,7 @@ func (c *Client) Respond(ctx context.Context, responseURL string, message domain
 		return Error("the response URL is not Slack's")
 	}
 	span := begin(ctx, "Slack response_url")
-	defer span.End()
+	defer span.Done(nil)
 	status, _, err := c.send(address, message, "", "could not answer in Slack")
 	if err != nil {
 		span.Fail(spanError)

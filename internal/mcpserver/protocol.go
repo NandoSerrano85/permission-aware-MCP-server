@@ -13,7 +13,6 @@ package mcpserver
 import (
 	"context"
 	"encoding/json"
-	"fmt"
 	"io"
 	"slices"
 	"strings"
@@ -156,10 +155,7 @@ func (c *conversation) serve(m *message, params domain.Object) {
 
 // refuse answers a request with a protocol error, and ends its span with the error's code.
 func (c *conversation) refuse(id any, refused domain.Object, span telemetry.Span) {
-	code, _ := refused.Get("code")
-	text := fmt.Sprint(code)
-	span.Set(telemetry.Text("rpc.response.status_code", text))
-	span.Fail(text)
+	markRefused(span, refused)
 	span.End()
 	c.send(failure(id, refused))
 }

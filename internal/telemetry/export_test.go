@@ -11,3 +11,10 @@ func FlushWithin(t *testing.T, limit time.Duration) {
 	flushWithin = limit
 	t.Cleanup(func() { flushWithin = before })
 }
+
+// WaitFirst shortens the first wait before a batch is sent again, for one test.
+func WaitFirst(t *testing.T, wait time.Duration) {
+	before := waitFirst
+	waitFirst = wait
+	t.Cleanup(func() { waitFirst = before })
+}

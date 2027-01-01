@@ -11,7 +11,6 @@ import (
 	"errors"
 	"net/http"
 	"slices"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -152,7 +151,7 @@ func (s *Server) exchange(w http.ResponseWriter, r *http.Request, m *message, mo
 		c.turnAway(m, params, refused)
 	case m.method == "subscriptions/listen" && c.admit(m, params) == nil:
 		_, span := c.trace(m, params)
-		defer span.End()
+		defer span.Done(nil)
 		s.stream(w, r, span, m.id, params, shared)
 		return
 	default:
@@ -377,8 +376,9 @@ func plain(value string) (text string, ok bool) {
 // the acknowledgement, and then signs of life until the client or the server goes.
 func (s *Server) stream(w http.ResponseWriter, r *http.Request, span telemetry.Span, id any, params domain.Object, shared *Posts) {
 	if !shared.open() {
-		span.Fail(strconv.Itoa(codeInternal))
-		respond(w, http.StatusOK, failure(id, fault(codeInternal, "Subscription limit reached")))
+		refused := fault(codeInternal, "Subscription limit reached")
+		markRefused(span, refused)
+		respond(w, http.StatusOK, failure(id, refused))
 		return
 	}
 	defer shared.closed()

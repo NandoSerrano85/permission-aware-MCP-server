@@ -6,8 +6,9 @@ attributes, events and status, and which is under which. Nothing the caller, the
 the operator wrote may be in what was sent. Runs when ``TICKET_MCP_TEST_GO_SERVER`` names
 the Go test build, as ``make go-check`` does.
 
-One thing differs on purpose. When a request ends with a JSON-RPC error the Go server gives
+Two things differ on purpose. When a request ends with a JSON-RPC error the Go server gives
 its code as ``error.type``, and the Python server the name of the exception it was raised as.
+And the Go server records a request whose ``traceparent`` says that its caller does not.
 What the Go server records of names and ids that are the caller's own is tested in
 ``internal/mcpserver/trace_test.go``.
 """
@@ -105,10 +106,18 @@ def values(attributes: Any) -> dict[str, Any]:
 
 
 LANGUAGES = ("go", "python")
+OF_ITSELF = {
+    "service.name",
+    "service.version",
+    "telemetry.sdk.language",
+    "telemetry.sdk.name",
+    "telemetry.sdk.version",
+}
 CANARY = "CANARY7731"
 CALL = {"name": "get_ticket", "arguments": {"number": "INC0010001"}}
 SPAN_ID = "00f067aa0ba902b7"
 LAST = 0xF1A1
+OWN, UNSAMPLED = 0xFACE, 0xFADE  # traces that callers name in _meta
 
 
 def tracing(language: str, collector: Collector) -> dict[str, str]:
@@ -229,7 +238,7 @@ def http_cases() -> dict[str, Post]:
         cases[f"{version}: not JSON"] = post("{" + CANARY)
         for flags in ("01", "00"):
             meta = {
-                "traceparent": traceparent(0xFACE, flags),
+                "traceparent": traceparent(OWN if flags == "01" else UNSAMPLED, flags),
                 "tracestate": CANARY,
                 "baggage": CANARY,
             }
@@ -294,11 +303,16 @@ def test_every_http_request_makes_the_same_spans(
             for number, name in enumerate(cases, 1)
         }
         got[language]["the callers' own trace"] = told(
-            [s for s in spans if int(s["trace"], 16) == 0xFACE]
+            [s for s in spans if int(s["trace"], 16) == OWN]
         )
-        assert sum(map(len, got[language].values())) == len(spans)
+        unsampled = [s for s in spans if int(s["trace"], 16) == UNSAMPLED]
+        assert sum(map(len, got[language].values())) + len(unsampled) == len(spans)
+        # Whether its caller records the trace is the caller's affair: see README.md.
+        assert len(unsampled) == (2 if language == "go" else 0)
         assert {s["scope"][0] for s in spans} == {"ticketmcp"}
         assert {s["resource"]["service.name"] for s in spans} == {"ticket-mcp"}
+        if language == "go":  # of itself it says this and no more: no host, user or command line
+            assert {name for s in spans for name in s["resource"]} == OF_ITSELF
         assert CANARY.encode() not in b"".join(body for _, _, body in collector.requests)
         assert {path for path, _, _ in collector.requests} == {"/v1/traces"}
     for name in got["go"]:
@@ -311,7 +325,7 @@ def test_every_http_request_makes_the_same_spans(
     assert (tool[0], tool[-1]) == ("tools/call get_ticket", "POST /mcp")
     assert tool[2]["ticketmcp.outcome"] == "allowed"
     assert [name for name, _ in tool[3]] == ["ticketmcp.audit"]
-    assert len(got["go"]["the callers' own trace"]) == 2  # and none for the unsampled
+    assert len(got["go"]["the callers' own trace"]) == 2
 
 
 # Lines of a session of an older client, and of one of 2026-07-28.

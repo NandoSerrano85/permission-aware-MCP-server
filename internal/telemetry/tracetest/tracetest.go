@@ -34,7 +34,7 @@ func Record(t testing.TB) *Spans {
 	t.Helper()
 	exporter := kept.NewInMemoryExporter()
 	before := otel.GetTracerProvider()
-	otel.SetTracerProvider(sdk.NewTracerProvider(sdk.WithSyncer(exporter), sdk.WithSampler(sdk.ParentBased(sdk.AlwaysSample()))))
+	otel.SetTracerProvider(sdk.NewTracerProvider(sdk.WithSyncer(exporter), sdk.WithSampler(sdk.AlwaysSample())))
 	t.Cleanup(func() { otel.SetTracerProvider(before) })
 	return &Spans{t, exporter}
 }

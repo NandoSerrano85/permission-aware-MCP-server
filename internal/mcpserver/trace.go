@@ -7,6 +7,7 @@ package mcpserver
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"regexp"
 
 	"github.com/NandoSerrano85/permission-aware-MCP-server/internal/domain"
@@ -25,6 +26,14 @@ var notifications = map[string]bool{
 // An id is recorded when it is a number of a usual length or a UUID, which is what clients
 // send. Any other could be a sentence.
 var plainID = regexp.MustCompile(`^(-?[0-9]{1,20}|[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12})$`)
+
+// markRefused marks a request's span failed, with the code of the error it is answered with.
+func markRefused(span telemetry.Span, refused domain.Object) {
+	code, _ := refused.Get("code")
+	text := fmt.Sprint(code)
+	span.Set(telemetry.Text("rpc.response.status_code", text))
+	span.Fail(text)
+}
 
 // trace begins the span of a message: under the span its _meta names, or else under the one
 // the conversation is in.

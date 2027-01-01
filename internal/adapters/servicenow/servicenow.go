@@ -124,7 +124,7 @@ func (b *Backend) call(ctx context.Context, method, path string, query url.Value
 	table, _, _ := strings.Cut(strings.TrimPrefix(path, "/api/now/table/"), "/")
 	_, span := telemetry.Start(ctx, "ServiceNow "+method+" "+table, telemetry.Client,
 		telemetry.Text("http.request.method", method), telemetry.Text("ticketmcp.servicenow.table", table))
-	defer func() { span.Close(err) }()
+	defer span.Done(&err)
 	send := func(refused string) (httpcall.Answer, string, error) {
 		var content *strings.Reader
 		if body != nil {
