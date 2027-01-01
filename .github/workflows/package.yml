@@ -1,0 +1,160 @@
+# Builds what a release is made of, and uses it the way the people who download it will, on
+# each system. CI calls this for every pull request and a release calls it for its tag, so a
+# release does nothing for the first time. It publishes nothing.
+name: package
+
+on:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  linux:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          # A release is made from sources alone, and of nothing that an earlier run left.
+          cache: ${{ !startsWith(github.ref, 'refs/tags/') }}
+      - run: make release
+      - run: python3 scripts/smoke_release.py build/dist --commit "$(git rev-parse HEAD)"
+      - run: docker build --tag ticket-mcp:smoke --file Dockerfile build/image
+      - run: python3 scripts/smoke_release.py --image ticket-mcp:smoke --commit "$(git rev-parse HEAD)"
+      # As one file, which keeps the empty folder and the mode of the programs.
+      - run: tar -cf build/image.tar -C build/image .
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dist
+          path: build/dist/
+          if-no-files-found: error
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: image
+          path: build/image.tar
+          if-no-files-found: error
+
+  # An app reads the manifest more strictly than smoke_release.py does. The program that does
+  # so here is made of some fifty packages from npm, so it runs on a machine whose files go
+  # nowhere.
+  bundles:
+    needs: linux
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: dist
+          path: build/downloaded/
+      - run: npm ci --ignore-scripts --prefix internal/release/tools/mcpb
+      - name: Check the manifest of each bundle as an app does
+        run: |
+          for system in macos windows; do
+            mkdir -p "build/$system"
+            unzip -q build/downloaded/*_"$system".mcpb manifest.json -d "build/$system"
+            internal/release/tools/mcpb/node_modules/.bin/mcpb validate "build/$system/manifest.json"
+          done
+
+  # The processors that the other jobs do not have.
+  others:
+    needs: linux
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { runner: ubuntu-24.04-arm, processor: arm64 }
+          - { runner: macos-15-intel, processor: amd64 }
+          - { runner: windows-11-arm, processor: arm64 }
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: dist
+          path: build/downloaded/
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.13"
+      - run: python scripts/smoke_release.py build/downloaded --processor ${{ matrix.processor }} --commit "$(git rev-parse HEAD)"
+      - if: matrix.runner == 'ubuntu-24.04-arm'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: image
+          path: build/downloaded-image/
+      - if: matrix.runner == 'ubuntu-24.04-arm'
+        run: |
+          mkdir build/image
+          tar -xf build/downloaded-image/image.tar -C build/image
+          docker build --tag ticket-mcp:smoke --file Dockerfile build/image
+          python scripts/smoke_release.py --image ticket-mcp:smoke --commit "$(git rev-parse HEAD)"
+
+  # Another machine, with another system and processor, gets the same files from this commit.
+  macos:
+    needs: linux
+    runs-on: macos-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          # A release is made from sources alone, and of nothing that an earlier run left.
+          cache: ${{ !startsWith(github.ref, 'refs/tags/') }}
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: dist
+          path: build/downloaded/ # which git ignores, so that the tree stays as it was committed
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: image
+          path: build/downloaded-image/
+      - run: python3 scripts/smoke_release.py build/downloaded --commit "$(git rev-parse HEAD)"
+      # Neither this machine's settings nor the tags of its clone may change a file.
+      - run: |
+          go env -w GOFLAGS=-tags=testserver GOAMD64=v3
+          git tag v0.0.1
+      - run: make release
+        env:
+          GOARM64: v9.0
+          GOFIPS140: latest
+      - run: diff build/downloaded/SHA256SUMS build/dist/SHA256SUMS
+      - name: The image is made of the same files too
+        run: |
+          mkdir build/unpacked
+          tar -xf build/downloaded-image/image.tar -C build/unpacked
+          diff -r build/unpacked build/image
+      - run: go env -u GOFLAGS GOAMD64
+      - run: go test ./...
+
+  windows:
+    needs: linux
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          # A release is made from sources alone, and of nothing that an earlier run left.
+          cache: ${{ !startsWith(github.ref, 'refs/tags/') }}
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: dist
+          path: build/downloaded/
+      - run: python scripts/smoke_release.py build/downloaded --commit "$(git rev-parse HEAD)"
+      # What `make release` does. Git for Windows is set to change line ends, and may not.
+      - shell: bash
+        run: |
+          go run ./internal/release --out build/dist --image build/image
+          diff build/downloaded/SHA256SUMS build/dist/SHA256SUMS
+      # Not the commands' own tests, nor those of signed checkpoints, which use pipes,
+      # signals and file permissions.
+      - if: ${{ !cancelled() }}
+        run: >-
+          go test ./internal/domain ./internal/service ./internal/mcpserver ./internal/outbound ./internal/adapters/...
+          ./internal/remote ./internal/approvalapi ./internal/push ./internal/telemetry ./internal/samples ./internal/checkpoints

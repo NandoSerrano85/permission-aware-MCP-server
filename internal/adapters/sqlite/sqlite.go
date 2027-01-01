@@ -16,6 +16,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"strings"
 	"sync"
 	"time"
@@ -99,8 +100,23 @@ func absolute(path string) (string, error) {
 	if filepath.IsAbs(path) {
 		return path, nil
 	}
+	if runtime.GOOS == "windows" {
+		// Where a path can also begin at the top of a drive that it does not name, or in a
+		// folder of one that it does. Only the system knows what it means.
+		return filepath.Abs(path)
+	}
 	directory, err := os.Getwd()
 	return directory + string(filepath.Separator) + path, err
+}
+
+// address is an absolute path as a URI, so that no character in it is read as an option. A
+// path on Windows begins with its drive, which would be read as the name of a machine if no
+// slash came before it.
+func address(path string) string {
+	if !strings.HasPrefix(path, "/") {
+		path = "/" + path
+	}
+	return (&url.URL{Scheme: "file", Path: path}).String()
 }
 
 // Seen is what a look at a file found.
@@ -128,7 +144,7 @@ func Peek(path, key string) (seen Seen, err error) {
 			alone = ""
 		}
 	}
-	uri := (&url.URL{Scheme: "file", Path: path}).String() + "?mode=ro&_pragma=busy_timeout(10000)" + alone
+	uri := address(filepath.ToSlash(path)) + "?mode=ro&_pragma=busy_timeout(10000)" + alone
 	db, err := sql.Open("sqlite", uri)
 	if err != nil {
 		return seen, err
@@ -221,9 +237,9 @@ func open(path string, prepare func(*State) error) (*State, error) {
 	case !errors.Is(err, fs.ErrExist):
 		return nil, err
 	}
-	// A URI, so that no character in the path is read as an option. Write-ahead logging
-	// with synchronous=FULL keeps every commit durable and lets readers not wait.
-	uri := (&url.URL{Scheme: "file", Path: path}).String() +
+	// Write-ahead logging with synchronous=FULL keeps every commit durable and lets readers
+	// not wait.
+	uri := address(filepath.ToSlash(path)) +
 		"?_pragma=busy_timeout(10000)&_pragma=synchronous(FULL)"
 	db, err := sql.Open("sqlite", uri)
 	if err != nil {

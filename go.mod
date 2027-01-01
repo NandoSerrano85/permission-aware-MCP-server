@@ -1,9 +1,9 @@
 module github.com/NandoSerrano85/permission-aware-MCP-server
 
-go 1.27.3
-
-// Releases and CI build with this, which fixes standard-library flaws in 1.27.3.
-toolchain go1.27.5
+// CI and releases build with this version, and nothing older may: 1.27.3 has known flaws in its
+// standard library that this server's code reaches. A toolchain line would not do, because
+// "go install ...@version" does not follow it.
+go 1.27.5
 
 require (
 	github.com/BurntSushi/toml v1.6.0

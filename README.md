@@ -1,7 +1,5 @@
 # permission-aware MCP server
 
-<!-- mcp-name: io.github.NandoSerrano85/ticketmcp -->
-
 An MCP server that lets an AI agent read support tickets and propose changes to them, built around one question: **what can the agent still do if it has been talked into misbehaving?**
 
 It exposes four tools over a ticketing system (ServiceNow, Jira Service Management, Zendesk, or a built-in synthetic backend). Reads are filtered by a per-user allowlist. A write needs a human's approval, given in a channel the model cannot reach. Every call is recorded in a tamper-evident audit log.
@@ -89,13 +87,39 @@ sequenceDiagram
 
 ## How to run
 
-Requires Python 3.11 or newer and `make`. No account and no network for the first two commands.
+It is one program, which needs nothing else installed: no account and no network for the
+sample tickets. From a checkout, with Go 1.27 or newer:
 
 ```bash
-git clone <this repository> && cd permission-aware-MCP-server
 make demo      # one scripted session on synthetic tickets, with its audit log
-make check     # lint, type-check, tests with coverage
+make go-build  # the server, as build/ticket-mcp
 ```
+
+Once a version is released, there are four ways to get it without a checkout:
+
+| | |
+|---|---|
+| A download | An archive for macOS, Linux or Windows, on Intel or ARM, from the [releases](https://github.com/NandoSerrano85/permission-aware-MCP-server/releases) |
+| Go | `go install github.com/NandoSerrano85/permission-aware-MCP-server/cmd/ticket-mcp@latest` |
+| A container | `ghcr.io/nandoserrano85/ticket-mcp`, for Intel and ARM. The MCP Registry lists this one (`server.json`) |
+| A desktop app that takes MCP bundles | The `.mcpb` file for macOS or Windows, from the same page |
+
+`SHA256SUMS` covers every file on the page. To check that a file was built by this
+repository's release workflow and not by someone else, use the GitHub CLI, for a file or for
+the image:
+
+```bash
+release=NandoSerrano85/permission-aware-MCP-server/.github/workflows/release.yml
+gh attestation verify <file> --repo NandoSerrano85/permission-aware-MCP-server --signer-workflow "$release"
+gh attestation verify oci://ghcr.io/nandoserrano85/ticket-mcp:<version> --repo NandoSerrano85/permission-aware-MCP-server --signer-workflow "$release"
+```
+
+`ticket-mcp version` says which commit a program was made from, or which version `go install`
+fetched. In that commit, `make release` makes the same files again on macOS, Linux and
+Windows. On Windows without `make`, run `go run ./internal/release --out build/dist`. The
+programs are not signed with an Apple or Microsoft certificate, so macOS and Windows may
+warn about a copy downloaded with a browser, or refuse it. `go install` builds it on your
+own machine instead.
 
 Connect it to an MCP client (synthetic tickets, user `alice`):
 
@@ -103,28 +127,67 @@ Connect it to an MCP client (synthetic tickets, user `alice`):
 {
   "mcpServers": {
     "ticket-mcp": {
-      "command": "/absolute/path/to/.venv/bin/ticket-mcp",
+      "command": "/absolute/path/to/ticket-mcp",
       "args": ["serve"],
-      "cwd": "/absolute/path/to/permission-aware-MCP-server",
       "env": { "TICKET_MCP_USER": "alice" }
     }
   }
 }
 ```
 
-Without a checkout, once a release is on PyPI: `uvx ticketmcp serve`, with the same
-`env`. An installed copy runs on the sample tickets and users until you point
-`TICKET_MCP_SCOPES` at your own scope file, and keeps its state in `~/.ticketmcp/`. The
-server is also described for the MCP Registry (`server.json`) and as a desktop bundle
-(`manifest.json`).
+It runs on the sample tickets and users until you point `TICKET_MCP_SCOPES` at your own
+scope file (a download has one to start from, `scopes.example.toml`). Its state is kept in
+`~/.ticketmcp/`, or in the checkout when it is started from one.
 
-When the agent previews a change, approve it in your own terminal, in the repository folder:
+When the agent previews a change, approve it in your own terminal:
 
 ```bash
-.venv/bin/ticket-mcp approve chg_...     # shows the change, asks, prints a one-time token
-.venv/bin/ticket-mcp audit show          # who did what
-.venv/bin/ticket-mcp audit verify        # is the log intact? also prints its head
+ticket-mcp approve chg_...     # shows the change, asks, prints a one-time token
+ticket-mcp audit show          # who did what
+ticket-mcp audit verify        # is the log intact? also prints its head
 ```
+
+Both must use the same state. If the client starts the server in a checkout, run these there
+too, or set `TICKET_MCP_STATE` for both.
+
+**With the desktop bundle**, the server is inside the app, where a terminal does not find it.
+So whoever approves needs the download for their system too. Both keep their state in
+`~/.ticketmcp/`. If you chose a scope file in the app, set `TICKET_MCP_SCOPES` to it in the
+terminal, since it says how long a token lasts and who may approve.
+
+**In a container**, the state is in the volume at `/state`. Without a named one, the audit
+log goes with the container, and nothing can be approved. Approve from a second container
+with the same volume:
+
+```bash
+docker run --rm -i --mount type=volume,source=ticket-mcp,target=/state \
+  -e TICKET_MCP_USER=alice ghcr.io/nandoserrano85/ticket-mcp:<version>
+docker run --rm -it --mount type=volume,source=ticket-mcp,target=/state \
+  -e LOGNAME="$(id -un)" ghcr.io/nandoserrano85/ticket-mcp:<version> approve chg_...
+```
+
+Everybody in a container has the same account, so `LOGNAME` is what the audit log and the
+rule of separate approvers go by. `approve`, `mode` and `auto-approve` are refused without it.
+Nothing checks that name: whoever can start the container can give any. The same goes for a
+terminal outside a container, where `LOGNAME` comes before the account's own name. Where
+separate people have to approve, use remote mode, whose approvers sign in.
+With a scope file of your own, give these to both commands:
+
+```bash
+  --mount type=bind,source=/full/path/to/scopes.toml,target=/scopes.toml,readonly \
+  -e TICKET_MCP_SCOPES=/scopes.toml
+```
+
+The image's user, 65532, must be able to read that file.
+
+**On Windows**, each release is used for a sample session, a preview, an approval and a
+commit before it is published, and its log is checked. The tests of the server's parts run
+there too, but for signed checkpoints. Those and the tests of its commands run on Linux and
+macOS only.
+Keep the state file where only you can read it: the server sets its permissions on the other
+systems, and cannot on Windows. For the same reason it neither makes a signing key for
+checkpoints there nor uses one. A key file named by `SERVICENOW_JWT_KEY_FILE` it does use,
+without the check for other readers that it makes elsewhere: see to that yourself.
 
 Against your own ServiceNow developer instance:
 
@@ -135,6 +198,9 @@ export SERVICENOW_USER=...
 export SERVICENOW_PASSWORD=...
 make live-check                      # read-only; prints counts, never ticket text
 ```
+
+`make live-check` needs a checkout and Python 3.11 or newer: for now it runs the Python
+server's adapters, which send the same requests, and not the program above.
 
 Edit `config/scopes.toml` so the assignment groups and states match your instance.
 
@@ -218,9 +284,9 @@ Things to know before using either:
 ### Stopping a running server
 
 ```bash
-.venv/bin/ticket-mcp mode read-only   # reads go on; every write is refused, even one already approved
-.venv/bin/ticket-mcp mode paused      # every tool is refused and hidden
-.venv/bin/ticket-mcp mode normal
+ticket-mcp mode read-only   # reads go on; every write is refused, even one already approved
+ticket-mcp mode paused      # every tool is refused and hidden
+ticket-mcp mode normal
 ```
 
 It takes effect on the next call, with no restart, and each switch is logged. At
@@ -239,7 +305,7 @@ checks each one and acts for the user it names.
 export TICKET_MCP_PUBLIC_URL=https://tickets-mcp.example.com/mcp  # also every token's audience
 export TICKET_MCP_ISSUER=https://login.example.com
 export TICKET_MCP_JWKS_URL=https://login.example.com/.well-known/jwks.json
-.venv/bin/ticket-mcp serve --http --host 0.0.0.0 --port 8000      # behind your TLS proxy
+ticket-mcp serve --http --host 0.0.0.0 --port 8000      # behind your TLS proxy
 ```
 
 - Give each user in the scope file a `subject`: the `sub` claim their tokens carry. A
@@ -546,9 +612,8 @@ To run more than one process or replica, keep state in PostgreSQL (14 or newer),
 by every server and by `ticket-mcp approve`:
 
 ```bash
-pip install 'ticketmcp[postgres]'
 export TICKET_MCP_STATE_OWNER_URL=...   # the schema owner; only for the next command
-.venv/bin/ticket-mcp state migrate --grant-to ticketmcp_app
+ticket-mcp state migrate --grant-to ticketmcp_app
 export TICKET_MCP_STATE_URL=...         # the server connects as ticketmcp_app
 ```
 
@@ -621,7 +686,7 @@ New straight to On Hold" or "a critical ticket's state is left to people". For r
 that, [Cedar](https://www.cedarpolicy.com) can decide instead:
 
 ```bash
-pip install 'ticketmcp[cedar]'
+pip install -e '.[cedar]'                       # the Python server, in a checkout
 export TICKET_MCP_POLICY_ENGINE=cedar          # or cedar-log-only to try it first
 export TICKET_MCP_CEDAR_POLICIES=config/policies.cedar
 ```
@@ -699,7 +764,6 @@ cannot know when the message was read. The example output above is synthetic.
 The server records OpenTelemetry spans, which go nowhere until you turn them on:
 
 ```bash
-pip install 'ticketmcp[otel]'
 export TICKET_MCP_TRACING=otlp                          # or console: spans on standard error
 export OTEL_EXPORTER_OTLP_ENDPOINT=http://collector:4318   # and other standard OTEL_* variables
 ```
@@ -799,10 +863,10 @@ by its session only. `--after-seq N` sends only newer entries, for shipping in b
 
 ### The Go server
 
-The server is being ported to Go. The Go build is not released and does not replace the
-Python server yet. `make go-build` writes it to `build/ticket-mcp`, and `make go-check`
-holds it to the same eval cases, raw protocol messages and HTTP requests as the Python
-server.
+The server is being moved from Python to Go, and releases are of the Go server. The Python
+one is still here to compare with, runs from a checkout only (`make setup`, then
+`.venv/bin/ticket-mcp`), and will be removed. `make go-check` holds the Go server to the
+same eval cases, raw protocol messages and HTTP requests.
 
 It has the four tools over stdio and in remote mode (`serve --http`), SQLite and
 PostgreSQL state, the sample tickets, ServiceNow (with one shared account, or as each
@@ -1362,6 +1426,7 @@ Checked by hand before publishing: the MCP Python SDK is at major version 2, whi
 - **Not run against a live ServiceNow instance, Jira site or Zendesk account.** For ServiceNow, field names such as `sys_mod_count`, the work notes a read with display values returns, the `kb_knowledge` table and its `workflow_state` value, the behavior of `sysparm_input_display_value` on `state`, and the `assignment_group.name` search filter come from documentation and are the most likely things to need fixing.
 - **No model in the loop.** How often a given model follows the injected ticket is unmeasured. The claim here is narrower: even when it does, the write does not happen.
 - **One operator, one machine.** Approval is a terminal command reading the same file as the server.
+- **An operator's name in a terminal is their own word.** It comes from `LOGNAME` or the account, and nothing checks it. One person can give two names, and so approve a high-risk change alone. Remote mode signs each approver in.
 - **A shared service account with basic authentication, by default.** Anyone holding those credentials bypasses this server entirely. `SERVICENOW_AUTH=per-user` removes the shared account; the server's private key and OAuth client secret then need the same care.
 - **The scope file is the security policy and is plain TOML.** Whoever can edit it, or the Cedar policy file when one is set, can grant themselves anything. Protect both as you would the credentials.
 - **The audit log detects tampering; it does not prevent deletion.** Detecting a consistent rewrite needs a head kept outside the state file.

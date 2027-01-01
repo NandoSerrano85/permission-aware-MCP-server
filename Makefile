@@ -1,8 +1,9 @@
 # One command from a clean clone: `make demo`. Runs on synthetic tickets, no account, no network.
 PY := .venv/bin/python
 BIN := .venv/bin
+GO ?= go
 
-.PHONY: setup demo serve test lint check eval eval-gate quality quality-full agent-eval agent-eval-claude readme tools-snapshot tracker-tool-list live-check clean go-build go-check go-fuzz
+.PHONY: setup demo serve test lint check eval eval-gate quality quality-full agent-eval agent-eval-claude readme tools-snapshot tracker-tool-list live-check clean go-build go-check go-fuzz release
 
 .venv/.installed: pyproject.toml
 	python3 -m venv .venv
@@ -13,13 +14,13 @@ BIN := .venv/bin
 setup: .venv/.installed
 
 ## One scripted session: reads, denials, a blocked injection, an approved write, a replay.
-demo: setup
+demo:
 	@rm -f state/demo.sqlite
-	@$(BIN)/ticket-mcp demo
+	@$(GO) run ./cmd/ticket-mcp demo
 
 ## Run the MCP server on stdio as user alice, against the synthetic tickets.
-serve: setup
-	TICKET_MCP_USER=alice $(BIN)/ticket-mcp serve
+serve:
+	TICKET_MCP_USER=alice $(GO) run ./cmd/ticket-mcp serve
 
 # The PostgreSQL tests run only with TICKET_MCP_TEST_POSTGRES_URL set (CI always sets it
 # and enforces the 90% floor). Without it the adapter goes untested, so the floor is 85.
@@ -62,8 +63,7 @@ agent-eval-claude: setup go-build
 	$(BIN)/pip install -q -e ".[agent]"
 	$(PY) -m evals agents --server "$(GO_TEST_SERVER)" --agent claude --model $(or $(MODEL),claude-opus-5-5) --effort $(or $(EFFORT),medium) --out results/agents/claude.jsonl --summary results/agents/claude.md
 
-## The Go port: the release build, and the test build the eval drives (never shipped).
-GO ?= go
+## The Go port: the server, and the test build the eval drives (never shipped).
 GO_TEST_SERVER := $(CURDIR)/build/ticket-mcp-testserver
 
 go-build:
@@ -90,7 +90,13 @@ go-fuzz:
 	  done; \
 	done
 
-## Everything CI runs.
+## What a release is made of, in build/dist, and what the container image is made of, in
+## build/image. It publishes nothing. CHANGES=1 allows a tree with changes in it, for a trial.
+release:
+	rm -rf build/dist build/image
+	$(GO) run ./internal/release --out build/dist --image build/image $(if $(CHANGES),--allow-changes)
+
+## Everything CI runs, except the release's files on other systems.
 check: lint test eval quality agent-eval go-check
 
 readme: setup

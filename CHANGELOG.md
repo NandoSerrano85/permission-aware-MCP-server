@@ -35,6 +35,22 @@ change what tools return.
 
 ### Added
 
+- Releases are of the Go server: archives for macOS, Linux and Windows on Intel and ARM, a
+  desktop bundle for macOS and for Windows, checksums, an SBOM for each program, and a
+  container image on ghcr.io for Intel and ARM, all with build provenance. `make release`
+  builds them from what is committed, without publishing anything. CI does so for every pull
+  request on Linux, macOS and Windows, checks that the files are the same, and uses them on
+  each, on both kinds of processor. Nothing is published to PyPI.
+- Go server: `ticket-mcp version` says which version it is and which commit it was made from.
+- Go server: in the container image, where everybody has one account, `approve`, `mode` and
+  `auto-approve` are refused for an operator who gives no name with `LOGNAME`. Everywhere, a
+  name that is blank or has spaces around it is refused.
+- Building the server needs Go 1.27.5, which the `go` command fetches by itself. Older ones
+  have known flaws in their standard library.
+- Go server: it can open its state file on Windows.
+- Go server: on Windows a signing key for checkpoints is neither made nor used, since the
+  server cannot tell there who else can read it.
+
 - Go server: `ticket-mcp auto-approve`, `reviews` and `demo`. Both servers report the same
   from one state store, and the switch that one sets is the one the other obeys:
   `tests/test_go_oversight.py` runs both, on SQLite and PostgreSQL. `auto-approve` and

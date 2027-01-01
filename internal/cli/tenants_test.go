@@ -183,6 +183,7 @@ var serverWide = map[string]string{
 	"OTEL_SPAN_ATTRIBUTE_COUNT_LIMIT": "the same", "OTEL_SPAN_ATTRIBUTE_VALUE_LENGTH_LIMIT": "the same",
 	"OTEL_SPAN_EVENT_COUNT_LIMIT": "the same", "OTEL_SPAN_LINK_COUNT_LIMIT": "the same",
 	"OTEL_EVENT_ATTRIBUTE_COUNT_LIMIT": "the same", "OTEL_LINK_ATTRIBUTE_COUNT_LIMIT": "the same",
+	imageVariable:                  "of the container image",
 	"TICKET_MCP_MAX_MESSAGE_BYTES": "a limit of the process", "TICKET_MCP_TRACKER_URL": "a tracker server has no tenants",
 	checkpoints.KeySetting:      "a file of whoever signs, not a tenant's",
 	"TICKET_MCP_TRACKER_SECRET": "the same", "TICKET_MCP_TRACKER_SECRET_FILE": "the same",
