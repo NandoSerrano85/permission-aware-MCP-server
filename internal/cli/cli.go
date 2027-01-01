@@ -979,14 +979,16 @@ func (a *App) open(w *wiring) (closeAll func(), err error) {
 		}
 		_ = state.Close()
 	}
-	if w.check != nil {
-		if err := w.check(); err != nil {
+	// First what does not depend on the ticketing system: a server that cannot start for want
+	// of it still deletes old notes.
+	if w.config.Tracker == nil { // a tracker's proposals are kept for longer
+		if err := service.Forget(state, a.Clock()); err != nil {
 			closeAll()
 			return nil, err
 		}
 	}
-	if w.config.Tracker == nil { // a tracker's proposals are kept for longer
-		if err := service.Forget(state, a.Clock()); err != nil {
+	if w.check != nil {
+		if err := w.check(); err != nil {
 			closeAll()
 			return nil, err
 		}

@@ -20,6 +20,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 
@@ -777,36 +778,87 @@ func TestPostgresKeepsTheContract(t *testing.T) {
 	}
 }
 
-// A note can be about a person. Once its change is purged no copy of it is left in the file.
+// A note can be about a person. Once its change is purged no copy of it is left in the file,
+// nor in the log beside it, while the server that did it goes on running.
 func TestTheTextOfAPurgedChangeIsNotLeftInTheSQLiteFile(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "state.sqlite")
-	holds := func(word string) bool {
+	holds := func() (names []string) {
 		found, err := filepath.Glob(path + "*")
 		must(t, err)
 		for _, name := range found {
 			data, err := os.ReadFile(name)
 			must(t, err)
-			if strings.Contains(string(data), word) {
-				return true
+			if strings.Contains(string(data), "checked the logs") {
+				names = append(names, filepath.Base(name))
 			}
 		}
-		return false
+		return names
 	}
-	for _, stop := range []bool{false, true} {
-		state, err := sqlite.Open(path)
-		must(t, err)
-		if !stop {
-			must(t, state.AddPending(pending("chg_1", 2_000)))
-			must(t, state.Close())
-			if !holds("checked the logs") {
-				t.Fatal("the note is not where this test looks for it")
-			}
-			continue
-		}
-		must(t, state.PurgePending(2_001))
-		must(t, state.Close())
+	before, err := sqlite.Open(path)
+	must(t, err)
+	must(t, before.AddPending(pending("chg_1", 2_000)))
+	must(t, before.Close()) // which writes the log to the file
+	state, err := sqlite.Open(path)
+	must(t, err)
+	defer func() { _ = state.Close() }()
+	must(t, state.AddPending(pending("chg_2", 3_000)))
+	if got := holds(); len(got) != 2 {
+		t.Fatal("the notes are not where this test looks for them, but in", got)
 	}
-	if holds("checked the logs") {
-		t.Error("the note is still in the file")
+	must(t, state.PurgePending(2_001))
+	must(t, state.PurgePending(3_001))
+	if got := holds(); got != nil {
+		t.Error("a note is still in", got)
+	}
+
+	// While another process reads, what it reads must stay. The next preview clears it away.
+	must(t, state.AddPending(pending("chg_3", 4_000)))
+	db, err := sql.Open("sqlite", path)
+	must(t, err)
+	defer func() { _ = db.Close() }()
+	reader, err := db.Begin()
+	must(t, err)
+	var n int
+	must(t, reader.QueryRow("SELECT count(*) FROM pending").Scan(&n))
+	began := time.Now()
+	must(t, state.PurgePending(4_001))
+	if took := time.Since(began); took > 5*time.Second || holds() == nil {
+		t.Error("it waited for the reader:", took, holds())
+	}
+	must(t, reader.Rollback())
+	must(t, state.PurgePending(4_001))
+	if got := holds(); got != nil {
+		t.Error("a note is still in", got)
+	}
+	// And the store waits for other writers as long as it did before.
+	must(t, db.QueryRow("SELECT count(*) FROM pending").Scan(&n))
+	writer, err := db.Begin()
+	must(t, err)
+	_, err = writer.Exec("DELETE FROM pending")
+	must(t, err)
+	go func() {
+		time.Sleep(time.Second)
+		_ = writer.Rollback()
+	}()
+	must(t, state.AddPending(pending("chg_4", 5_000)))
+}
+
+// One process that ended before it had cleared a deleted note away leaves that to the next.
+func TestTheNextProcessClearsAwayWhatTheLastOneLeft(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "state.sqlite")
+	last, err := sqlite.Open(path)
+	must(t, err)
+	defer func() { _ = last.Close() }()
+	must(t, last.AddPending(pending("chg_1", 2_000)))
+	db, err := sql.Open("sqlite", path)
+	must(t, err)
+	_, err = db.Exec("PRAGMA secure_delete = ON; DELETE FROM pending")
+	must(t, errors.Join(err, db.Close())) // the other is open, so the log stays as it is
+	next, err := sqlite.Open(path)
+	must(t, err)
+	defer func() { _ = next.Close() }()
+	must(t, next.PurgePending(0)) // there is nothing to delete
+	if log, err := os.Stat(path + "-wal"); err != nil || log.Size() != 0 {
+		t.Error("the log was not emptied:", log.Size(), err)
 	}
 }

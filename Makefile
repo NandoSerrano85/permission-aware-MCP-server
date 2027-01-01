@@ -71,16 +71,17 @@ go-build:
 	$(GO) build -tags testserver -o $(GO_TEST_SERVER) ./internal/testserver
 
 ## The server's tests, and every eval case. The PostgreSQL
-## tests run only with TICKET_MCP_TEST_POSTGRES_URL set, as in CI, and then every test that
-## docs/controls.toml rests on must have passed and not been skipped. Without -count=1, Go
-## would show an old result after a change to a document, which it does not see.
+## tests run only with TICKET_MCP_TEST_POSTGRES_URL set. With it, and always in CI (GitHub sets
+## CI), every test that docs/controls.toml rests on must have passed and not been skipped.
+## Without -count=1, Go would show an old result after a change to a document, which it does
+## not see.
 go-check: eval
 	test -z "$$(gofmt -l cmd internal)"
 	$(GO) vet ./...
 	$(GO) vet -tags testserver ./...
 	mkdir -p results
 	$(GO) test -count=1 -json ./... > results/go-test.json || { $(PY) scripts/go_failures.py results/go-test.json; exit 1; }
-	$(if $(TICKET_MCP_TEST_POSTGRES_URL),TICKET_MCP_TEST_RESULTS="$(CURDIR)/results/go-test.json" $(GO) test -count=1 -run TestEveryPieceOfEvidencePassed ./internal/repository)
+	$(if $(CI)$(TICKET_MCP_TEST_POSTGRES_URL),TICKET_MCP_TEST_RESULTS="$(CURDIR)/results/go-test.json" $(GO) test -count=1 -run TestEveryPieceOfEvidencePassed ./internal/repository)
 
 ## Each Go fuzz target in turn, FUZZTIME apiece.
 go-fuzz:
@@ -111,9 +112,12 @@ tools-snapshot:
 tracker-tool-list:
 	TICKET_MCP_BACKEND=tracker $(GO) run ./cmd/ticket-mcp tools --json > docs/tracker-tool-list.json
 
-## Read-only checks against YOUR ServiceNow instance, or the system TICKET_MCP_BACKEND names.
+## Read-only checks against YOUR ServiceNow instance, or the system TICKET_MCP_BACKEND names, or
+## that of the tenant TICKET_MCP_TENANT names. For an exit status that tells a check that needs
+## attention (1) from one that could not be made (2), run build/ticket-mcp live-check.
 live-check:
-	@TICKET_MCP_BACKEND="$${TICKET_MCP_BACKEND:-servicenow}" $(GO) run ./cmd/ticket-mcp live-check
+	@if [ -z "$$TICKET_MCP_TENANT" ]; then export TICKET_MCP_BACKEND="$${TICKET_MCP_BACKEND:-servicenow}"; fi; \
+	  $(GO) run ./cmd/ticket-mcp live-check
 
 clean:
 	rm -rf state results .pytest_cache .mypy_cache .ruff_cache

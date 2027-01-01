@@ -654,6 +654,27 @@ func checkedAccount(app *App, kind string, policy *domain.ScopePolicy) (ports.Ti
 // The text of a note does not wait for somebody to preview a change again: a server that
 // starts deletes what is long expired.
 func TestAServerThatStartsForgetsWhatIsLongExpired(t *testing.T) {
+	site := &desk{status: "Open"}
+	forgets(t, func(env map[string]string) string {
+		s := serve(t, site.jira, "ITS", "", env)
+		s.stop()
+		return s.stderr.String()
+	})
+	// Nor does it wait for the ticketing system to be there.
+	forgets(t, func(env map[string]string) string {
+		app, _, said := tenantApp(with(env, "TICKET_MCP_USER", "alice", "TICKET_MCP_SCOPES", "../../config/scopes.toml"))
+		app.Transport = &standin.System{Handle: func(standin.Sent) *standin.Answer { return &standin.Answer{Status: 500, Body: "{}"} }}
+		app.Wait = func(time.Duration) bool { return false }
+		app.Clock = func() float64 { return float64(time.Now().Unix()) }
+		if code := app.Run([]string{"serve"}); code != exitError {
+			t.Errorf("it started: %d", code)
+		}
+		return said.String()
+	})
+}
+
+func forgets(t *testing.T, start func(env map[string]string) (said string)) {
+	t.Helper()
 	path := filepath.Join(t.TempDir(), "state.sqlite")
 	state, err := sqlite.Open(path)
 	if err != nil {
@@ -668,9 +689,7 @@ func TestAServerThatStartsForgetsWhatIsLongExpired(t *testing.T) {
 		}
 	}
 	_ = state.Close()
-	site := &desk{status: "Open"}
-	s := serve(t, site.jira, "ITS", "", with(jiraAccount, "TICKET_MCP_BACKEND", "jira", "TICKET_MCP_STATE", path))
-	s.stop()
+	said := start(with(jiraAccount, "TICKET_MCP_BACKEND", "jira", "TICKET_MCP_STATE", path))
 	if state, err = sqlite.Open(path); err != nil {
 		t.Fatal(err)
 	}
@@ -678,6 +697,6 @@ func TestAServerThatStartsForgetsWhatIsLongExpired(t *testing.T) {
 	old, err := state.Pending("chg_old")
 	recent, also := state.Pending("chg_recent")
 	if err != nil || also != nil || old != nil || recent == nil {
-		t.Error(old, recent, err, also, s.stderr)
+		t.Error(old, recent, err, also, said)
 	}
 }
