@@ -927,10 +927,10 @@ def test_the_go_server_says_at_startup_what_it_lacks(tmp_path: Path, keys_url: s
     assert len(notice) == 1, said
     assert "level=WARN" in notice[0]
     assert f'lacks="{", ".join(lacks)}"' in notice[0]
-    # The README says the same, and each of them is a setting that stops it: see NOT_PORTED.
-    readme = " ".join((ROOT / "README.md").read_text(encoding="utf-8").split())
-    assert "It has no Cedar policies, and so no `policy` command" in readme
-    assert "says so in its log each time it starts" in readme
+    # The documents say so too, and each of them is a setting that stops it: see NOT_PORTED.
+    reference = " ".join((ROOT / "docs/REFERENCE.md").read_text(encoding="utf-8").split())
+    assert "could decide with [Cedar]" in reference
+    assert "It refuses to start while `TICKET_MCP_CEDAR_POLICIES` is set" in reference
 
 
 @pytest.mark.parametrize("name", NOT_PORTED)

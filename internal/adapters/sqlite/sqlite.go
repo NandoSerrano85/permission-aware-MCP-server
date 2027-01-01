@@ -16,6 +16,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"strings"
 	"sync"
 	"time"
@@ -98,6 +99,11 @@ var _ ports.StateStore = (*State)(nil)
 func absolute(path string) (string, error) {
 	if filepath.IsAbs(path) {
 		return path, nil
+	}
+	if runtime.GOOS == "windows" {
+		// Where a path can also begin at the top of a drive that it does not name, or in a
+		// folder of one that it does. Only the system knows what it means.
+		return filepath.Abs(path)
 	}
 	directory, err := os.Getwd()
 	return directory + string(filepath.Separator) + path, err

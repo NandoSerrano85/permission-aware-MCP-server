@@ -4,8 +4,9 @@
     python scripts/smoke_release.py --image <image>       # the container image
 
 It checks the checksums, unpacks into a new folder, runs the sample session, and has a
-change previewed over MCP and approved by a second process, all outside a checkout and with
-a home folder of its own. Nothing but the standard library, and nothing is published.
+change previewed over MCP, approved by a second process and then committed, all outside a
+checkout and with a home folder of its own. Then it looks for each step in the audit log.
+Nothing but the standard library, and nothing is published.
 """
 
 from __future__ import annotations
@@ -20,6 +21,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import threading
 import zipfile
 from pathlib import Path
 from typing import Any
@@ -27,6 +29,7 @@ from typing import Any
 SYSTEMS = {"Darwin": "darwin", "Linux": "linux", "Windows": "windows"}
 PROCESSORS = {"x86_64": "amd64", "amd64": "amd64", "arm64": "arm64", "aarch64": "arm64"}
 TOOLS = ["get_ticket", "search_knowledge", "search_tickets", "update_ticket"]
+OPERATOR = "olive"
 CHANGE = {"mode": "dry_run", "number": "INC0010001", "work_note": "Looked at it."}
 
 
@@ -52,50 +55,77 @@ def run(command: list[str], env: dict[str, str], cwd: Path, said: str = "") -> s
     return done.stdout
 
 
-def converse(command: list[str], env: dict[str, str], cwd: Path) -> dict[int, Any]:
-    """One MCP session over stdio: the tools, and a change previewed. Answers by id."""
-    initialize = {
-        "protocolVersion": "2025-06-18",
-        "capabilities": {},
-        "clientInfo": {"name": "smoke", "version": "1"},
-    }
-    update = {"name": "update_ticket", "arguments": CHANGE}
-    asked: list[dict[str, Any]] = [
-        {"id": 1, "method": "initialize", "params": initialize},
-        {"method": "notifications/initialized"},
-        {"id": 2, "method": "tools/list"},
-        {"id": 3, "method": "tools/call", "params": update},
-    ]
-    server = subprocess.Popen(  # noqa: S603 - the program under test
-        command, env=env, cwd=cwd, stdin=subprocess.PIPE, stdout=subprocess.PIPE
-    )
-    assert server.stdin is not None
-    assert server.stdout is not None
-    answers: dict[int, Any] = {}
-    for message in asked:
-        server.stdin.write(json.dumps({"jsonrpc": "2.0", **message}).encode() + b"\n")
-        server.stdin.flush()
-        while "id" in message and message["id"] not in answers:
-            line = server.stdout.readline()
-            if not line:
-                sys.exit(f"FAILED: {command} stopped, exit {server.wait(30)}")
-            said = json.loads(line)
-            if "id" in said:
-                answers[said["id"]] = said
-    server.stdin.close()
-    check(server.wait(30) == 0, "the server stops when its client does")
-    return answers
+class Client:
+    """One MCP session over stdio with a server that is given a minute to answer."""
+
+    def __init__(self, command: list[str], env: dict[str, str], cwd: Path) -> None:
+        self.command = command
+        self.server = subprocess.Popen(  # noqa: S603 - the program under test
+            command, env=env, cwd=cwd, stdin=subprocess.PIPE, stdout=subprocess.PIPE
+        )
+        self.asked = 0
+
+    def send(self, message: dict[str, Any]) -> None:
+        assert self.server.stdin is not None
+        self.server.stdin.write(json.dumps({"jsonrpc": "2.0", **message}).encode() + b"\n")
+        self.server.stdin.flush()
+
+    def ask(self, method: str, params: dict[str, Any] | None = None) -> Any:
+        assert self.server.stdout is not None
+        self.asked += 1
+        self.send({"id": self.asked, "method": method, "params": params or {}})
+        slow = threading.Timer(60, self.server.kill)
+        slow.start()
+        try:
+            for line in self.server.stdout:
+                said = json.loads(line)
+                if said.get("id") == self.asked:
+                    check("result" in said, f"{method} is answered")
+                    return said["result"]
+        finally:
+            slow.cancel()
+        sys.exit(f"FAILED: {self.command} stopped or said nothing, exit {self.server.wait(30)}")
+
+    def update(self, **arguments: str) -> Any:
+        said = self.ask("tools/call", {"name": "update_ticket", "arguments": arguments})
+        check(not said.get("isError"), f"update_ticket, {arguments['mode']}")
+        return json.loads(said["content"][0]["text"])
+
+    def leave(self) -> None:
+        assert self.server.stdin is not None
+        self.server.stdin.close()
+        check(self.server.wait(30) == 0, "the server stops when its client does")
 
 
-def use(command: list[str], env: dict[str, str], cwd: Path, approver: list[str]) -> None:
-    """Preview over MCP, approve with another process, and check the log."""
-    answers = converse([*command, "serve"], env, cwd)
-    offered = sorted(tool["name"] for tool in answers[2]["result"]["tools"])
+def use(
+    command: list[str], env: dict[str, str], cwd: Path, approver: list[str], version: str
+) -> None:
+    """Preview over MCP, approve with another process, commit, and look at the log."""
+    said = run([*approver, "version"], env, cwd)
+    check(said.startswith(f"ticket-mcp {version} ("), f"it is version {version}: {said.strip()}")
+    client = Client([*command, "serve"], env, cwd)
+    about = {"name": "smoke", "version": "1"}
+    hello = {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": about}
+    its = client.ask("initialize", hello)["serverInfo"]["version"]
+    check(its == version, f"the server says it is {its}")
+    client.send({"method": "notifications/initialized"})
+    offered = sorted(tool["name"] for tool in client.ask("tools/list")["tools"])
     check(offered == TOOLS, "the four tools are offered")
-    preview = json.loads(answers[3]["result"]["content"][0]["text"])
+    preview = client.update(**CHANGE)
+    change = preview["change_id"]
     check(preview["written"] is False, "a change is previewed and not written")
-    shown = run([*approver, "approve", preview["change_id"], "--yes"], env, cwd)
-    check("One-time token" in shown, "another process finds the change and approves it")
+    shown = run([*approver, "approve", change, "--yes"], env, cwd)
+    token = re.search(r"One-time token.*\n\n +(\S+)\n", shown)
+    check(token is not None, "another process finds the change and approves it")
+    assert token is not None
+    done = client.update(mode="commit", change_id=change, approval_token=token.group(1))
+    check(done["written"] is True, "the change is written")
+    client.leave()
+    log = [line.split() for line in run([*approver, "audit", "show"], env, cwd).splitlines()]
+    steps = [(line[3], line[5]) for line in log if change in line]
+    expected = [("alice", step) for step in ("previewed", "committing", "committed")]
+    expected.insert(1, (OPERATOR, "approved"))
+    check(steps == expected, f"the audit log has each step and who took it: {steps}")
     check("intact" in run([*approver, "audit", "verify"], env, cwd), "the audit log is intact")
 
 
@@ -112,12 +142,13 @@ def unpack(package: Path, folder: Path) -> None:
 
 
 def clean(home: Path) -> dict[str, str]:
-    """The environment without anything of this server's or of a ticketing system."""
-    kept = {k: v for k, v in os.environ.items() if not re.match("TICKET_|SERVICENOW|JIRA|ZEN", k)}
-    return {**kept, "HOME": str(home), "USERPROFILE": str(home)}
+    """What a program needs of the environment, and nothing that could be a setting."""
+    needed = ("PATH", "PATHEXT", "COMSPEC", "SYSTEMROOT", "SYSTEMDRIVE", "WINDIR")
+    kept = {k: v for k, v in os.environ.items() if k.upper() in (*needed, "TMPDIR", "TEMP", "TMP")}
+    return {**kept, "HOME": str(home), "USERPROFILE": str(home), "LOGNAME": OPERATOR}
 
 
-def packages(dist: Path, work: Path) -> None:
+def packages(dist: Path, work: Path, processor: str) -> None:
     listed = [line.split("  ") for line in (dist / "SHA256SUMS").read_text().splitlines()]
     there = {path.name for path in dist.iterdir()} - {"SHA256SUMS"}
     check({name for _, name in listed} == there, "every file is in SHA256SUMS")
@@ -127,18 +158,19 @@ def packages(dist: Path, work: Path) -> None:
     check(right, "every checksum is right")
 
     system = SYSTEMS[platform.system()]
-    processor = PROCESSORS[platform.machine().lower()]
     program = "ticket-mcp.exe" if system == "windows" else "ticket-mcp"
     (archive,) = (p for p in dist.glob(f"*_{system}_{processor}.*") if p.suffix != ".json")
     print(f"-- {archive.name}")
-    folder = work / "archive"
-    unpack(archive, folder)
+    version = archive.name.split("_")[1]
+    unpack(archive, work / "archive")
+    (folder,) = (work / "archive").iterdir()
+    check(archive.name.startswith(folder.name + "."), "it unpacks into a folder of its own")
     command = [str(folder / program)]
     home = work / "home"
     home.mkdir()
     demo = run([*command, "demo", "--state", str(work / "demo.sqlite")], clean(home), folder)
     check("hash chain: intact" in demo, "the sample session runs")
-    use(command, {**clean(home), "TICKET_MCP_USER": "alice"}, folder, command)
+    use(command, {**clean(home), "TICKET_MCP_USER": "alice"}, folder, command, version)
     check((home / ".ticketmcp" / "ticketmcp.sqlite").is_file(), "its state is in the home folder")
 
     if system == "windows":
@@ -181,7 +213,7 @@ def packages(dist: Path, work: Path) -> None:
     env = {**clean(home), **{name: fill(text) for name, text in started["env"].items()}}
     command = [fill(started["command"])]
     check(started["args"] == ["serve"], "the bundle starts the server")
-    use(command, env, work, command)
+    use(command, env, work, command, version)
 
 
 def image(name: str, work: Path) -> None:
@@ -189,9 +221,21 @@ def image(name: str, work: Path) -> None:
     mount = f"type=volume,source={volume},target=/state"
     docker = ["docker", "run", "--rm", "-i", "--mount", mount]
     env = dict(os.environ)
+    version = json.loads((Path(__file__).parents[1] / "server.json").read_text())["version"]
     try:
         command = [*docker, "-e", "TICKET_MCP_USER=alice", name]
-        use(command, env, work, [*docker, name])
+        use(command, env, work, [*docker, "-e", f"LOGNAME={OPERATOR}", name], version)
+        nobody = subprocess.run(  # noqa: S603 - the image under test
+            [*docker, name, "mode", "paused"],
+            env=env,
+            cwd=work,
+            capture_output=True,
+            encoding="utf-8",
+            timeout=120,
+            check=False,
+        )
+        refused = nobody.returncode == 2 and "LOGNAME" in nobody.stderr
+        check(refused, "an operator who gives no name is refused")
         user = run(["docker", "image", "inspect", "-f", "{{.Config.User}}", name], env, work)
         check(user.strip() == "65532:65532", "it does not run as root")
     finally:
@@ -206,6 +250,9 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("dist", nargs="?", type=Path)
     parser.add_argument("--image")
+    here = PROCESSORS[platform.machine().lower()]
+    # Python can be a program for another processor than the machine's own.
+    parser.add_argument("--processor", default=here, choices=sorted(set(PROCESSORS.values())))
     args = parser.parse_args()
     if (args.dist is None) == (args.image is None):
         parser.error("name either a folder or an image")
@@ -213,7 +260,7 @@ def main() -> None:
         if args.image:
             image(args.image, Path(work))
         else:
-            packages(args.dist.resolve(), Path(work))
+            packages(args.dist.resolve(), Path(work), args.processor)
 
 
 if __name__ == "__main__":

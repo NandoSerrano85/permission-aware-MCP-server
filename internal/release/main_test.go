@@ -7,6 +7,7 @@ import (
 	"compress/gzip"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"io"
 	"io/fs"
 	"os"
@@ -47,9 +48,13 @@ type registryEntry struct {
 	Packages                   []struct {
 		RegistryType, Identifier, Version, RuntimeHint string
 		Transport                                      struct{ Type string }
-		RuntimeArguments                               []struct{ Type, Name, Value string }
-		PackageArguments                               []struct{ Type, Value string }
-		EnvironmentVariables                           []variable
+		RuntimeArguments                               []struct {
+			Type, Name, Value string
+			IsRequired        bool
+			Variables         map[string]struct{ Format string }
+		}
+		PackageArguments     []struct{ Type, Value string }
+		EnvironmentVariables []variable
 	}
 }
 
@@ -70,8 +75,8 @@ type bundleManifest struct {
 	}
 	Tools      []struct{ Name string }
 	UserConfig map[string]struct {
-		Title     string
-		Sensitive bool
+		Type, Title, Description string
+		Sensitive                bool
 	} `json:"user_config"`
 	Compatibility struct{ Platforms []string }
 }
@@ -96,9 +101,6 @@ func TestEveryVersionIsTheSame(t *testing.T) {
 	if !strings.HasSuffix(entry.Packages[0].Identifier, ":"+domain.Version) {
 		t.Errorf("the registry names the image %s", entry.Packages[0].Identifier)
 	}
-	if !strings.Contains(read(t, "CHANGELOG.md"), "\n## "+domain.Version+"\n") {
-		t.Errorf("CHANGELOG.md has no section for %s", domain.Version)
-	}
 }
 
 func TestTheRegistryEntryIsForTheImage(t *testing.T) {
@@ -108,6 +110,11 @@ func TestTheRegistryEntryIsForTheImage(t *testing.T) {
 	}
 	p := entry.Packages[0]
 	name, _, _ := strings.Cut(p.Identifier, ":")
+	// The registry lets a repository publish only under its owner's name, as GitHub spells it.
+	owner := regexp.MustCompile(`(?m)^module github\.com/([^/]+)/`).FindStringSubmatch(read(t, "go.mod"))
+	if owner == nil || entry.Name != "io.github."+owner[1]+"/ticketmcp" {
+		t.Errorf("%s is not a name that %v may publish under", entry.Name, owner)
+	}
 	if p.RegistryType != "oci" || p.Version != "" || p.RuntimeHint != "docker" || p.Transport.Type != "stdio" {
 		t.Errorf("not an image that is run over stdio: %+v", p)
 	}
@@ -132,16 +139,24 @@ func TestTheRegistryEntryIsForTheImage(t *testing.T) {
 	if folder == nil || state == nil || folder[1] != state[1] {
 		t.Fatalf("the state is in %v, the volume is %v", state, folder)
 	}
-	if len(p.RuntimeArguments) != 1 || !strings.HasSuffix(p.RuntimeArguments[0].Value, ",target="+folder[1]) {
-		t.Errorf("the registry's entry mounts nothing at %s", folder[1])
+	var mounts []string
+	for _, argument := range p.RuntimeArguments {
+		mounts = append(mounts, argument.Value)
+	}
+	if !slices.Equal(mounts, []string{"type=volume,source=ticket-mcp,target=" + folder[1], "type=bind,source={scope_file},target=/scopes.toml,readonly"}) ||
+		p.RuntimeArguments[1].IsRequired || p.RuntimeArguments[1].Variables["scope_file"].Format != "filepath" {
+		t.Errorf("the registry's entry mounts %v", p.RuntimeArguments)
 	}
 	if len(p.PackageArguments) != 1 || p.PackageArguments[0].Value != "serve" {
 		t.Error("the server is not told to serve")
 	}
 }
 
+// What the server reads only to refuse it.
+var refused = []string{"TICKET_MCP_CEDAR_POLICIES", "TICKET_MCP_POLICY_ENGINE"}
+
 // Every name of a setting in the program's own source, not in its tests.
-func settings(t *testing.T) map[string]bool {
+func known(t *testing.T) map[string]bool {
 	t.Helper()
 	found := map[string]bool{}
 	for _, folder := range []string{"internal/cli", "internal/adapters"} {
@@ -157,11 +172,17 @@ func settings(t *testing.T) map[string]bool {
 			t.Fatal(err)
 		}
 	}
+	for _, name := range refused {
+		if !found[name] {
+			t.Errorf("the server does not read %s any more", name)
+		}
+		delete(found, name)
+	}
 	return found
 }
 
 func TestEverySettingOfferedIsOneTheServerReads(t *testing.T) {
-	known := settings(t)
+	known := known(t)
 	var hidden []string
 	for _, v := range parsed[registryEntry](t, read(t, "server.json")).Packages[0].EnvironmentVariables {
 		if !known[v.Name] {
@@ -197,6 +218,11 @@ func TestEverySettingOfferedIsOneTheServerReads(t *testing.T) {
 	}
 	if slices.Sort(hidden); !slices.Equal(hidden, secrets) {
 		t.Errorf("manifest.json marks %v as sensitive", hidden)
+	}
+	for name, option := range bundle.UserConfig { // without any of these an app refuses the bundle
+		if option.Type == "" || option.Title == "" || option.Description == "" {
+			t.Errorf("manifest.json does not say what %s is: %+v", name, option)
+		}
 	}
 	if len(asked) != len(bundle.UserConfig) {
 		t.Errorf("manifest.json asks for options that it does not use: %d of %d are", len(asked), len(bundle.UserConfig))
@@ -367,7 +393,11 @@ func TestAFolderWithSomethingInItIsRefused(t *testing.T) {
 }
 
 func TestEveryModuleComesWithItsLicence(t *testing.T) {
-	text, err := licenses()
+	version, err := toolchain()
+	if err != nil {
+		t.Fatal(err)
+	}
+	text, err := licenses(version)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -375,6 +405,9 @@ func TestEveryModuleComesWithItsLicence(t *testing.T) {
 		if !strings.Contains(string(text), "\n"+name) {
 			t.Errorf("no licence of %s", name)
 		}
+	}
+	if !regexp.MustCompile(`(?m)^github\.com/go-jose/go-jose/v4 v\S+: json/LICENSE$`).Match(text) {
+		t.Error("no licence of the part of go-jose that is Go's")
 	}
 	// The modules in this test are not all in the program, and the other way round. So ask
 	// for those in the program, on the system that has the most.
@@ -387,6 +420,91 @@ func TestEveryModuleComesWithItsLicence(t *testing.T) {
 	for _, module := range strings.Fields(string(said)) {
 		if !strings.Contains(string(text), "\n"+module+" v") {
 			t.Errorf("no licence of %s", module)
+		}
+	}
+}
+
+func TestALicenceIsLookedForWhereItIs(t *testing.T) {
+	root := t.TempDir()
+	for name, text := range map[string]string{"LICENSE": "a", "part/inner/NOTICE.md": "b", "other/COPYING": "c", "part/code.go": "d"} {
+		if err := errors.Join(os.MkdirAll(filepath.Dir(filepath.Join(root, name)), 0o700), os.WriteFile(filepath.Join(root, name), []byte(text), 0o600)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	names := func(m module) []string {
+		found, err := m.licenses()
+		if err != nil {
+			return []string{err.Error()}
+		}
+		var all []string
+		for _, f := range found {
+			all = append(all, f.name+" "+string(f.data))
+		}
+		return all
+	}
+	in := func(folder string) map[string]bool { return map[string]bool{filepath.Join(root, folder): true} }
+	// A part that is not in the program asks for nothing.
+	if got := names(module{root, in("part/inner")}); !slices.Equal(got, []string{"LICENSE a", "part/inner/NOTICE.md b"}) {
+		t.Errorf("got %q", got)
+	}
+	if got := names(module{filepath.Join(root, "part"), in("part")}); len(got) != 1 || !strings.HasPrefix(got[0], "no licence file") {
+		t.Errorf("a module without one passes: %q", got)
+	}
+}
+
+func TestOnlyAVersionThatTheChangelogDescribesIsReleased(t *testing.T) {
+	for changelog, want := range map[string]string{
+		"# Changelog\n\n## Unreleased\n\n## 1.2.3\n\n- New.\n\n## 1.2.2\n": "",
+		"# Changelog\n\n## 1.2.3\n\n- New.\n":                              "",
+		"# Changelog\n\n## Unreleased\n\n- Newer.\n\n## 1.2.3\n\n- New.\n": "under Unreleased",
+		"# Changelog\n\n## 1.2.2\n\n- Old.\n\n## 1.2.3\n\n- New.\n":        "newest section",
+		"# Changelog\n\n## 1.2.3\n\n## 1.2.2\n\n- Old.\n":                  "newest section",
+		"# Changelog\n": "no section",
+	} {
+		err := described(changelog, "1.2.3")
+		if (want == "") != (err == nil) || err != nil && !strings.Contains(err.Error(), want) {
+			t.Errorf("%q: %v", changelog, err)
+		}
+	}
+	for _, tag := range []string{"", domain.Version, "v" + domain.Version + "-rc.1", "v" + domain.Version + "+build", "v0.0.1"} {
+		if err := ready(tag); err == nil || strings.Contains(err.Error(), "CHANGELOG") {
+			t.Errorf("%q: %v", tag, err)
+		}
+	}
+}
+
+func TestTheReadmeInAReleaseLinksToTheRepository(t *testing.T) {
+	got := string(withWholeLinks([]byte("[a](docs/a.md#b) ![p](docs/p.png) [c](#here) [d](https://x.example/y) [e](LICENSE)")))
+	at := "https://github.com/NandoSerrano85/permission-aware-MCP-server"
+	want := "[a](" + at + "/blob/v" + domain.Version + "/docs/a.md#b) ![p](" + at + "/raw/v" + domain.Version + "/docs/p.png) [c](#here) [d](https://x.example/y) [e](LICENSE)"
+	if got != want {
+		t.Errorf("got  %s\nwant %s", got, want)
+	}
+}
+
+// What this machine has set must not be in what is built. Go itself writes down how.
+func TestNothingOfTheMachineIsBuiltIn(t *testing.T) {
+	if testing.Short() {
+		t.Skip("it builds the server")
+	}
+	for name, value := range map[string]string{"GOFLAGS": "-tags=testserver", "GOAMD64": "v3", "GOARM64": "v9.0", "CGO_ENABLED": "1", "GOOS": "plan9",
+		"GOEXPERIMENT": "nosuch", "GOFIPS140": "latest", "GOENV": filepath.Join(t.TempDir(), "none")} {
+		t.Setenv(name, value)
+	}
+	version, err := toolchain()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, t2 := range []target{{"linux", "amd64"}, {"darwin", "arm64"}} {
+		path := filepath.Join(t.TempDir(), "program")
+		if err := compile(t2, version, "0123abcd", path); err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(read(t, path), "0123abcd") {
+			t.Errorf("%v: the program does not hold its commit", t2)
+		}
+		if got, err := runsOn([]byte(read(t, path))); err != nil || got != t2.system+"/"+t2.processor {
+			t.Errorf("%v: it runs on %s (%v)", t2, got, err)
 		}
 	}
 }

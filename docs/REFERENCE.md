@@ -39,6 +39,10 @@ Options are written in full; `--` alone is not understood.
 - A state file that cannot be used is named in an error of one line. Another program's
   SQLite database is one, and gets no tables of this server's.
 - An account name that is not UTF-8 can switch and approve nothing.
+- An operator is who `LOGNAME`, `USER`, `LNAME` or `USERNAME` says, the first that is set, or
+  else the account's name. `nonroot` can switch and approve nothing: it is the container
+  image's one account, which everybody in a container has.
+- `ticket-mcp version` names the commit that the program was made from.
 - The names of files are printed with characters that do not print made visible.
 
 **Cedar.** Earlier versions, written in Python, could decide with [Cedar](https://www.cedarpolicy.com)

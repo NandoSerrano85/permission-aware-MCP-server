@@ -91,10 +91,10 @@ go-fuzz:
 	done
 
 ## What a release is made of, in build/dist, and what the container image is made of, in
-## build/image. It publishes nothing.
+## build/image. It publishes nothing. CHANGES=1 allows a tree with changes in it, for a trial.
 release:
 	rm -rf build/dist build/image
-	$(GO) run ./internal/release --out build/dist --image build/image
+	$(GO) run ./internal/release --out build/dist --image build/image $(if $(CHANGES),--allow-changes)
 
 ## Everything CI runs, except the release's files on other systems.
 check: lint test eval quality agent-eval go-check

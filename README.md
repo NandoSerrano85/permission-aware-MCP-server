@@ -108,8 +108,17 @@ Once a version is released, there are four ways to get it without a checkout:
 | A desktop app that takes MCP bundles | The `.mcpb` file for macOS or Windows, from the same page |
 
 `SHA256SUMS` covers every file on the page. To check that a file was built by this
-repository's release workflow and not by someone else, use the GitHub CLI:
-`gh attestation verify <file> --repo NandoSerrano85/permission-aware-MCP-server`. The
+repository's release workflow and not by someone else, use the GitHub CLI, for a file or for
+the image:
+
+```bash
+release=NandoSerrano85/permission-aware-MCP-server/.github/workflows/release.yml
+gh attestation verify <file> --repo NandoSerrano85/permission-aware-MCP-server --signer-workflow "$release"
+gh attestation verify oci://ghcr.io/nandoserrano85/ticket-mcp:<version> --repo NandoSerrano85/permission-aware-MCP-server --signer-workflow "$release"
+```
+
+`ticket-mcp version` says which commit a program was made from. In that commit,
+`make release` makes the same files again, whatever system you are on. The
 programs are not signed with an Apple or Microsoft certificate, so macOS and Windows may
 warn about a copy downloaded with a browser, or refuse it. `go install` builds it on your
 own machine instead.
@@ -129,7 +138,7 @@ Connect it to an MCP client (synthetic tickets, user `alice`):
 ```
 
 It runs on the sample tickets and users until you point `TICKET_MCP_SCOPES` at your own
-scope file (an archive has one to start from, `scopes.example.toml`). Its state is kept in
+scope file (a download has one to start from, `scopes.example.toml`). Its state is kept in
 `~/.ticketmcp/`, or in the checkout when it is started from one.
 
 When the agent previews a change, approve it in your own terminal:
@@ -143,6 +152,11 @@ ticket-mcp audit verify        # is the log intact? also prints its head
 Both must use the same state. If the client starts the server in a checkout, run these there
 too, or set `TICKET_MCP_STATE` for both.
 
+**With the desktop bundle**, the server is inside the app, where a terminal does not find it.
+So whoever approves needs the download for their system too. Both keep their state in
+`~/.ticketmcp/`. If you chose a scope file in the app, set `TICKET_MCP_SCOPES` to it in the
+terminal, since it says how long a token lasts and who may approve.
+
 **In a container**, the state is in the volume at `/state`. Without a named one, the audit
 log goes with the container, and nothing can be approved. Approve from a second container
 with the same volume:
@@ -151,14 +165,24 @@ with the same volume:
 docker run --rm -i --mount type=volume,source=ticket-mcp,target=/state \
   -e TICKET_MCP_USER=alice ghcr.io/nandoserrano85/ticket-mcp:<version>
 docker run --rm -it --mount type=volume,source=ticket-mcp,target=/state \
-  ghcr.io/nandoserrano85/ticket-mcp:<version> approve chg_...
+  -e LOGNAME="$(id -un)" ghcr.io/nandoserrano85/ticket-mcp:<version> approve chg_...
 ```
 
-It runs as user 65532, which must be able to read a scope file that you mount.
+Everybody in a container has the same account, so `LOGNAME` is what the audit log and the
+rule of separate approvers go by. `approve`, `mode` and `auto-approve` are refused without it.
+With a scope file of your own, give these to both commands:
+
+```bash
+  --mount type=bind,source=/full/path/to/scopes.toml,target=/scopes.toml,readonly \
+  -e TICKET_MCP_SCOPES=/scopes.toml
+```
+
+The image's user, 65532, must be able to read that file.
 
 **On Windows**, each release is used for a sample session, a preview, an approval and a
-check of the log before it is published. The tests of the server's parts run there too, and
-those of its commands on Linux and macOS only.
+commit before it is published, and its log is checked. The tests of the server's parts run
+there too, but for signed checkpoints. Those and the tests of its commands run on Linux and
+macOS only.
 Keep the state file where only you can read it: the server sets its permissions on the other
 systems, and cannot on Windows. For the same reason it neither makes a signing key for
 checkpoints there nor uses one. A key file named by `SERVICENOW_JWT_KEY_FILE` it does use,

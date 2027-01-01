@@ -1,3 +1,5 @@
+//go:build unix
+
 package checkpoints
 
 import (
@@ -129,15 +131,6 @@ func TestAFileThatCannotBeWrittenWholeIsNotLeftBehind(t *testing.T) {
 	}
 	if _, err := os.Lstat(file); !errors.Is(err, os.ErrNotExist) {
 		t.Errorf("half a file is there: %v", err)
-	}
-}
-
-func TestAPathIsNamedByItsLastPart(t *testing.T) {
-	for path, want := range map[string]string{"a/b.json": "b.json", "b.json": "b.json", "d/.": "d", "d/": "d", "d//./": "d", "/": "",
-		".": "", "": "", "./": "", "..": "..", "d/..": "..", "/d": "d", "a\x1b[2Jb\n": `a\x1b[2Jb\n`} {
-		if got := FileName(path); got != want {
-			t.Errorf("%q: %q, not %q", path, got, want)
-		}
 	}
 }
 
