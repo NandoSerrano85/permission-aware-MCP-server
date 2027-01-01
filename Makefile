@@ -110,9 +110,9 @@ tools-snapshot: setup
 tracker-tool-list:
 	TICKET_MCP_BACKEND=tracker go run ./cmd/ticket-mcp tools --json > docs/tracker-tool-list.json
 
-## Read-only checks against YOUR ServiceNow instance. Needs the three SERVICENOW_ variables.
-live-check: setup
-	$(PY) scripts/live_check.py
+## Read-only checks against YOUR ServiceNow instance, or the system TICKET_MCP_BACKEND names.
+live-check:
+	@TICKET_MCP_BACKEND="$${TICKET_MCP_BACKEND:-servicenow}" $(GO) run ./cmd/ticket-mcp live-check
 
 clean:
 	rm -rf state results .pytest_cache .mypy_cache .ruff_cache .coverage

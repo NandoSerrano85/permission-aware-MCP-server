@@ -127,7 +127,7 @@ func problem(format string, args ...any) error { return cliError(fmt.Sprintf(for
 
 var errBroken = errors.New("the audit chain is broken")
 
-const usage = `usage: ticket-mcp {serve,approve,mode,auto-approve,reviews,state,tools,approvals,audit,demo} ...
+const usage = `usage: ticket-mcp {serve,approve,mode,auto-approve,reviews,state,tools,approvals,audit,live-check,demo} ...
 
   serve                          run the MCP server on stdio
         [--http]                 serve over HTTP instead, with an access token on each request
@@ -155,11 +155,13 @@ const usage = `usage: ticket-mcp {serve,approve,mode,auto-approve,reviews,state,
         [--after-seq N]          export: only entries after entry N
         [--log-name NAME]        checkpoint and export: the log's name
         [--out FILE]             checkpoint: write it to this new file
+  live-check                     read from your ServiceNow, Jira or Zendesk, and say whether it answers
+                                 as this server expects; writes nothing and prints no ticket text
   demo [--state FILE]            one scripted session on synthetic tickets (state/demo.sqlite)
 
 With PostgreSQL state, serve --http serves every tenant that TICKET_MCP_TENANTS names, each
 under /t/NAME/ and with its own settings behind its prefix, such as TENANT_ACME__TICKET_MCP_SCOPES.
-approve, mode, auto-approve, reviews and audit act on the one tenant that TICKET_MCP_TENANT
+approve, mode, auto-approve, reviews, audit and live-check act on the one tenant that TICKET_MCP_TENANT
 names, and are refused without it where TICKET_MCP_TENANTS is set.
 
 This is the Go server, which has no Cedar policies. Settings come from TICKET_MCP_* environment variables.
@@ -333,10 +335,15 @@ func (a *App) run(args []string) error {
 			return err
 		}
 		return a.audit(p)
+	case "live-check":
+		if _, err := a.arguments(rest, 0, nil, nil); err != nil {
+			return err
+		}
+		return a.liveCheck()
 	case "policy":
 		return problem("this server has no policy command: it has no Cedar policies, and the scope file alone decides")
 	}
-	return problem("unknown command %s; this build has serve, approve, mode, auto-approve, reviews, state, tools, approvals, audit and demo", domain.Repr(command))
+	return problem("unknown command %s; this build has serve, approve, mode, auto-approve, reviews, state, tools, approvals, audit, live-check and demo", domain.Repr(command))
 }
 
 var negative = regexp.MustCompile(`^-(\d+|\d*\.\d+)$`)
