@@ -63,8 +63,12 @@ def test_the_reference_cleaner_agrees_with_what_the_go_server_is_held_to() -> No
         for first, last in vectors["unicode"]["clean_text_removes"]
         for code in range(first, last + 1)
     }
+    # An older Python does not know the characters that Unicode has added since.
+    newer = {n for n in gone if unicodedata.category(chr(n)) == "Cn"}
+    assert not newer or unicodedata.unidata_version < "16"
     # A return alone becomes a newline, which is not in the list either.
-    assert gone == {n for n in range(sys.maxunicode + 1) if not quality.reference_clean(chr(n))}
+    cleaned = {n for n in range(sys.maxunicode + 1) if not quality.reference_clean(chr(n))}
+    assert gone - newer == cleaned
 
 
 def test_generated_data_is_repeatable_and_has_every_kind_of_ticket() -> None:
