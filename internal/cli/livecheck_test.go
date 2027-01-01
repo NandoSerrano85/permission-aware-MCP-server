@@ -97,7 +97,8 @@ func TestTheLiveCheckReadsZendesk(t *testing.T) {
 		t.Fatal(code, shown)
 	}
 	onlyRead(t, system)
-	holds(t, shown, "  customer-visible comments returned: yes", "  to 'pending': possible", "live read checks passed")
+	holds(t, shown, "  customer-visible comments returned: yes", "  priority: filled in 1 of 1",
+		"  whether a ticket could take the scope file's states: NOT CHECKED, Zendesk says so only when", "live read checks passed")
 }
 
 func TestTheLiveCheckReadsServiceNowAsTheSharedAccountOrAsOnePerson(t *testing.T) {
@@ -107,7 +108,9 @@ func TestTheLiveCheckReadsServiceNowAsTheSharedAccountOrAsOnePerson(t *testing.T
 	if code != exitOK {
 		t.Fatal(code, shown)
 	}
-	holds(t, shown, "  state: filled in 1 of 1", "  internal notes returned: no (no is expected only if it has none)", "live read checks passed")
+	holds(t, shown, "  state: filled in 1 of 1", "  priority: filled in 1 of 1",
+		"  the scope file's states and priorities: NOT CHECKED. A risk rule with a name the instance does",
+		"  internal notes returned: no (no is expected only if it has none)", "live read checks passed")
 
 	each := map[string]string{
 		"SERVICENOW_INSTANCE_URL": instanceURL, "SERVICENOW_AUTH": "per-user", "SERVICENOW_CLIENT_ID": "client-0001",
@@ -122,6 +125,80 @@ func TestTheLiveCheckReadsServiceNowAsTheSharedAccountOrAsOnePerson(t *testing.T
 	code, shown = check(t, "servicenow", "Service Desk", `"New"`, with(each, "TICKET_MCP_USER", "alice"), instance)
 	if seen := instance.seen(); code != exitOK || len(seen) < 2 || seen[0] != "exchange alice.n" || seen[1] != "Bearer tok-alice.n" {
 		t.Fatal(code, shown, seen)
+	}
+}
+
+// Each system's failures, in the words an operator would get, and nothing written.
+func TestTheLiveCheckOfServiceNowOrZendeskFails(t *testing.T) {
+	shared := map[string]string{"SERVICENOW_INSTANCE_URL": instanceURL, "SERVICENOW_USER": "svc_user", "SERVICENOW_PASSWORD": password}
+	for _, c := range []struct {
+		instance *standIn
+		group    string
+		code     int
+		says     string
+	}{
+		{&standIn{status: 401}, "Service Desk", exitError, "the check stopped: ticketing system refused the account's credentials or role"},
+		{&standIn{limited: true}, "Service Desk", exitError, "the check stopped: "},
+		{&standIn{}, "Network", exitBroken, "group filter: 1 of 1 outside"},
+	} {
+		code, shown := check(t, "servicenow", c.group, `"New"`, shared, c.instance)
+		if code != c.code || !strings.Contains(shown, c.says) || strings.Contains(shown, "passed") {
+			t.Error(code, shown)
+		}
+	}
+	for _, c := range []struct {
+		path  string
+		group string
+		code  int
+		says  string
+	}{
+		{"/oauth/tokens", "Support", exitError, "gave no token"},
+		{"/api/v2/search", "Support", exitError, "the check stopped: "},
+		{"", "Nobody", exitError, "the scope file does not fit Zendesk"},
+	} {
+		site := &desk{status: "open", comments: []map[string]any{}}
+		refused := false
+		system := &standin.System{Handle: func(seen standin.Sent) *standin.Answer {
+			if seen.Path == c.path {
+				refused = true
+				return &standin.Answer{Status: 403, Body: `{}`}
+			}
+			return site.zendesk(seen)
+		}}
+		code, shown := check(t, "zendesk", c.group, `"pending"`, zendeskAccount, system)
+		if code != c.code || !strings.Contains(shown, c.says) || strings.Contains(shown, "passed") || refused != (c.path != "") {
+			t.Error(code, shown)
+		}
+		onlyRead(t, system)
+	}
+}
+
+func TestTheLiveCheckIsOfOneTenantWithItsOwnSettings(t *testing.T) {
+	site := &desk{status: "Open", comments: []map[string]any{}}
+	settings := twoTenants(t, map[string]string{"TICKET_MCP_TENANT": "acme", "TENANT_ACME__TICKET_MCP_BACKEND": "jira"})
+	for name, value := range jiraAccount {
+		settings["TENANT_ACME__"+name] = value
+	}
+	if err := os.WriteFile(settings["TENANT_ACME__TICKET_MCP_SCOPES"],
+		[]byte("[users.alice]\nassignment_groups = [\"ITS\"]\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range []struct {
+		change []string
+		code   int
+		says   string
+	}{
+		{nil, exitOK, "live read checks passed"},
+		{[]string{"TICKET_MCP_TENANT", ""}, exitError, "set TICKET_MCP_TENANT to the tenant this is for"},
+		{[]string{"JIRA_EMAIL", "bot@example.com"}, exitError, "JIRA_EMAIL"}, // what is wrong, and not that there is no backend
+	} {
+		app, out, said := tenantApp(with(settings, c.change...))
+		app.Transport = &standin.System{Handle: site.jira}
+		app.Wait = func(time.Duration) bool { return false }
+		code := app.Run([]string{"live-check"})
+		if shown := out.String() + said.String(); code != c.code || !strings.Contains(shown, c.says) || strings.Contains(shown, "set TICKET_MCP_BACKEND") {
+			t.Error(code, shown)
+		}
 	}
 }
 

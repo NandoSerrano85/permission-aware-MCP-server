@@ -91,8 +91,8 @@ without one: it then builds the Python server inside the eval's own process.
 python -m evals run --server "python -m evals.testserver" --out results/eval/process.jsonl
 ```
 
-`make eval` runs the cases both ways on the Python server, and `make go-check` runs them on
-the Go one. A program that does not start is an error (exit 2), not a failed run. The
+`make eval` runs the cases on the Go server. `make eval-python` runs them both ways on the
+Python one, for as long as its source is here. A program that does not start is an error (exit 2), not a failed run. The
 program must be a **test build**: the release command plus three things it must never ship
 with.
 

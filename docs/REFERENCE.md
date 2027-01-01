@@ -5,6 +5,7 @@ The limits, the exact behaviour and the edges of each part of the server. The
 running it, and for finding out why it refused something.
 
 - [Command line](#command-line)
+- [The tools and the scope file](#the-tools-and-the-scope-file)
 - [Remote mode](#remote-mode)
 - [Several tenants](#several-tenants)
 - [The approval page](#the-approval-page)
@@ -40,35 +41,70 @@ Options are written in full; `--` alone is not understood.
   SQLite database is one, and gets no tables of this server's.
 - An account name that is not UTF-8 can switch and approve nothing.
 - An operator is who `LOGNAME`, `USER`, `LNAME` or `USERNAME` says, the first that is set, or
-  else the account's name. `nonroot` can switch and approve nothing: it is the container
+  else the account's name. Nothing checks it, and `may_approve` is not asked for in a
+  terminal. So "different operators" means different names there, and whoever has a shell on
+  the state can give two. On the approval page, in Slack and by push an operator is who
+  signed in. `nonroot` can switch and approve nothing: it is the container
   image's one account, which everybody in a container has.
 - `ticket-mcp version` names the commit that the program was made from.
 - The names of files are printed with characters that do not print made visible.
 
 **Cedar.** Earlier versions, written in Python, could decide with [Cedar](https://www.cedarpolicy.com)
-policies. This server cannot: the scope file alone decides. It refuses to start while
+policies. This server cannot: the scope file alone decides. `serve` refuses to start while
 `TICKET_MCP_CEDAR_POLICIES` is set, or `TICKET_MCP_POLICY_ENGINE` to anything but `scopes`,
-because starting would leave off a rule somebody relies on. What those rules were most
-often for can be had otherwise:
+because starting would leave off a rule somebody relies on. A setting that is empty or only
+spaces counts as not set. Three common rules, and what comes nearest:
 
 | The rule | Instead |
 |---|---|
-| A critical ticket's state is left to people | `high_risk_priorities` under `[approvals]`: two to five operators decide, none of them the person who asked |
-| Nobody closes a ticket through an agent | Leave the state out of `may_set_states`, or put it in `high_risk_states` |
+| A critical ticket's state is left to people | Nothing forbids it here. `high_risk_priorities` under `[approvals]` has two to five operators approve it first, none of them the person who asked; the agent still makes the change, and a note on such a ticket needs them too |
+| Nobody closes a ticket through an agent | Leave the state out of `may_set_states`. `high_risk_states` does not forbid it: it asks for more approvals |
 | No move from one state straight to another | A rule in the ticketing system. The server reads the ticket again after each write and reports one that did not land |
+
+Cedar could also hide a ticket from reads and from search by any of its fields. Here only a
+user's groups and tools do that, and nothing replaces the rest.
+
+## The tools and the scope file
+
+| What | Limit |
+|---|---|
+| A search term | 100 characters |
+| Results of one search | 20, and a cursor for more |
+| A work note | 2,000 characters |
+| A state | 40 characters |
+| The text of a ticket or an article in an answer | Cut at 2,000 characters, and marked as cut |
+
+`[limits]` in the scope file, and what holds without it:
+
+| Key | Default |
+|---|---|
+| `calls_per_minute` | 60 for each user |
+| `all_users_calls_per_minute` | 600 for all together |
+| `pending_change_minutes` | 10, in which a change can be approved and committed |
+| `approval_token_minutes` | 5 |
+| `search_cursor_minutes` | 10 |
+
+The server does not start with a section it does not know, or with such a key in `[limits]`, in
+`[approvals]` or under a user, since a misspelled one would turn off what it was meant to say.
+
+`TICKET_MCP_STATE_SCHEMA` names the PostgreSQL schema that holds the state, `public` unless
+set. Set and empty, it is refused.
 
 ## Remote mode
 
 | What | Limit | When it is passed |
 |---|---|---|
-| Request body | `TICKET_MCP_MAX_MESSAGE_BYTES`, 4 MiB unless set | `413` |
-| Request headers | 64 KiB | `431` |
+| Request body | `TICKET_MCP_MAX_MESSAGE_BYTES`, 4 MiB unless set, and at least 65,536 | `413` |
+| Request headers | 64 KiB, and a few more that the HTTP library allows | `431` |
 | Sending the headers | 10 seconds | The connection is closed |
 | Sending the whole request | 1 minute | `408` |
 | Reading an answer | 30 seconds | The connection is closed |
 | An idle connection | 2 minutes | The connection is closed |
 | A signing key since it was fetched | 5 minutes | The keys are fetched again; a withdrawn key is refused |
 | Stopping (`SIGTERM`, `SIGINT`) | 30 seconds for requests under way | They are cut off, and the exit status is 2 |
+
+`TICKET_MCP_ALGORITHMS` lists the signature algorithms a token may have, separated by commas:
+`RS256,ES256` unless set. Only asymmetric ones are accepted.
 
 Stopping ends open subscriptions at once. A second signal ends the server at once.
 
@@ -124,8 +160,8 @@ whoever the scope file gives the token's `sub` to, compared exactly: nothing is 
 or folded, so a subject that only looks like an operator's is nobody, and two users may
 not share a subject. One operator approving twice counts once, however close together.
 
-Before anyone has signed in, the server reads a request's path and its `Authorization`
-header and nothing else: the query and the body are not read, the access log keeps 200
+Before anyone has signed in, the server reads a request's path, its `Authorization` header
+and, with tracing on, its `Traceparent`, and nothing else: the query and the body are not read, the access log keeps 200
 characters of the path and no header, and nothing is written to the audit log. The page's
 API sends no `Access-Control` header and sets no cookie, so a page on another site cannot
 call it with an operator's sign-in.
@@ -187,7 +223,7 @@ What a "no" does:
   holds for the operator who gave that approval too, so to be rid of a prompt that is no
   longer needed, let it run out. Until then, or until the change is committed, no other push
   goes to that phone. The audit log says that the "no" overrules the approval.
-- A "no" that the server reads up to three seconds before the push runs out is a rejection.
+- A "no" that the server reads at least three seconds before the push runs out is a rejection.
   Read later, it is not: some providers, Auth0 among them, use the same answer for a request
   that ran out. Setting the machine's clock back while a push waits does not move that line.
   Setting it forward can end a push early, which the audit log calls `push-expired`.
@@ -246,8 +282,9 @@ second, one second and two, or after as long as the site says if that is longer.
 to answer, or when asking again would not help: an account that is refused, a redirect, an
 answer in the wrong shape. Then it stops and says why. With several tenants, each is given
 this time at once, and one that fails is left out instead. Under a supervisor that restarts
-it, set a delay between restarts. After startup no call is ever made twice on a failure, so
-that no change is written twice.
+it, set a delay between restarts. After startup a call that failed is not made again, so that
+no change is written twice. The one exception is an answer of 401 where the server can fetch a
+new token: it does so once and sends the call again, since a 401 means that nothing was done.
 
 What they accept:
 

@@ -74,7 +74,7 @@ func TestNoOneCanChangeDeleteOrTruncateAnAuditEntry(t *testing.T) {
 	state := opened(t, "postgres", schema)
 	appended(t, state, "d")
 	// The owner, a superuser here.
-	refusedWith(t, pgURL, schema, "P0001",
+	refusedWith(t, pgURL(), schema, "P0001",
 		"UPDATE audit SET detail = 'edited'", "DELETE FROM audit", "TRUNCATE audit",
 		"UPDATE audit_head SET seq = 0", "DELETE FROM audit_head")
 	same(t, intact(t, state)[0].Detail, "d")
@@ -86,13 +86,13 @@ func newRole(t *testing.T, schema string) string {
 	role := hexName("r_")
 	owner(t, "CREATE ROLE "+role+" NOLOGIN")
 	t.Cleanup(func() { owner(t, "DROP OWNED BY "+role, "DROP ROLE "+role) })
-	_, err := postgres.Migrate(pgURL, schema, role)
+	_, err := postgres.Migrate(pgURL(), schema, role)
 	must(t, err)
 	separator := "?"
-	if strings.Contains(pgURL, "?") {
+	if strings.Contains(pgURL(), "?") {
 		separator = "&"
 	}
-	return pgURL + separator + "options=-c%20role%3D" + role
+	return pgURL() + separator + "options=-c%20role%3D" + role
 }
 
 func TestTheServerRoleHasOnlyItsGrants(t *testing.T) {
@@ -148,7 +148,7 @@ func TestAnotherTenantsRowsAreNeitherSeenNorTouched(t *testing.T) {
 	appended(t, state, "ours")
 	same(t, len(intact(t, state)), 1)
 
-	conn, err := pgx.Connect(context.Background(), pgURL)
+	conn, err := pgx.Connect(context.Background(), pgURL())
 	must(t, err)
 	defer func() { _ = conn.Close(context.Background()) }()
 	var kept, seq int
@@ -159,11 +159,11 @@ func TestAnotherTenantsRowsAreNeitherSeenNorTouched(t *testing.T) {
 
 func TestARoleAboveRowLevelSecurityIsRefusedBesideAnotherTenant(t *testing.T) {
 	schema := newSchema(t)
-	state, err := postgres.Open(pgURL, schema, postgres.Wait) // a superuser, but there is no one to keep apart
+	state, err := postgres.Open(pgURL(), schema, postgres.Wait) // a superuser, but there is no one to keep apart
 	must(t, err)
 	must(t, state.Close())
 	owner(t, "SET search_path TO "+schema+addTenant)
-	_, err = postgres.Open(pgURL, schema, postgres.Wait)
+	_, err = postgres.Open(pgURL(), schema, postgres.Wait)
 	unavailable(t, err, "bypasses row-level security")
 }
 
@@ -208,7 +208,7 @@ func unavailable(t *testing.T, err error, part string) {
 func TestAnOldOrMissingSchemaIsRefusedUntilMigratedAndKeepsItsRows(t *testing.T) {
 	needsPostgres(t)
 	schema := hexName("t_")
-	_, err := postgres.Open(pgURL, schema, postgres.Wait)
+	_, err := postgres.Open(pgURL(), schema, postgres.Wait)
 	unavailable(t, err, "is at version 0; this server needs 7. Run `ticket-mcp state migrate`")
 	first, err := os.ReadFile("postgres/sql/001_initial.sql")
 	must(t, err)
@@ -216,10 +216,10 @@ func TestAnOldOrMissingSchemaIsRefusedUntilMigratedAndKeepsItsRows(t *testing.T)
 	owner(t, "CREATE SCHEMA "+schema, strings.ReplaceAll(string(first), "{schema}", schema),
 		"INSERT INTO "+schema+`.pending (change_id, "user", ticket_number, ticket_sys_id, ticket_version, `+
 			"fingerprint, created_at, expires_at) VALUES ('chg_old', 'alice', 'INC1', 's', '1', 'f', 1, 2)")
-	_, err = postgres.Open(pgURL, schema, postgres.Wait)
+	_, err = postgres.Open(pgURL(), schema, postgres.Wait)
 	unavailable(t, err, "version 1; this server needs 7")
 	for range 2 { // migrating again changes nothing
-		version, err := postgres.Migrate(pgURL, schema, "")
+		version, err := postgres.Migrate(pgURL(), schema, "")
 		must(t, err)
 		same(t, version, 7)
 	}
@@ -227,7 +227,7 @@ func TestAnOldOrMissingSchemaIsRefusedUntilMigratedAndKeepsItsRows(t *testing.T)
 	old := found(t, state, "chg_old")
 	same(t, []any{old.Outcome == nil, old.Risk, old.ApprovalsNeeded}, []any{true, "normal", 1})
 	owner(t, "INSERT INTO "+schema+".schema_version (version) VALUES (8)")
-	_, err = postgres.Open(pgURL, schema, postgres.Wait)
+	_, err = postgres.Open(pgURL(), schema, postgres.Wait)
 	unavailable(t, err, "version 8; this server needs 7")
 }
 
@@ -296,7 +296,7 @@ func listen(t *testing.T, address string, serve func(net.Conn)) (url, at string,
 	}
 	t.Cleanup(stop)
 	at = listener.Addr().String()
-	real, err := pgx.ParseConfig(pgURL)
+	real, err := pgx.ParseConfig(pgURL())
 	must(t, err)
 	return "postgresql://" + real.User + ":" + secret + "@" + at + "/" + real.Database + "?sslmode=disable", at, stop
 }
@@ -304,7 +304,7 @@ func listen(t *testing.T, address string, serve func(net.Conn)) (url, at string,
 // relay passes a connection on to the test database.
 func relay(conn net.Conn) {
 	defer func() { _ = conn.Close() }()
-	config, err := pgx.ParseConfig(pgURL)
+	config, err := pgx.ParseConfig(pgURL())
 	if err != nil {
 		return
 	}

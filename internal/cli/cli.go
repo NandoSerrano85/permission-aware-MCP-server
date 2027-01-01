@@ -973,6 +973,12 @@ func (a *App) open(w *wiring) (closeAll func(), err error) {
 			return nil, err
 		}
 	}
+	if w.config.Tracker == nil { // a tracker's proposals are kept for longer
+		if err := service.Forget(state, a.Clock()); err != nil {
+			closeAll()
+			return nil, err
+		}
+	}
 	w.config.State = state
 	return closeAll, nil
 }

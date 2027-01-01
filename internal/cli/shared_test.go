@@ -22,6 +22,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/NandoSerrano85/permission-aware-MCP-server/internal/adapters/sqlite"
 	"github.com/NandoSerrano85/permission-aware-MCP-server/internal/adapters/standin"
 	"github.com/NandoSerrano85/permission-aware-MCP-server/internal/domain"
 	"github.com/NandoSerrano85/permission-aware-MCP-server/internal/ports"
@@ -648,4 +649,35 @@ func checkedAccount(app *App, kind string, policy *domain.ScopePolicy) (ports.Ti
 		return nil, err
 	}
 	return backend, nil
+}
+
+// The text of a note does not wait for somebody to preview a change again: a server that
+// starts deletes what is long expired.
+func TestAServerThatStartsForgetsWhatIsLongExpired(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "state.sqlite")
+	state, err := sqlite.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now, note := float64(time.Now().Unix()), "a note"
+	for id, expired := range map[string]float64{"chg_old": now - 3700, "chg_recent": now - 3500} {
+		if err := state.AddPending(domain.PendingChange{ChangeID: id, User: "alice", TicketNumber: "INC0010001", TicketSysID: "s",
+			TicketVersion: "1", Change: domain.Change{WorkNote: &note}, Fingerprint: strings.Repeat("a", 64),
+			CreatedAt: expired - 600, ExpiresAt: expired, Risk: domain.Normal, ApprovalsNeeded: 1}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	_ = state.Close()
+	site := &desk{status: "Open"}
+	s := serve(t, site.jira, "ITS", "", with(jiraAccount, "TICKET_MCP_BACKEND", "jira", "TICKET_MCP_STATE", path))
+	s.stop()
+	if state, err = sqlite.Open(path); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = state.Close() }()
+	old, err := state.Pending("chg_old")
+	recent, also := state.Pending("chg_recent")
+	if err != nil || also != nil || old != nil || recent == nil {
+		t.Error(old, recent, err, also, s.stderr)
+	}
 }

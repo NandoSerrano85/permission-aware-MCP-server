@@ -52,8 +52,8 @@ Run it in a tenant or realm made for testing, with users made for testing.
 | Reject on the phone | The change is closed, and a commit says an operator rejected it. No push goes out for that requester for ten minutes |
 | Ignore a push until it runs out | The audit log says `push-expired`, not `refused`. The change can still be approved on the page |
 | Approve on the page while the phone is still asking, then approve on the phone | The page's token is the one that works. The phone's answer changes nothing |
-| Go server only: approve on the page while the phone is still asking, do not commit, wait a minute, then reject on the phone | Within one interval the change is closed, and a commit with the page's token says an operator rejected it. The audit log says the "no" overrules the approval |
-| Go server only: reject on the phone in the last half minute before the push runs out | The audit log says `refused`, not `push-expired`. In the very last interval it may say `push-expired`: the server does not ask again |
+| Approve on the page while the phone is still asking, do not commit, wait a minute, then reject on the phone | Within one interval the change is closed, and a commit with the page's token says an operator rejected it. The audit log says the "no" overrules the approval |
+| Reject on the phone in the last half minute before the push runs out | The audit log says `refused`, not `push-expired`. In the very last interval it may say `push-expired`: the server does not ask again |
 | Stop the server while a phone is asking, start it, then approve on the phone | Nothing is approved. The change still waits for the page |
 
 ## 4. Showing the whole change

@@ -39,6 +39,8 @@ func TestAScopeFileThatIsWrongIsRefusedAndSaysWhere(t *testing.T) {
 		{alice + "may_approve = true\npush_approvals = true", "users.alice.push_approvals needs may_approve and a subject"},
 		{alice + "subject = \"s\"\npush_approvals = true", "users.alice.push_approvals needs may_approve and a subject"},
 		{alice + `push_login_hint = "a"`, "users.alice.push_login_hint must be a non-empty string, with push_approvals"},
+		{"[aprovals]\nhigh_risk_approvers = 2\n[limit]", "unknown sections: ['aprovals', 'limit'] (there are users, limits and approvals)"},
+		{alice + "servise = true\nmay_set_state = [\"New\"]", "users.alice has unknown keys: ['may_set_state', 'servise']"},
 		{"limits = 5", "limits must be a table"},
 		{"[limits]\ncalls_per_minutes = 5", "limits.calls_per_minutes is not a known whole-number limit"},
 		{"[limits]\ncalls_per_minute = 5.5", "limits.calls_per_minute is not a known whole-number limit"},

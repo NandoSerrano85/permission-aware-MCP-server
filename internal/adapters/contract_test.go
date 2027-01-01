@@ -32,7 +32,9 @@ import (
 	"github.com/NandoSerrano85/permission-aware-MCP-server/internal/service"
 )
 
-var pgURL = os.Getenv("TICKET_MCP_TEST_POSTGRES_URL")
+// pgURL is read by the tests and not before them, or Go's test cache would not notice that it
+// was set, and would show an old "ok" with these tests skipped.
+func pgURL() string { return os.Getenv("TICKET_MCP_TEST_POSTGRES_URL") }
 
 const child = "TICKET_MCP_TEST_STATE_CHILD" // "job|kind|where|n"
 
@@ -46,7 +48,7 @@ func open(kind, where string) (store, error) {
 	if kind == "sqlite" {
 		return sqlite.Open(where)
 	}
-	return postgres.Open(pgURL, where, postgres.Wait)
+	return postgres.Open(pgURL(), where, postgres.Wait)
 }
 
 // TestMain lets the tests run this binary as another process working on the same store.
@@ -112,7 +114,7 @@ func hexName(prefix string) string {
 // owner runs statements as the test database's owner, a superuser.
 func owner(t *testing.T, statements ...string) {
 	t.Helper()
-	conn, err := pgx.Connect(context.Background(), pgURL)
+	conn, err := pgx.Connect(context.Background(), pgURL())
 	must(t, err)
 	defer func() { _ = conn.Close(context.Background()) }()
 	for _, statement := range statements {
@@ -124,7 +126,7 @@ func owner(t *testing.T, statements ...string) {
 
 func needsPostgres(t *testing.T) {
 	t.Helper()
-	if pgURL == "" {
+	if pgURL() == "" {
 		t.Skip("TICKET_MCP_TEST_POSTGRES_URL is not set")
 	}
 }
@@ -134,7 +136,7 @@ func newSchema(t *testing.T) string {
 	t.Helper()
 	needsPostgres(t)
 	schema := hexName("t_")
-	_, err := postgres.Migrate(pgURL, schema, "")
+	_, err := postgres.Migrate(pgURL(), schema, "")
 	must(t, err)
 	t.Cleanup(func() { owner(t, "DROP SCHEMA "+schema+" CASCADE") })
 	return schema
@@ -772,5 +774,39 @@ func TestPostgresKeepsTheContract(t *testing.T) {
 			at := place{"postgres", newSchema(t)}
 			c.test(t, opened(t, at.kind, at.where), at)
 		})
+	}
+}
+
+// A note can be about a person. Once its change is purged no copy of it is left in the file.
+func TestTheTextOfAPurgedChangeIsNotLeftInTheSQLiteFile(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "state.sqlite")
+	holds := func(word string) bool {
+		found, err := filepath.Glob(path + "*")
+		must(t, err)
+		for _, name := range found {
+			data, err := os.ReadFile(name)
+			must(t, err)
+			if strings.Contains(string(data), word) {
+				return true
+			}
+		}
+		return false
+	}
+	for _, stop := range []bool{false, true} {
+		state, err := sqlite.Open(path)
+		must(t, err)
+		if !stop {
+			must(t, state.AddPending(pending("chg_1", 2_000)))
+			must(t, state.Close())
+			if !holds("checked the logs") {
+				t.Fatal("the note is not where this test looks for it")
+			}
+			continue
+		}
+		must(t, state.PurgePending(2_001))
+		must(t, state.Close())
+	}
+	if holds("checked the logs") {
+		t.Error("the note is still in the file")
 	}
 }

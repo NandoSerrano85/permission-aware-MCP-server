@@ -39,7 +39,7 @@ that evidence disappears.
 | R | A refused or crashed call leaves no trace | Every call with an id to answer is logged and counted against the rate limit, including unknown tools, bad arguments, crashes, and calls refused as malformed, for the wrong protocol version or before the handshake (C09). Messages that are not calls it can answer are listed under "Out of scope" |
 | I | Learning which hidden tickets exist | Same answer for hidden and missing; search filters before the limit, and pages are filled with in-scope tickets only (C03, C14) |
 | D | A loop floods the backend | Per-user and all-users call limits counted in the shared state store, so replicas cannot multiply them (C11) |
-| E | The model approves its own change | No token ever crosses this boundary; approval happens at the terminal (C01, C04) |
+| E | The model approves its own change | Approval happens where the model cannot reach: in a terminal, on the approval page, in Slack or on the operator's phone. A token crosses this boundary only for a low-risk change while an operator has automatic approval on (C01, C04, C21) |
 | E | A change the per-user lists allow but the ticket's state or priority should not, such as a critical ticket closed by an agent | The scope file's high-risk states and priorities need two to five operators, none of them the person who asked (C21). **What remains:** no rule here can depend on the state a ticket is in now; that is the ticketing system's to enforce, and a write it undoes is reported (C20) |
 
 **2. Ticketing system → model (ticket text).** Text written by anyone with a ticket.
@@ -57,7 +57,7 @@ that evidence disappears.
 | T | The pending change is edited after the operator approves it | The token's stored hash is bound to the change's fingerprint; approval refuses a change altered since it was shown (C04) |
 | T | The ticket changes between approval and commit | The fingerprint covers the ticket's version (C05) |
 | R | An approval or mode change with no record | Both are logged with the operator's login name. In the container image, where everybody has one account, the operator gives a name, and is refused without one (C09, C12) |
-| E | One operator, or the person who asked, decides a change too risky for one person | High-risk changes need two to five different operators, none of them the requester; the number is fixed in the change's fingerprint (C21) |
+| E | One operator, or the person who asked, decides a change too risky for one person | High-risk changes need two to five different operators, none of them the requester; the number is fixed in the change's fingerprint (C21). **What remains:** in a terminal an operator's name is the account's own word for itself, and whoever has a shell on the state can be two operators. Use the approval page, Slack or push where the rule matters |
 | E | Automatic approval lets a model write on its own | Off unless an operator switches it on; covers only low-risk changes (a note, no state, on the priorities named); every one is logged and the ticket names it (C21) |
 
 **4. Server → ServiceNow (HTTPS).**
@@ -69,9 +69,10 @@ that evidence disappears.
 | R | The ticket's history names only the shared account, so nobody can tell who asked or who approved | Every write adds a note naming the requester, the approver and the change, shown in the preview; per-user mode makes ServiceNow itself record the requester (C19) |
 | E | The shared account lets one user act with another's or broader rights | Per-user mode calls ServiceNow as each person, under their own roles and ACLs; a user with no ServiceNow account reaches nothing, and the server refuses to start with a shared account alongside (C19) |
 | D | One user trips ServiceNow's rate limit, and every process keeps retrying on the shared account | A 429 holds the account in the shared store until its `Retry-After`; calls on it are refused without being sent (C11) |
-| I | The signing key or client secret leaks | Environment and a key file readable by its owner only; never in errors, logs or `repr`; a token endpoint's reply is not repeated (C10, C19) |
+| I | The signing key or client secret leaks | Environment and a key file readable by its owner only; never in errors or logs; a token endpoint's reply is not repeated (C10, C19) |
 | T | ServiceNow answers a write with success but the ticket does not show it (a business rule or data policy undid it), or with an error after it landed | The ticket is read again after every write; only a re-read that shows the change is reported as confirmed, and a difference is an error logged as `mismatch` (C20) |
 | R | A client retries a commit whose answer was lost; a refusal reads as a failure and the agent proposes the change again | A repeat with the right token writes nothing and returns the first answer, logged as `repeated` (C20) |
+| T | The scope file spells a state or priority otherwise than the instance does, and a risk rule never applies | **What remains:** ServiceNow is not asked, at startup or by `live-check`. The [checklist](SERVICENOW_SANDBOX_CHECKLIST.md) has a row for it |
 
 **4a. Server → Jira Service Management or Zendesk (HTTPS).** The same duties as above,
 over an API with different ways to get them wrong. Both use one integration account.
@@ -86,7 +87,7 @@ over an API with different ways to get them wrong. Both use one integration acco
 | T | Markup in an approved note becomes a link, mention or image the operator did not see | Jira: posted inside `{noformat}`, and a note holding that tag is refused. Zendesk: sent as escaped, preformatted HTML, and a note holding a placeholder is refused (C32) |
 | T | The scope file names a project, group, state or priority the system does not have, and a risk rule never applies | The system is asked at startup, and the server does not start, or does not serve that tenant, if a name is missing or it cannot be asked. Later changes there are not noticed until a restart (C33) |
 | T | An approval is spent on a change Jira cannot make, or takes a different transition than intended | The preview refuses a status with no transition, one needing a field, or several unless one is named (C33) |
-| I | The Zendesk client secret or a token leaks | Environment only; sent only to the account's own `/oauth/tokens`, never in errors, logs or `repr`; a refusal's body is not repeated (C10, C33) |
+| I | The Zendesk client secret or a token leaks | Environment only; sent only to the account's own `/oauth/tokens`, never in errors or logs; a refusal's body is not repeated (C10, C33) |
 | T | A Jira change stops between its note and its transition | The note goes first; the re-read reports the state as not changed (C20) |
 
 **5. Client → server over HTTP (remote mode, `serve --http`).** Anyone who can reach the port.
@@ -98,7 +99,7 @@ over an API with different ways to get them wrong. Both use one integration acco
 | S | A token whose `sub` spells a user's name, or names no user | Users are matched on an explicit `subject` only; an unknown one is served as a user with no scope, refused and audited (C16) |
 | S | User B commits a change user A proposed | Changes, tokens and cursors are bound to the user who created them (C16, C04) |
 | E | A read-only token writes | `tickets:write` is required: a 403 step-up challenge, and the service refuses again on its own (C17) |
-| E | A web page in the user's browser reaches the server (DNS rebinding) | Host and Origin are checked on every request; headers that disagree with the body are refused (C17) |
+| E | A web page in the user's browser reaches the server (DNS rebinding) | Host and Origin are checked on every MCP request, and the approval page's API needs a bearer token and sets no cookie; headers that disagree with the body are refused (C17) |
 | R | A request refused at the HTTP layer leaves no trace | The step-up refusal is audited; a token that fails its checks is logged by the server without the token (C09, C15). A tool call refused for its body or headers is audited and counted like any other. A foreign Host or Origin, a body that is too long, and anything that is not a tool call are answered with an error and not audited |
 | S | A token from one tenant's authorization server, or for one tenant's URL, used at another | Each tenant checks its own issuer, keys and audience (C29) |
 | I | One tenant's user or operator reads, approves or commits another's change, or a query misses its tenant filter | Every row carries its tenant; forced row-level security returns only the transaction's tenant; the server refuses a role that bypasses it, checked in every transaction (C29) |
@@ -140,7 +141,7 @@ over an API with different ways to get them wrong. Both use one integration acco
 |---|---|---|
 | E | An agent sends push after push until someone presses yes | A few a minute per operator and per requester, and ten minutes without any after a rejection, both kept in the state store and so shared by every process on it; one unanswered push per operator in each process (C31) |
 | T | The operator approves a short message that hides part of the change | Only a change that fits in the binding message is pushed, never shortened; more only where the deployment says the app shows `authorization_details` (C31) |
-| R | An operator's "no" is lost: someone else approves before the server hears it, or the push is about to run out | The device is still asked after an approval elsewhere, and a "no" closes the change if it is not committed yet; one read up to three seconds before the push runs out counts, and a passing fault of the state store does not lose it. One given after the last question is not heard, and the push then approves nothing (C31) |
+| R | An operator's "no" is lost: someone else approves before the server hears it, or the push is about to run out | The device is still asked after an approval elsewhere, and a "no" closes the change if it is not committed yet; one read at least three seconds before the push runs out counts, and a passing fault of the state store does not lose it. One given after the last question is not heard, and the push then approves nothing (C31) |
 | S | An approval from someone other than the operator asked | The ID token must be signed by the issuer, for the push client, with that operator's `sub` (C31) |
 | S | An earlier approval is passed off as the answer to this request | An ID token names no change. The provider gives it for this request's id, over TLS, to the client that asked. The server also refuses one made before the operator was asked (C31) |
 | I | The discovery document sends the client secret somewhere it can be read | Only `https`, or `http` on this machine; no redirect is followed. The name `localhost` must lead to a loopback address, and nothing for this machine goes through a proxy (C31) |

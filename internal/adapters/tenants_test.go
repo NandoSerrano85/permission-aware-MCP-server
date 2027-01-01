@@ -21,7 +21,7 @@ func tenants(t *testing.T) (schema, url string) {
 	schema = newSchema(t)
 	url = newRole(t, schema)
 	for _, name := range []string{"acme", "globex"} {
-		yes(t)(postgres.AddTenant(pgURL, name, schema))
+		yes(t)(postgres.AddTenant(pgURL(), name, schema))
 	}
 	return schema, url
 }
@@ -156,7 +156,7 @@ func TestRowLevelSecurityHoldsForAQueryThatForgetsTheTenant(t *testing.T) {
 func TestEveryTableOfTenantDataHasForcedRowLevelSecurity(t *testing.T) {
 	schema, _ := tenants(t)
 	ctx := context.Background()
-	conn, err := pgx.Connect(ctx, pgURL)
+	conn, err := pgx.Connect(ctx, pgURL())
 	must(t, err)
 	defer func() { _ = conn.Close(ctx) }()
 	rows, err := conn.Query(ctx, "SELECT c.relname, c.relrowsecurity AND c.relforcerowsecurity AND EXISTS ("+
@@ -184,13 +184,13 @@ func TestARoleAboveRowLevelSecurityCannotServeTenants(t *testing.T) {
 	schema := newSchema(t)
 	const said = "bypasses row-level security"
 	// Not even one that is alone so far, since it was made to have others beside it.
-	_, err := postgres.OpenTenant(pgURL, schema, "acme", 5, postgres.Wait)
+	_, err := postgres.OpenTenant(pgURL(), schema, "acme", 5, postgres.Wait)
 	unavailable(t, err, said)
-	yes(t)(postgres.AddTenant(pgURL, "acme", schema))
-	_, err = postgres.OpenTenant(pgURL, schema, "acme", 5, postgres.Wait)
+	yes(t)(postgres.AddTenant(pgURL(), "acme", schema))
+	_, err = postgres.OpenTenant(pgURL(), schema, "acme", 5, postgres.Wait)
 	unavailable(t, err, said)
 	// Nor the default tenant, once there are others in the same database.
-	_, err = postgres.Open(pgURL, schema, postgres.Wait)
+	_, err = postgres.Open(pgURL(), schema, postgres.Wait)
 	unavailable(t, err, said)
 }
 
@@ -200,20 +200,20 @@ func TestATenantThatWasNeverAddedIsRefused(t *testing.T) {
 	unavailable(t, err, "tenant 'initech' is not set up in this database; run `ticket-mcp state add-tenant initech`")
 	_, err = postgres.OpenTenant(url, schema, "Acme'; --", 5, postgres.Wait)
 	unavailable(t, err, "a tenant name is up to")
-	_, err = postgres.AddTenant(pgURL, "Acme'; --", schema)
+	_, err = postgres.AddTenant(pgURL(), "Acme'; --", schema)
 	unavailable(t, err, "a tenant name is up to")
 
-	yes(t)(postgres.AddTenant(pgURL, "initech", schema))
+	yes(t)(postgres.AddTenant(pgURL(), "initech", schema))
 	initech := tenantStore(t, url, schema, "initech")
 	appended(t, initech, "first")
-	no(t)(postgres.AddTenant(pgURL, "initech", schema)) // adding twice changes nothing
+	no(t)(postgres.AddTenant(pgURL(), "initech", schema)) // adding twice changes nothing
 	appended(t, initech, "second")
 	same(t, len(intact(t, initech)), 2)
 
 	// The server's own role cannot add one: it may not write a log's head.
 	_, err = postgres.AddTenant(url, "umbrella", schema)
 	unavailable(t, err, "cannot add the tenant: SQLSTATE 42501")
-	_, err = postgres.AddTenant(pgURL, "umbrella", hexName("t_"))
+	_, err = postgres.AddTenant(pgURL(), "umbrella", hexName("t_"))
 	unavailable(t, err, "cannot add the tenant: SQLSTATE 42P01") // it was never migrated
 }
 
@@ -228,7 +228,7 @@ func TestATenantHoldsOnlyItsOwnConnections(t *testing.T) {
 		}
 	})
 	ctx := context.Background()
-	conn, err := pgx.Connect(ctx, pgURL)
+	conn, err := pgx.Connect(ctx, pgURL())
 	must(t, err)
 	defer func() { _ = conn.Close(ctx) }()
 	var held int

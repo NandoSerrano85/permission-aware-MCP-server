@@ -52,7 +52,7 @@ a real identity provider and a real instance. What it was built to do:
 - The tool list may then vary by the scopes on the request, which the specification allows because credentials are per-request input [1].
 - Move the user name out of the environment: identity comes from the validated token and nowhere else.
 
-**What breaks first:** token handling. Storage, refresh, audience checks and the consent screen are each a place to get security wrong. Use the SDK's authorization support and a maintained identity provider; do not write this part by hand.
+**What breaks first:** token handling. Storage, refresh, audience checks and the consent screen are each a place to get security wrong. Use a maintained identity provider, and a maintained library for signatures and keys. This server has code of its own around one (`go-jose`), because a request has to be checked before anything of it is read and the same check serves the approval page; [C15](controls.toml) lists what that code is tested against.
 
 ## Stage 4: approval that scales past a terminal
 
