@@ -9,6 +9,7 @@ Python server said in those tests, so that the Go server is still held to it.
 | `http.json` | Requests in remote mode: methods, arguments, bodies, headers, tokens, paths | `internal/remote/recorded_test.go` |
 | `stdio.json` | Whole sessions on stdio, well formed and not | `internal/mcpserver/recorded_test.go` |
 | `refusals.json` | Settings that a server must not start with | `internal/cli/recorded_test.go` |
+| `state.json` | A state file that the Python server left, as SQL | `internal/service/recorded_test.go` |
 
 The data is synthetic: the sample tickets, and credentials that are nobody's.
 
@@ -17,6 +18,6 @@ repository's history, at the tag `python-final`. If the Go server is to answer o
 take the case out of the recording in the same change, and put a test that says the new answer
 beside the code. The change log should say so too, for a client may rely on the old one.
 
-Long texts are shortened in the files: a list is the parts of one text, `["a", 5000]` in it being 5000 times `a`
-in a row, and `{"same": 3}` is the fourth of the file's `shared` texts. Tokens are made
-when the test runs, from what the file says is unusual about each.
+Long texts are shortened in the files. A list is the parts of one text, and `["a", 5000]` in it
+is `a` 5000 times in a row. `{"same": 3}` is the fourth of the file's `shared` texts. Tokens are
+made when the test runs, from what the file says is unusual about each.
