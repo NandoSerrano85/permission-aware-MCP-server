@@ -135,8 +135,15 @@ func (h *Handler) handle(serve func(token string, r *http.Request) (any, error))
 			return
 		case errors.As(err, &refused):
 		case errors.As(err, &backend), errors.As(err, &limited):
+			h.log.Error("the tracker could not be asked", "route", r.Pattern, "error", err)
 			refused = &service.DeskRefusal{Code: "unavailable", Message: "The tracker could not be reached, so nothing is " +
 				"known to have been written. Look at the issue before you try again."}
+			if backend == ports.OldTracker {
+				refused.Message = "The tracker is older than the approval service needs, so what waits cannot be shown or " +
+					"decided. Ask whoever runs Zentik to update the tracker."
+			} else if r.Method == http.MethodGet {
+				refused.Message = "The tracker could not be reached, so what waits cannot be shown. Try again in a moment."
+			}
 		default:
 			h.log.Error("request failed", "route", r.Pattern, "error", err)
 			refused = &service.DeskRefusal{Code: "internal", Message: "Something went wrong on our side. Try again in a moment."}

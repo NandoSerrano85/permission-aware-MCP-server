@@ -38,7 +38,7 @@ func tracker(t *testing.T, answer http.HandlerFunc) (*zentik.Client, string, *[]
 }
 
 func ok(w http.ResponseWriter, _ *http.Request) {
-	_, _ = w.Write([]byte(`{"key":"CHK-1","issues":[]}`))
+	_, _ = w.Write([]byte(`{"key":"CHK-1","issues":[],"me":{"projects":[]},"members":[{"id":"m-1","projects":[]}]}`))
 }
 
 func TestEveryAgentCallCarriesTheServersSecretAndNamesTheAgent(t *testing.T) {
@@ -182,5 +182,85 @@ func TestTheSecretAndTheAddressAreCheckedBeforeAnythingIsSent(t *testing.T) {
 		if _, err := zentik.New(address, long); err != nil {
 			t.Errorf("%s: %v", address, err)
 		}
+	}
+}
+
+// The names of the fields, as Zentik's tracker sends them. A field read under another name
+// arrives empty, and an empty role or project list must not read as leave to do anything.
+func TestWhatTheTrackerSaysOfAccessIsRead(t *testing.T) {
+	const member = `{"id":"m-1","name":"Ana","kind":"person","role":"owner","approver":true,"projects":["CHK"]}`
+	answer := ""
+	client, _, requests := tracker(t, func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write([]byte(answer)) })
+	answer = `{"workspace":{"slug":"team","name":"Team"},"me":` + member + `,"projects":[{"key":"CHK","name":"Checkout"}],
+		"members":[` + member + `,{"id":"m-2","name":"Gone","kind":"person","role":"member","ended":true,"projects":[]}]}`
+	for what, ask := range map[string]func() (ports.Team, error){
+		"an agent": func() (ports.Team, error) { return client.Team("a-1") },
+		"a person": func() (ports.Team, error) { return client.Person("tok", "team") },
+	} {
+		team, err := ask()
+		if err != nil {
+			t.Fatal(what, err)
+		}
+		if m := team.Members[0]; m.Role != "owner" || !m.MayHold("CHK") || m.MayHold("PAY") || !team.Opens("CHK") || team.Opens("PAY") {
+			t.Errorf("%s reads %+v", what, team)
+		}
+		if m := team.Members[1]; !m.Ended || m.MayHold("CHK") {
+			t.Errorf("%s reads somebody whose access ended as %+v", what, m)
+		}
+	}
+	answer = `{"key":"CHK-1","blocked_by":[],"hidden_blockers":2}`
+	issue, err := client.IssueFor("tok", "team", "CHK-1")
+	if err != nil || issue.HiddenBlockers != 2 {
+		t.Errorf("%+v %v", issue, err)
+	}
+	if got := (*requests)[len(*requests)-1]; got.path != "/v1/workspaces/team/issues/CHK-1" || got.authorization != "Bearer tok" || got.agent != "" {
+		t.Errorf("a person's issue was asked for as %+v", got)
+	}
+	if _, err := client.IssueFor("", "team", "CHK-1"); err == nil {
+		t.Error("an issue was asked for as nobody")
+	}
+	// A tracker from before roles does not say who opens what.
+	answer = `{"workspace":{"slug":"team"},"me":{"id":"m-1","kind":"person"},"projects":[],"members":[{"id":"m-1","name":"Ana","kind":"person","approver":true}]}`
+	var down ports.BackendError
+	if _, err := client.Person("tok", "team"); !errors.As(err, &down) || !strings.Contains(err.Error(), "older than this server needs") {
+		t.Errorf("an older tracker: %v", err)
+	}
+	if _, err := client.Team("a-1"); !errors.As(err, &down) {
+		t.Errorf("an older tracker, for an agent: %v", err)
+	}
+	for what, odd := range map[string]string{
+		"nothing of somebody else": `{"me":{"id":"m-1","projects":["CHK"]},"projects":[],"members":[{"id":"m-1","projects":["CHK"]},{"id":"m-2"}]}`,
+		"nobody at all":            `{"me":{"id":"m-1","projects":["CHK"]},"projects":[],"members":[]}`,
+		"nothing of who asks":      `{"me":{"id":"m-1"},"projects":[],"members":[{"id":"m-1","projects":["CHK"]}]}`,
+	} {
+		answer = odd
+		if _, err := client.Person("tok", "team"); !errors.As(err, &down) {
+			t.Errorf("%s: %v", what, err)
+		}
+	}
+}
+
+// "Not written" lets a proposal be rejected, so it has to have been said in as many words.
+func TestWhetherAProposalWasWrittenIsAskedAsThePerson(t *testing.T) {
+	answer := `{"written":true,"issue":"CHK-1","approved_by":"Ana"}`
+	client, _, requests := tracker(t, func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write([]byte(answer)) })
+	found, err := client.Look("tok", "team", "chg_1")
+	if err != nil || found != (ports.Written{Written: true, Issue: "CHK-1", ApprovedBy: "Ana"}) {
+		t.Errorf("%+v %v", found, err)
+	}
+	if got := (*requests)[0]; got.method+" "+got.path != "GET /v1/workspaces/team/proposals/chg_1" || got.authorization != "Bearer tok" || got.agent != "" {
+		t.Errorf("sent %+v", got)
+	}
+	answer = `{"written":false}`
+	if found, err := client.Look("tok", "team", "chg_1"); err != nil || found.Written {
+		t.Errorf("%+v %v", found, err)
+	}
+	for _, answer = range []string{`{}`, `{"status":"ok"}`, `[]`} {
+		if _, err := client.Look("tok", "team", "chg_1"); err == nil {
+			t.Errorf("%s was read as an answer", answer)
+		}
+	}
+	if _, err := client.Look("", "team", "chg_1"); err == nil {
+		t.Error("asked as nobody")
 	}
 }

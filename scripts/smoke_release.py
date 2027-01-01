@@ -256,7 +256,8 @@ def main() -> None:
     args = parser.parse_args()
     if (args.dist is None) == (args.image is None):
         parser.error("name either a folder or an image")
-    with tempfile.TemporaryDirectory() as work:
+    # Windows can hold on to a program for a moment after it has ended.
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as work:
         if args.image:
             image(args.image, Path(work))
         else:

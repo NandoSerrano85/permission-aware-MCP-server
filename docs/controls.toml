@@ -643,3 +643,33 @@ evidence = [
   "internal/adapters/zentik/zentik_test.go::TestTheSecretAndTheAddressAreCheckedBeforeAnythingIsSent",
   "internal/cli/tracker_test.go::TestATrackerServerDoesNotStartOnATicketServersDefaults",
 ]
+
+[[control]]
+id = "C37"
+threat = "Tracker: a person reads or decides a proposal in a project they cannot open, or an agent reaches into one."
+control = "A proposal is listed, compared with its issue and decided only for somebody who can open every project it touches, which the tracker is asked on every request; any other is answered as one that does not exist, and trying is audited. What somebody's lost access keeps from being written is not started, or given back, and never recorded as failed; an approval that was cut off is settled only by what the tracker has on record. An agent that lost a project is told a proposal's status alone. An issue can be proposed only for somebody who can work in its project."
+owasp_mcp = ["MCP02", "MCP10"]
+owasp_asi = ["ASI03"]
+cosai = ["T2"]
+evidence = [
+  "internal/service/projects_test.go::TestAPersonIsShownOnlyProposalsInProjectsTheyCanOpen",
+  "internal/service/projects_test.go::TestAProposalInAProjectAPersonCannotOpenIsNotThere",
+  "internal/service/projects_test.go::TestLookingLeavesProposalsInOtherProjectsAlone",
+  "internal/service/projects_test.go::TestAnAgentReachesNoProjectItCannotOpen",
+  "internal/service/projects_test.go::TestAnAssigneeIsSomebodyWhoCanWorkThere",
+  "internal/service/projects_test.go::TestAProposalOfAnAgentThatLostTheProjectWaitsToBeRejected",
+  "internal/service/projects_test.go::TestAnAgentIsToldOnlyHowItStandsOfAProposalInAProjectItLost",
+  "internal/service/projects_test.go::TestAnUnfinishedApprovalIsNeverCalledFailedBecauseTheAgentLostTheProject",
+  "internal/service/projects_test.go::TestAnUnfinishedApprovalIsNotWrittenAfterItExpired",
+  "internal/service/projects_test.go::TestAnUnfinishedApprovalIsNotGivenUpOnADoubt",
+  "internal/service/projects_test.go::TestAccessLostWhileApprovingUsesNothingUp",
+  "internal/service/projects_test.go::TestAnApprovalThatCannotHandTheIssueOnIsNotSpentAndTellsTheAgentNothing",
+  "internal/service/projects_test.go::TestAStoredProposalThatWasAlteredOrNamesNoProjectIsShownToNobody",
+  "internal/service/projects_test.go::TestTryingToDecideAHiddenProposalIsWrittenDown",
+  "internal/service/projects_test.go::TestPeopleLookingAndRejectingAskNothingInTheAgentsName",
+  "internal/service/projects_test.go::TestAnAgentNobodyKnowsCanHaveNothingWritten",
+  "internal/ports/tracker_test.go::TestWhoMayHoldAnIssue",
+  "internal/adapters/zentik/zentik_test.go::TestWhatTheTrackerSaysOfAccessIsRead",
+  "internal/adapters/zentik/zentik_test.go::TestWhetherAProposalWasWrittenIsAskedAsThePerson",
+  "internal/approvalapi/api_test.go::TestATrackerThatCannotBeReachedIsNotReportedAsADecision",
+]
