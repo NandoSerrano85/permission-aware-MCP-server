@@ -7,7 +7,12 @@
 // The image folder is what the Dockerfile copies from: the same Linux programs.
 //
 // It publishes nothing. The same commit gives the same files, to the byte, on any machine:
-// dates come from the commit, and nothing of the machine is written down.
+// the Go version is go.mod's, dates come from the commit, and nothing of the machine, its
+// settings or the clone's tags goes into a file. What was made is looked at before it ends.
+//
+//	go run ./internal/release --ready v1.2.3
+//
+// This only says whether that tag can be released from this tree.
 package main
 
 import (
@@ -16,16 +21,20 @@ import (
 	"bytes"
 	"compress/gzip"
 	"crypto/sha256"
+	"debug/buildinfo"
 	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
 	"io/fs"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"regexp"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -36,16 +45,24 @@ import (
 
 const program = "ticket-mcp"
 
-// sbomTool lists the modules in a built program, in the CycloneDX format.
-const sbomTool = "github.com/CycloneDX/cyclonedx-gomod/cmd/cyclonedx-gomod@v1.12.0"
+// sbomTool lists the modules in a built program, in the CycloneDX format. The module in
+// toolsFolder says which version.
+const (
+	sbomTool    = "github.com/CycloneDX/cyclonedx-gomod/cmd/cyclonedx-gomod"
+	toolsFolder = "internal/release/tools"
+)
+
+const repository = "https://github.com/NandoSerrano85/permission-aware-MCP-server"
 
 type target struct{ system, processor string }
 
-func (t target) binary() string {
-	if t.system == "windows" {
-		return program + ".exe"
+func (t target) binary() string { return program + suffix(t.system) }
+
+func suffix(system string) string {
+	if system == "windows" {
+		return ".exe"
 	}
-	return program
+	return ""
 }
 
 var targets = []target{
@@ -59,17 +76,66 @@ type file struct {
 	run  bool // whether it is a program
 }
 
+// made is the server for one system, and the list of what is in it.
+type made struct{ program, sbom []byte }
+
 func main() {
 	out := flag.String("out", "dist", "the folder to write to, which must not hold anything yet")
 	image := flag.String("image", "", "also write what the container image is made of to this folder, as new")
+	changes := flag.Bool("allow-changes", false, "build also if the tree is not as it was committed: for a trial, not for a release")
+	tag := flag.String("ready", "", "build nothing, and say whether this tag can be released")
 	flag.Parse()
-	if err := release(*out, *image); err != nil {
+	var err error
+	if *tag != "" {
+		err = ready(*tag)
+	} else {
+		err = release(*out, *image, *changes)
+	}
+	if err != nil {
 		fmt.Fprintln(os.Stderr, "error:", err)
 		os.Exit(1)
 	}
 }
 
-func release(out, image string) error {
+// ready is nil if a tag names this tree's version and the changelog says what is in it.
+func ready(tag string) error {
+	if !regexp.MustCompile(`^v\d+\.\d+\.\d+$`).MatchString(tag) {
+		return fmt.Errorf("%s: only a plain version is released, such as v1.2.3; a prerelease would become the latest one", tag)
+	}
+	if tag != "v"+domain.Version {
+		return fmt.Errorf("the tag is %s and the server's version is %s", tag, domain.Version)
+	}
+	changelog, err := os.ReadFile("CHANGELOG.md")
+	if err != nil {
+		return err
+	}
+	return described(string(changelog), domain.Version)
+}
+
+// described is nil if the changelog's newest section is this version's, and nothing waits
+// under "Unreleased", which would be in the release and in no section of it.
+func described(changelog, version string) error {
+	_, sections, found := strings.Cut("\n"+changelog, "\n## ")
+	if !found {
+		return errors.New("CHANGELOG.md has no section")
+	}
+	for _, section := range strings.Split(sections, "\n## ") {
+		title, text, _ := strings.Cut(section, "\n")
+		title, text = strings.TrimSpace(title), strings.TrimSpace(text)
+		switch {
+		case title == version && text != "":
+			return nil
+		case title == "Unreleased" && text == "":
+			continue
+		case title == "Unreleased":
+			return fmt.Errorf("CHANGELOG.md has changes under Unreleased: move them to a section for %s", version)
+		}
+		return fmt.Errorf("the newest section of CHANGELOG.md is %q, and not one for %s that says something", title, version)
+	}
+	return fmt.Errorf("CHANGELOG.md has no section for %s", version)
+}
+
+func release(out, image string, changes bool) error {
 	if err := fresh(out); err != nil {
 		return err
 	}
@@ -78,53 +144,109 @@ func release(out, image string) error {
 			return err
 		}
 	}
+	commit, date, err := commitOf(changes)
+	if err != nil {
+		return err
+	}
 	tools, err := os.MkdirTemp("", "release")
 	if err != nil {
 		return err
 	}
 	defer func() { _ = os.RemoveAll(tools) }()
-	if err := run(map[string]string{"GOBIN": tools}, "go", "install", sbomTool); err != nil {
-		return err
-	}
-	if changed, err := exec.Command("git", "status", "--porcelain").Output(); err != nil {
-		return fmt.Errorf("git status: %w", err)
-	} else if len(changed) > 0 {
-		fmt.Fprintf(os.Stderr, "warning: not a release: nobody can make these files from the commit, since the tree has changes:\n%s", changed)
-	}
-	date, err := commitDate()
+	goVersion, err := toolchain()
 	if err != nil {
 		return err
 	}
-	notices, err := licenses()
+	lister := filepath.Join(tools, "cyclonedx-gomod"+suffix(runtime.GOOS))
+	if err := run(settings(goVersion, nil), "go", "build", "-C", toolsFolder, "-o", lister, sbomTool); err != nil {
+		return err
+	}
+	beside, err := texts(goVersion)
 	if err != nil {
 		return err
 	}
-	beside := []file{{name: "THIRD_PARTY_LICENSES", data: notices}}
-	for name, path := range map[string]string{"LICENSE": "LICENSE", "README.md": "README.md",
-		// Not config/scopes.toml, whose presence says that a folder is a checkout.
-		"scopes.example.toml": "config/scopes.toml"} {
-		data, err := os.ReadFile(path)
-		if err != nil {
-			return err
-		}
-		beside = append(beside, file{name: name, data: data})
-	}
-	slices.SortFunc(beside, func(a, b file) int { return strings.Compare(a.name, b.name) })
-
-	built := map[target][]byte{}
+	built := map[target]made{}
 	for _, t := range targets {
-		name := fmt.Sprintf("%s_%s_%s_%s", program, domain.Version, t.system, t.processor)
-		sbom := filepath.Join(out, name+".cdx.json")
-		if built[t], err = build(t, filepath.Join(tools, "cyclonedx-gomod"), sbom); err != nil {
+		if built[t], err = build(t, goVersion, commit, lister); err != nil {
 			return err
 		}
-		files := append([]file{{t.binary(), built[t], true}}, beside...)
-		if t.system == "windows" {
-			err = write(out, name+".zip", zipped, files, date)
-		} else {
-			err = write(out, name+".tar.gz", tarred, files, date)
+	}
+	manifest, err := os.ReadFile("manifest.json")
+	if err != nil {
+		return err
+	}
+	if err := assemble(out, image, built, beside, manifest, date); err != nil {
+		return err
+	}
+	return inspect(out, image, date)
+}
+
+// texts is what goes beside the program, wherever it goes.
+func texts(goVersion string) ([]file, error) {
+	notices, err := licenses(goVersion)
+	if err != nil {
+		return nil, err
+	}
+	license, err := os.ReadFile("LICENSE")
+	if err != nil {
+		return nil, err
+	}
+	readme, err := os.ReadFile("README.md")
+	if err != nil {
+		return nil, err
+	}
+	scopes, err := os.ReadFile("config/scopes.toml")
+	if err != nil {
+		return nil, err
+	}
+	return []file{
+		{name: "LICENSE", data: license},
+		{name: "README.md", data: withWholeLinks(readme)},
+		{name: "THIRD_PARTY_LICENSES", data: notices},
+		// Not config/scopes.toml, whose presence says that a folder is a checkout.
+		{name: "scopes.example.toml", data: scopes},
+	}, nil
+}
+
+var link = regexp.MustCompile(`(!?)\[[^\]]*\]\(([^)\s]+)\)`)
+
+// withWholeLinks is the README for somebody who has only that file: what it links to in the
+// repository is there as it was in this version.
+func withWholeLinks(readme []byte) []byte {
+	return link.ReplaceAllFunc(readme, func(whole []byte) []byte {
+		parts := link.FindSubmatch(whole)
+		to := string(parts[2])
+		if strings.HasPrefix(to, "#") || strings.Contains(to, ":") || to == "LICENSE" {
+			return whole
 		}
-		if err != nil {
+		kind := "/blob/v"
+		if len(parts[1]) > 0 { // a picture
+			kind = "/raw/v"
+		}
+		return append(whole[:len(whole)-len(to)-1:len(whole)-len(to)-1], repository+kind+domain.Version+"/"+to+")"...)
+	})
+}
+
+// assemble writes every file of a release, and the image's folder if one is named.
+func assemble(out, image string, built map[target]made, beside []file, manifest []byte, date time.Time) error {
+	for _, t := range targets {
+		if len(built[t].program) == 0 {
+			return fmt.Errorf("there is no program for %s on %s", t.system, t.processor)
+		}
+		name := fmt.Sprintf("%s_%s_%s_%s", program, domain.Version, t.system, t.processor)
+		if err := put(filepath.Join(out, name+".cdx.json"), built[t].sbom, 0o644); err != nil {
+			return err
+		}
+		// In a folder of their own, so that unpacking puts no README.md over another.
+		files := []file{{name + "/" + t.binary(), built[t].program, true}}
+		for _, f := range beside {
+			files = append(files, file{name + "/" + f.name, f.data, f.run})
+		}
+		ending, pack := ".tar.gz", tarred
+		if t.system == "windows" {
+			ending, pack = ".zip", zipped
+		}
+		if err := write(out, name+ending, pack, files, date); err != nil {
 			return err
 		}
 	}
@@ -133,12 +255,16 @@ func release(out, image string) error {
 			return err
 		}
 	}
-	manifest, err := os.ReadFile("manifest.json")
+	intel, apple := built[target{"darwin", "amd64"}], built[target{"darwin", "arm64"}]
+	universal, err := universalBinary(intel.program, apple.program)
 	if err != nil {
 		return err
 	}
-	universal, err := universalBinary(built[target{"darwin", "amd64"}], built[target{"darwin", "arm64"}])
+	listed, err := universalSBOM(intel.sbom, apple.sbom, universal)
 	if err != nil {
+		return err
+	}
+	if err := put(filepath.Join(out, program+"_"+domain.Version+"_macos.cdx.json"), listed, 0o644); err != nil {
 		return err
 	}
 	// A bundle says which system it is for, and not which processor. So the one for macOS
@@ -148,7 +274,7 @@ func release(out, image string) error {
 		program        file
 	}{
 		{"macos", "darwin", file{"server/" + program, universal, true}},
-		{"windows", "win32", file{"server/" + program + ".exe", built[target{"windows", "amd64"}], true}},
+		{"windows", "win32", file{"server/" + program + ".exe", built[target{"windows", "amd64"}].program, true}},
 	} {
 		its, err := manifestFor(manifest, bundle.platform, bundle.program.name)
 		if err != nil {
@@ -172,28 +298,73 @@ func fresh(folder string) error {
 	return os.MkdirAll(folder, 0o755)
 }
 
-// run is a command that has to succeed, with these settings besides this process's own.
-func run(settings map[string]string, name string, arguments ...string) error {
-	command := exec.Command(name, arguments...)
-	command.Env = os.Environ()
-	for setting, value := range settings {
-		command.Env = append(command.Env, setting+"="+value)
+// toolchain is the Go version that go.mod names, which a release is built with whatever
+// version is installed.
+func toolchain() (string, error) {
+	data, err := os.ReadFile("go.mod")
+	if err != nil {
+		return "", err
 	}
+	named := regexp.MustCompile(`(?m)^toolchain (go\S+)$`).FindSubmatch(data)
+	if named == nil {
+		return "", errors.New("go.mod names no toolchain")
+	}
+	return string(named[1]), nil
+}
+
+// kept is what the Go command may be told by this machine: where to get modules from and
+// where to keep things. Everything else of the kind could change the files that are made.
+var kept = []string{"GOPATH", "GOMODCACHE", "GOCACHE", "GOTMPDIR", "GOPROXY", "GONOPROXY", "GOSUMDB", "GONOSUMDB", "GOPRIVATE", "GOAUTH"}
+
+// settings is the environment of a Go command: this process's, without what could change
+// what is built, and with its choices made.
+func settings(goVersion string, more map[string]string) []string {
+	var all []string
+	for _, setting := range os.Environ() {
+		name, _, _ := strings.Cut(setting, "=")
+		if (strings.HasPrefix(name, "GO") || strings.HasPrefix(name, "CGO_")) && !slices.Contains(kept, name) {
+			continue
+		}
+		all = append(all, setting)
+	}
+	all = append(all, "GOENV=off", "GOTOOLCHAIN="+goVersion, "GOWORK=off", "CGO_ENABLED=0", "GOAMD64=v1", "GOARM64=v8.0", "GOFIPS140=off")
+	for name, value := range more {
+		all = append(all, name+"="+value)
+	}
+	return all
+}
+
+func (t target) settings(goVersion string) []string {
+	return settings(goVersion, map[string]string{"GOOS": t.system, "GOARCH": t.processor})
+}
+
+// run is a command that has to succeed, in this environment.
+func run(environment []string, name string, arguments ...string) error {
+	command := exec.Command(name, arguments...)
+	command.Env = environment
 	if said, err := command.CombinedOutput(); err != nil {
 		return fmt.Errorf("%s %s: %w\n%s", name, strings.Join(arguments, " "), err, said)
 	}
 	return nil
 }
 
+// put writes a file that anybody may read, whatever this process's umask.
+func put(path string, data []byte, mode fs.FileMode) error {
+	return errors.Join(os.WriteFile(path, data, mode), os.Chmod(path, mode))
+}
+
+func folder(path string) error {
+	return errors.Join(os.Mkdir(path, 0o755), os.Chmod(path, 0o755))
+}
+
 // imageFolder writes what the Dockerfile copies: a program for each processor, the licences,
 // and an empty folder that becomes the one for the state.
-func imageFolder(folder string, built map[target][]byte, beside []file) error {
+func imageFolder(at string, built map[target]made, beside []file) error {
 	for _, processor := range []string{"amd64", "arm64"} {
-		at := filepath.Join(folder, processor)
-		if err := os.Mkdir(at, 0o755); err != nil {
+		if err := folder(filepath.Join(at, processor)); err != nil {
 			return err
 		}
-		if err := os.WriteFile(filepath.Join(at, program), built[target{"linux", processor}], 0o755); err != nil {
+		if err := put(filepath.Join(at, processor, program), built[target{"linux", processor}].program, 0o755); err != nil {
 			return err
 		}
 	}
@@ -201,42 +372,70 @@ func imageFolder(folder string, built map[target][]byte, beside []file) error {
 		if !strings.Contains(f.name, "LICENSE") {
 			continue
 		}
-		if err := os.WriteFile(filepath.Join(folder, f.name), f.data, 0o644); err != nil {
+		if err := put(filepath.Join(at, f.name), f.data, 0o644); err != nil {
 			return err
 		}
 	}
-	return os.Mkdir(filepath.Join(folder, "state"), 0o755)
+	return folder(filepath.Join(at, "state"))
 }
 
-// build is the server for one system, without cgo, so that it needs nothing installed. It
-// also writes the list of the modules in it.
-func build(t target, lister, sbom string) ([]byte, error) {
-	folder, err := os.MkdirTemp("", "release")
-	if err != nil {
-		return nil, err
+// compile makes the server for one system, without cgo, so that it needs nothing installed.
+// Go would write the clone's tags and state into it. Instead it is given the commit.
+func compile(t target, goVersion, commit, path string) error {
+	if err := run(t.settings(goVersion), "go", "build", "-trimpath", "-buildvcs=false",
+		"-ldflags=-s -w -X github.com/NandoSerrano85/permission-aware-MCP-server/internal/cli.commit="+commit,
+		"-o", path, "./cmd/"+program); err != nil {
+		return err
 	}
-	defer func() { _ = os.RemoveAll(folder) }()
-	path := filepath.Join(folder, t.binary())
-	settings := map[string]string{"CGO_ENABLED": "0", "GOFLAGS": "", "GOOS": t.system, "GOARCH": t.processor}
-	if err := run(settings, "go", "build", "-trimpath", "-ldflags=-s -w", "-o", path, "./cmd/"+program); err != nil {
-		return nil, err
+	its, err := buildinfo.ReadFile(path)
+	if err != nil {
+		return err
+	}
+	want := map[string]string{"GOOS": t.system, "GOARCH": t.processor, "CGO_ENABLED": "0", "-trimpath": "true"}
+	switch t.processor {
+	case "amd64":
+		want["GOAMD64"] = "v1"
+	case "arm64":
+		want["GOARM64"] = "v8.0"
+	}
+	for _, s := range its.Settings {
+		if value, asked := want[s.Key]; asked && value == s.Value {
+			delete(want, s.Key)
+		} else if strings.HasPrefix(s.Key, "vcs") {
+			return fmt.Errorf("the program for %v holds %s, which is of this clone", t, s.Key)
+		}
+	}
+	if len(want) > 0 || its.GoVersion != goVersion {
+		return fmt.Errorf("the program for %v was made with %s, and not with %s and %v", t, its.GoVersion, goVersion, want)
+	}
+	return nil
+}
+
+// build is the server for one system and the list of the modules in it.
+func build(t target, goVersion, commit, lister string) (made, error) {
+	at, err := os.MkdirTemp("", "release")
+	if err != nil {
+		return made{}, err
+	}
+	defer func() { _ = os.RemoveAll(at) }()
+	path, sbom := filepath.Join(at, t.binary()), filepath.Join(at, "sbom.json")
+	if err := compile(t, goVersion, commit, path); err != nil {
+		return made{}, err
 	}
 	// Without a serial number and a date, which would differ each time.
-	if err := run(settings, lister, "bin", "-json", "-noserial", "-notimestamp", "-licenses", "-std",
+	if err := run(t.settings(goVersion), lister, "bin", "-json", "-noserial", "-notimestamp", "-licenses", "-std",
 		"-version", "v"+domain.Version, "-output", sbom, path); err != nil {
-		return nil, err
+		return made{}, err
 	}
 	listed, err := os.ReadFile(sbom)
 	if err != nil {
-		return nil, err
+		return made{}, err
 	}
 	if listed, err = withoutTheLister(listed); err != nil {
-		return nil, err
+		return made{}, err
 	}
-	if err := os.WriteFile(sbom, listed, 0o644); err != nil {
-		return nil, err
-	}
-	return os.ReadFile(path)
+	its, err := os.ReadFile(path)
+	return made{its, listed}, err
 }
 
 // withoutTheLister takes the checksums of the program that wrote an SBOM out of it: that
@@ -258,6 +457,56 @@ func withoutTheLister(sbom []byte) ([]byte, error) {
 	return indented(its)
 }
 
+// hashProperty is how the lister writes down which program an SBOM is of.
+const hashProperty = "cdx:gomod:binary:hash:"
+
+// universalSBOM is the list for the macOS program that holds two: the modules of both,
+// which must be the same, and that program's own checksum.
+func universalSBOM(intel, apple, universal []byte) ([]byte, error) {
+	var its, other map[string]any
+	if err := errors.Join(json.Unmarshal(intel, &its), json.Unmarshal(apple, &other)); err != nil {
+		return nil, fmt.Errorf("the SBOM: %w", err)
+	}
+	if !reflect.DeepEqual(modules(its), modules(other)) || len(modules(its)) == 0 {
+		return nil, errors.New("the two macOS programs are not made of the same modules")
+	}
+	metadata, _ := its["metadata"].(map[string]any)
+	component, _ := metadata["component"].(map[string]any)
+	if component == nil {
+		return nil, errors.New("the SBOM does not say what it is of")
+	}
+	properties := []any{map[string]any{"name": hashProperty + "SHA-256", "value": fmt.Sprintf("%x", sha256.Sum256(universal))}}
+	for _, p := range slices.Concat(list(metadata["properties"]), list(component["properties"])) {
+		p, _ := p.(map[string]any)
+		name, _ := p["name"].(string)
+		if !strings.HasPrefix(name, hashProperty) && !strings.Contains(name, "ARCH") && !strings.Contains(name, "AMD64") {
+			properties = append(properties, p)
+		}
+	}
+	delete(component, "properties")
+	metadata["properties"] = properties
+	if purl, _ := component["purl"].(string); purl != "" {
+		component["purl"] = strings.Replace(purl, "goarch=amd64&", "", 1)
+	}
+	return indented(its)
+}
+
+func list(of any) []any {
+	its, _ := of.([]any)
+	return its
+}
+
+// modules is the name and version of each module in an SBOM.
+func modules(sbom map[string]any) []string {
+	var all []string
+	for _, c := range list(sbom["components"]) {
+		c, _ := c.(map[string]any)
+		all = append(all, fmt.Sprint(c["name"], "@", c["version"]))
+	}
+	slices.Sort(all)
+	return all
+}
+
 func indented(its map[string]any) ([]byte, error) {
 	var text bytes.Buffer
 	encoder := json.NewEncoder(&text)
@@ -267,43 +516,96 @@ func indented(its map[string]any) ([]byte, error) {
 	return text.Bytes(), err
 }
 
-func commitDate() (time.Time, error) {
-	said, err := exec.Command("git", "log", "-1", "--format=%ct").Output()
+// commitOf is which commit this tree is, and its date.
+func commitOf(changes bool) (string, time.Time, error) {
+	said, err := exec.Command("git", "log", "-1", "--format=%H %ct").Output()
 	if err != nil {
-		return time.Time{}, fmt.Errorf("the date of the commit: %w", err)
+		return "", time.Time{}, fmt.Errorf("which commit this is: %w", err)
 	}
-	seconds, err := strconv.ParseInt(strings.TrimSpace(string(said)), 10, 64)
-	return time.Unix(seconds, 0).UTC(), err
+	commit, date, _ := strings.Cut(strings.TrimSpace(string(said)), " ")
+	seconds, err := strconv.ParseInt(date, 10, 64)
+	if err != nil {
+		return "", time.Time{}, err
+	}
+	changed, err := exec.Command("git", "status", "--porcelain").Output()
+	if err != nil {
+		return "", time.Time{}, fmt.Errorf("git status: %w", err)
+	}
+	if len(changed) > 0 {
+		if !changes {
+			return "", time.Time{}, fmt.Errorf("the tree is not as it was committed, so nobody else could make these files. "+
+				"For a trial, allow it with --allow-changes (make release CHANGES=1):\n%s", changed)
+		}
+		commit += "+changes"
+	}
+	return commit, time.Unix(seconds, 0).UTC(), nil
 }
 
 var licenseName = regexp.MustCompile(`(?i)^(licen[cs]e|copying|notice|patents)([.-].*)?$`)
 
+// module is where a module is, and the folders of those of its packages that are in the program.
+type module struct {
+	root    string
+	folders map[string]bool
+}
+
 // licenses is the licence and notice of every module that is in the program on any system,
 // and of Go itself: most of them ask to go wherever the program goes.
-func licenses() ([]byte, error) {
-	root, err := exec.Command("go", "env", "GOROOT").Output()
+func licenses(goVersion string) ([]byte, error) {
+	command := exec.Command("go", "env", "GOROOT")
+	command.Env = settings(goVersion, nil)
+	root, err := command.Output()
 	if err != nil {
 		return nil, err
 	}
-	folders := map[string]string{"The Go standard library and runtime": strings.TrimSpace(string(root))}
+	all := map[string]module{"The Go standard library and runtime": {root: strings.TrimSpace(string(root))}}
 	for _, t := range targets {
 		command := exec.Command("go", "list", "-deps", "-f",
-			"{{with .Module}}{{if not .Main}}{{.Path}} {{.Version}}\t{{.Dir}}{{end}}{{end}}", "./cmd/"+program)
-		command.Env = append(os.Environ(), "CGO_ENABLED=0", "GOFLAGS=", "GOOS="+t.system, "GOARCH="+t.processor)
+			"{{$d := .Dir}}{{with .Module}}{{if not .Main}}{{.Path}} {{.Version}}\t{{.Dir}}\t{{$d}}{{end}}{{end}}", "./cmd/"+program)
+		command.Env = t.settings(goVersion)
 		said, err := command.Output()
 		if err != nil {
 			return nil, fmt.Errorf("listing the modules: %w", err)
 		}
 		for _, line := range strings.Split(string(said), "\n") {
-			if module, folder, found := strings.Cut(line, "\t"); found {
-				folders[module] = folder
+			if parts := strings.Split(strings.TrimSpace(line), "\t"); len(parts) == 3 {
+				if _, known := all[parts[0]]; !known {
+					all[parts[0]] = module{parts[1], map[string]bool{}}
+				}
+				all[parts[0]].folders[parts[2]] = true
 			}
 		}
 	}
 	var text bytes.Buffer
-	for _, module := range sorted(folders) {
-		found := 0
-		entries, err := os.ReadDir(folders[module])
+	for _, name := range slices.Sorted(maps.Keys(all)) {
+		found, err := all[name].licenses()
+		if err != nil {
+			return nil, fmt.Errorf("%s: %w", name, err)
+		}
+		for _, f := range found {
+			rule := strings.Repeat("=", 78)
+			fmt.Fprintf(&text, "%s\n%s: %s\n%s\n\n%s\n\n", rule, name, f.name, rule, bytes.TrimSpace(f.data))
+		}
+	}
+	return text.Bytes(), nil
+}
+
+// licenses is what a module asks for: the files of its top folder, and of each folder from
+// there to a package that is in the program, since part of a module can have a licence of
+// its own.
+func (m module) licenses() ([]file, error) {
+	look := map[string]bool{m.root: true}
+	for at := range m.folders {
+		for ; at != m.root; at = filepath.Dir(at) {
+			if !strings.HasPrefix(at, m.root+string(filepath.Separator)) {
+				return nil, fmt.Errorf("%s is not in %s", at, m.root)
+			}
+			look[at] = true
+		}
+	}
+	var found []file
+	for _, at := range slices.Sorted(maps.Keys(look)) {
+		entries, err := os.ReadDir(at)
 		if err != nil {
 			return nil, err
 		}
@@ -311,28 +613,22 @@ func licenses() ([]byte, error) {
 			if entry.IsDir() || !licenseName.MatchString(entry.Name()) {
 				continue
 			}
-			data, err := os.ReadFile(filepath.Join(folders[module], entry.Name()))
+			path := filepath.Join(at, entry.Name())
+			data, err := os.ReadFile(path)
 			if err != nil {
 				return nil, err
 			}
-			found++
-			fmt.Fprintf(&text, "%s\n%s: %s\n%s\n\n%s\n\n", strings.Repeat("=", 78), module, entry.Name(),
-				strings.Repeat("=", 78), bytes.TrimSpace(data))
-		}
-		if found == 0 {
-			return nil, fmt.Errorf("%s has no licence file: look at what it asks for before releasing it", module)
+			name, err := filepath.Rel(m.root, path)
+			if err != nil {
+				return nil, err
+			}
+			found = append(found, file{name: filepath.ToSlash(name), data: data})
 		}
 	}
-	return text.Bytes(), nil
-}
-
-func sorted(names map[string]string) []string {
-	var all []string
-	for name := range names {
-		all = append(all, name)
+	if len(found) == 0 {
+		return nil, errors.New("no licence file: look at what it asks for before releasing it")
 	}
-	slices.Sort(all)
-	return all
+	return found, nil
 }
 
 // universalBinary is a macOS program for both processors: a header that says where each
@@ -430,7 +726,7 @@ func write(out, name string, pack func([]file, time.Time) ([]byte, error), files
 	if err != nil {
 		return fmt.Errorf("%s: %w", name, err)
 	}
-	return os.WriteFile(filepath.Join(out, name), data, 0o644)
+	return put(filepath.Join(out, name), data, 0o644)
 }
 
 // checksums writes SHA256SUMS, in the form that `sha256sum -c` reads.
@@ -447,5 +743,5 @@ func checksums(out string) error {
 		}
 		fmt.Fprintf(&lines, "%x  %s\n", sha256.Sum256(data), entry.Name())
 	}
-	return os.WriteFile(filepath.Join(out, "SHA256SUMS"), lines.Bytes(), 0o644)
+	return put(filepath.Join(out, "SHA256SUMS"), lines.Bytes(), 0o644)
 }

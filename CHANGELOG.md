@@ -25,7 +25,10 @@ change what tools return.
   container image on ghcr.io for Intel and ARM, all with build provenance. `make release`
   builds them without publishing anything. CI does so for every pull request, builds them a
   second time on another system to check that the files are the same, and uses them on Linux,
-  macOS and Windows. Nothing is published to PyPI.
+  macOS and Windows, on both kinds of processor. Nothing is published to PyPI.
+- Go server: `ticket-mcp version` says which version it is and which commit it was made from.
+- Go server: `approve`, `mode` and `auto-approve` are refused for an operator named
+  `nonroot`, the one account in the container image, which says nothing of who they are.
 - Go server: it can open its state file on Windows.
 - Go server: on Windows a signing key for checkpoints is neither made nor used, since the
   server cannot tell there who else can read it.

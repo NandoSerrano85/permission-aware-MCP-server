@@ -19,6 +19,7 @@ import (
 	"os/user"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -127,7 +128,7 @@ func problem(format string, args ...any) error { return cliError(fmt.Sprintf(for
 
 var errBroken = errors.New("the audit chain is broken")
 
-const usage = `usage: ticket-mcp {serve,approve,mode,auto-approve,reviews,state,tools,approvals,audit,demo} ...
+const usage = `usage: ticket-mcp {serve,approve,mode,auto-approve,reviews,state,tools,approvals,audit,demo,version} ...
 
   serve                          run the MCP server on stdio
         [--http]                 serve over HTTP instead, with an access token on each request
@@ -156,6 +157,7 @@ const usage = `usage: ticket-mcp {serve,approve,mode,auto-approve,reviews,state,
         [--log-name NAME]        checkpoint and export: the log's name
         [--out FILE]             checkpoint: write it to this new file
   demo [--state FILE]            one scripted session on synthetic tickets (state/demo.sqlite)
+  version                        which version this is, and of which commit
 
 With PostgreSQL state, serve --http serves every tenant that TICKET_MCP_TENANTS names, each
 under /t/NAME/ and with its own settings behind its prefix, such as TENANT_ACME__TICKET_MCP_SCOPES.
@@ -333,10 +335,16 @@ func (a *App) run(args []string) error {
 			return err
 		}
 		return a.audit(p)
+	case "version", "--version":
+		if _, err := a.arguments(rest, 0, nil, nil); err != nil {
+			return err
+		}
+		fmt.Fprintln(a.Stdout, version())
+		return nil
 	case "policy":
 		return problem("this server has no policy command: it has no Cedar policies, and the scope file alone decides")
 	}
-	return problem("unknown command %s; this build has serve, approve, mode, auto-approve, reviews, state, tools, approvals, audit and demo", domain.Repr(command))
+	return problem("unknown command %s; this build has serve, approve, mode, auto-approve, reviews, state, tools, approvals, audit, demo and version", domain.Repr(command))
 }
 
 var negative = regexp.MustCompile(`^-(\d+|\d*\.\d+)$`)
@@ -564,14 +572,26 @@ func (a *App) operator() (string, error) {
 			if !utf8.ValidString(value) {
 				return "", problem("the account name in %s is not UTF-8, so what it does could not be logged", name)
 			}
-			return value, nil
+			return named(value)
 		}
 	}
 	current, err := user.Current()
 	if err != nil {
 		return "", problem("cannot tell which account this is, and what it does must be logged under its name: %v", err)
 	}
-	return current.Username, nil
+	return named(current.Username)
+}
+
+// imageAccount is the one account in the container image. Whoever works in a container has
+// it, so it says nothing of who approved a change, and two people would count as one.
+const imageAccount = "nonroot"
+
+func named(operator string) (string, error) {
+	if operator == imageAccount {
+		return "", problem("this would be logged as done by %s, the container's own account, and not by you: "+
+			"give your name to the container, as in docker run -e LOGNAME=\"$(id -un)\" ...", imageAccount)
+	}
+	return operator, nil
 }
 
 func (a *App) enabledTools() ([]string, error) {
@@ -1011,10 +1031,17 @@ func (a *App) serve() error {
 	}
 	err = server.Serve(a.Stdin, a.Stdout)
 	// The client closing its end, or both, is how a session over stdio finishes.
-	if errors.Is(err, syscall.EPIPE) || errors.Is(err, fs.ErrClosed) {
+	if clientLeft(err, runtime.GOOS) || errors.Is(err, fs.ErrClosed) {
 		return nil
 	}
 	return err
+}
+
+// clientLeft reports whether a write failed because nobody reads any more. Windows has two
+// errors for it, which Go does not count as EPIPE.
+func clientLeft(err error, system string) bool {
+	const brokenPipe, noData = syscall.Errno(109), syscall.Errno(232)
+	return errors.Is(err, syscall.EPIPE) || system == "windows" && (errors.Is(err, brokenPipe) || errors.Is(err, noData))
 }
 
 func (a *App) approve(changeID string, yes bool) error {

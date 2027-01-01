@@ -18,8 +18,18 @@ jobs:
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
+          # A release is made from sources alone, and of nothing that an earlier run left.
+          cache: ${{ !startsWith(github.ref, 'refs/tags/') }}
       - run: make release
       - run: python3 scripts/smoke_release.py build/dist
+      # An app reads the manifest more strictly than the line above does.
+      - name: Check the manifest of each bundle as an app does
+        run: |
+          for system in macos windows; do
+            mkdir -p "build/$system"
+            unzip -q build/dist/*_"$system".mcpb manifest.json -d "build/$system"
+            npx --yes @anthropic-ai/mcpb@2.1.2 validate "build/$system/manifest.json"
+          done
       - run: docker build --tag ticket-mcp:smoke --file Dockerfile build/image
       - run: python3 scripts/smoke_release.py --image ticket-mcp:smoke
       # As one file, which keeps the empty folder and the mode of the programs.
@@ -35,6 +45,40 @@ jobs:
           path: build/image.tar
           if-no-files-found: error
 
+  # The processors that the other jobs do not have.
+  others:
+    needs: linux
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { runner: ubuntu-24.04-arm, processor: arm64 }
+          - { runner: macos-15-intel, processor: amd64 }
+          - { runner: windows-11-arm, processor: arm64 }
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: dist
+          path: build/downloaded/
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.13"
+      - run: python scripts/smoke_release.py build/downloaded --processor ${{ matrix.processor }}
+      - if: matrix.runner == 'ubuntu-24.04-arm'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: image
+          path: build/downloaded-image/
+      - if: matrix.runner == 'ubuntu-24.04-arm'
+        run: |
+          mkdir build/image
+          tar -xf build/downloaded-image/image.tar -C build/image
+          docker build --tag ticket-mcp:smoke --file Dockerfile build/image
+          python scripts/smoke_release.py --image ticket-mcp:smoke
+
   # Another machine, with another system and processor, gets the same files from this commit.
   macos:
     needs: linux
@@ -45,13 +89,24 @@ jobs:
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
+          # A release is made from sources alone, and of nothing that an earlier run left.
+          cache: ${{ !startsWith(github.ref, 'refs/tags/') }}
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: dist
           path: build/downloaded/ # which git ignores, so that the tree stays as it was committed
       - run: python3 scripts/smoke_release.py build/downloaded
+      # Neither this machine's settings nor the tags of its clone may change a file.
+      - run: |
+          go env -w GOFLAGS=-tags=testserver GOAMD64=v3
+          git tag v0.0.1
       - run: make release
+        env:
+          GOARM64: v9.0
+          GOFIPS140: latest
       - run: diff build/downloaded/SHA256SUMS build/dist/SHA256SUMS
+      - run: go env -u GOFLAGS GOAMD64
+      - run: go test ./...
 
   windows:
     needs: linux
@@ -63,11 +118,16 @@ jobs:
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
+          # A release is made from sources alone, and of nothing that an earlier run left.
+          cache: ${{ !startsWith(github.ref, 'refs/tags/') }}
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: dist
           path: build/downloaded/
       - run: python scripts/smoke_release.py build/downloaded
-      # Not the commands' own tests, which use pipes, signals and file permissions.
-      - if: always()
-        run: go test ./internal/domain ./internal/service ./internal/mcpserver ./internal/outbound ./internal/adapters/... ./internal/remote
+      # Not the commands' own tests, nor those of signed checkpoints, which use pipes,
+      # signals and file permissions.
+      - if: ${{ !cancelled() }}
+        run: >-
+          go test ./internal/domain ./internal/service ./internal/mcpserver ./internal/outbound ./internal/adapters/...
+          ./internal/remote ./internal/approvalapi ./internal/push ./internal/telemetry ./internal/samples ./internal/checkpoints

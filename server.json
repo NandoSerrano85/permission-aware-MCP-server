@@ -14,13 +14,18 @@
       "identifier": "ghcr.io/nandoserrano85/ticket-mcp:0.3.0",
       "runtimeHint": "docker",
       "runtimeArguments": [
-        { "type": "named", "name": "--mount", "value": "type=volume,source=ticket-mcp,target=/state", "description": "Keeps the pending changes and the audit log, and lets a second container approve a change" }
+        { "type": "named", "name": "--mount", "value": "type=volume,source=ticket-mcp,target=/state", "description": "Keeps the pending changes and the audit log, and lets a second container approve a change" },
+        {
+          "type": "named", "name": "--mount", "value": "type=bind,source={scope_file},target=/scopes.toml,readonly", "isRequired": false,
+          "description": "Your scope file. Needed with a real ticketing system; leave it out for sample users and sample data",
+          "variables": { "scope_file": { "description": "Full path of the scope file on this machine, which user 65532 must be able to read", "format": "filepath", "isRequired": false } }
+        }
       ],
       "transport": { "type": "stdio" },
       "packageArguments": [{ "type": "positional", "value": "serve" }],
       "environmentVariables": [
         { "name": "TICKET_MCP_USER", "description": "The user the agent acts for; must be in the scope file", "isRequired": true },
-        { "name": "TICKET_MCP_SCOPES", "description": "Path to the scope file inside the container, which has to be mounted there. Unset: sample users, with sample data only", "isRequired": false },
+        { "name": "TICKET_MCP_SCOPES", "description": "/scopes.toml, if you mount a scope file there. Unset: sample users, with sample data only", "isRequired": false },
         { "name": "TICKET_MCP_BACKEND", "description": "fake (sample data), servicenow, jira or zendesk", "isRequired": false, "default": "fake" },
         { "name": "TICKET_MCP_READ_ONLY", "description": "1 refuses every write", "isRequired": false },
         { "name": "TICKET_MCP_TOOLS", "description": "Comma-separated tools to offer; the rest are turned off", "isRequired": false },

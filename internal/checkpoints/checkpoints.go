@@ -29,6 +29,7 @@ import (
 	"io/fs"
 	"math"
 	"os"
+	"path/filepath"
 	"runtime"
 	"slices"
 	"strconv"
@@ -383,7 +384,7 @@ func writeNew(path string, mode fs.FileMode, write func(io.Writer) error) error 
 // FileName is the last part of a path, for a message: "" for a path that has none. Whoever
 // sends a file chooses its name, so what does not print is made visible.
 func FileName(path string) string {
-	parts := strings.FieldsFunc(path, func(r rune) bool { return r == '/' })
+	parts := strings.FieldsFunc(path, func(r rune) bool { return r == '/' || r == filepath.Separator })
 	for _, part := range slices.Backward(parts) {
 		if part != "." {
 			return domain.Visible(part)

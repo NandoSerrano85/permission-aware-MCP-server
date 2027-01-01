@@ -10,6 +10,10 @@ updates:
     schedule:
       interval: weekly
   - package-ecosystem: gomod
+    directories: ["/", "/internal/release/tools"]
+    schedule:
+      interval: weekly
+  - package-ecosystem: docker
     directory: /
     schedule:
       interval: weekly
