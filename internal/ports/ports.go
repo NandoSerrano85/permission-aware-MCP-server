@@ -93,8 +93,6 @@ type PushApprover interface {
 type StateStore interface {
 	// Mode is the operating mode an operator set, or "normal".
 	Mode() (string, error)
-	// SetMode returns the mode it replaced.
-	SetMode(mode string) (string, error)
 
 	AddPending(pending domain.PendingChange) error
 	// Pending returns nil for an unknown id.
@@ -132,8 +130,12 @@ type StateStore interface {
 	PurgeReviews(before float64) error
 
 	Setting(key string) (value string, found bool, err error)
-	// SetSetting returns the value it replaced.
+	// SetSetting returns the value it replaced, or "". It logs nothing: what an operator
+	// switches goes through Switch.
 	SetSetting(key, value string) (before string, err error)
+	// Switch sets a setting and appends the audit entry that logged makes of the value it
+	// replaced, in one step: neither stands without the other.
+	Switch(key, value string, logged func(before string) domain.AuditEntry) (before string, err error)
 
 	// CountCalls counts one call under each key in turn, in the window starting at
 	// windowStart, and returns each count. It stops at the first key over its limit.

@@ -488,9 +488,9 @@ ticket-mcp serve --http --host 0.0.0.0 --port 8000
   server process or holds the schema owner's password: the server names the tenant.
 - Commands act on one tenant at a time, with that tenant's settings:
   `TICKET_MCP_TENANT=acme ticket-mcp approve chg_...`, and the same for `mode`,
-  `reviews` and `audit`. Where `TICKET_MCP_TENANTS` is set, a command that names no tenant
-  is refused. There is no command that pauses every tenant at once: run `mode paused` for
-  each.
+  `auto-approve`, `reviews` and `audit`. Where `TICKET_MCP_TENANTS` is set, a command that
+  names no tenant is refused. There is no command that pauses every tenant at once: run
+  `mode paused` for each.
 - State from before tenants is the tenant `default`; list it in `TICKET_MCP_TENANTS` to
   keep serving it.
 - The tenants share one process and, in a browser, one origin. Each has its own database
@@ -810,16 +810,18 @@ person with `SERVICENOW_AUTH=per-user`), Jira Service Management and Zendesk, th
 approval page and the operators' console (`TICKET_MCP_APPROVAL_CLIENT_ID`), approving in
 Slack (the four `SLACK_` and `TICKET_MCP_SLACK_` settings), approving by push (the three
 `TICKET_MCP_CIBA_` settings), several tenants, and the commands `approve`, `mode`,
-`state migrate`, `state add-tenant`, `tools` and `audit`, with signed checkpoints and
-exports, and OpenTelemetry traces (`TICKET_MCP_TRACING`).
+`auto-approve`, `reviews`, `state migrate`, `state add-tenant`, `tools`, `demo` and
+`audit`, with signed checkpoints and exports, and OpenTelemetry traces
+(`TICKET_MCP_TRACING`).
 
-It does not have these yet: Cedar policies.
-This is on purpose, one part at a time. A setting for a part it lacks stops it at startup
-with an error that names the setting. It never starts and ignores one, because that would
-leave off a protection its operator asked for. A test checks every setting the Python
-server reads against the Go server. In remote mode it also says so in its log each time it
-starts, with a warning that lists these parts. Do not run it where one of them is relied
-on: use the Python server there.
+It has no Cedar policies, and so no `policy` command: the scope file alone decides. The
+Cedar library for Go still calls the part that checks policies against a schema
+experimental. A setting for a part it lacks stops it at startup with an error that names
+the setting. It never starts and ignores one, because that would leave off a protection its
+operator asked for. A test checks every setting the Python server reads against the Go
+server. In remote mode it also says so in its log each time it starts, with a warning that
+lists what it lacks. Do not run it where one of them is relied on: use the Python server
+there.
 
 In remote mode it has limits the Python server lacks:
 
@@ -853,8 +855,8 @@ It differs in these ways:
   that says what is served names only the tenants that are.
 - `/t/acme` is `404`, not a redirect to `/t/acme/`. So are `/t/acme/mcp//`, the metadata
   path with `//` at its end, and `/t/acme/.well-known/oauth-protected-resource/t/acme/mcp`.
-- `mode` names the tenant whose mode it sets, and says so when that tenant is not in
-  `TICKET_MCP_TENANTS`.
+- `mode` and `auto-approve` name the tenant they change, and say so when that tenant is not
+  in `TICKET_MCP_TENANTS`.
 - When the database refuses `state add-tenant`, the error gives PostgreSQL's code without
   the name that the Python driver adds to it.
 
@@ -889,6 +891,33 @@ in these ways:
   noticed.
 - Tools of the issue tracker, which the Python server lacks, map to List, Read or Update
   in OCSF events. A person's decision on a proposal maps to Other.
+
+Its `auto-approve`, `reviews` and `demo` say what the Python server's do
+(`tests/test_go_oversight.py`), but for this:
+
+- `auto-approve` and `reviews` are refused with `TICKET_MCP_BACKEND=tracker`, where a person
+  decides on every proposal and neither has anything to act on. The same goes for a
+  tenant whose own setting says that.
+- `auto-approve` names the tenant it changes, as `mode` does (above).
+- `auto-approve` and `mode` without an argument, `reviews`, `approve` and `audit` make no
+  state file where there is none, or an empty file: they say so and exit 2, since what they
+  would show is not what a running server uses. Switching something makes the file, with a
+  note on standard error.
+- A state file that cannot be used is named in an error of one line, with exit status 2.
+  Another program's SQLite database is one, and gets no tables of this server's.
+- An account name that is not UTF-8 can switch and approve nothing.
+- `demo` always uses the sample users, whatever scope file is set or in the checkout.
+- `demo` runs on a file of its own: a new or empty one, or one that an earlier run of this
+  command made and marked. It leaves any other as it is, because its made-up approvals could
+  not be taken out of a real log. To read one that a running or a killed server left a
+  write-ahead log beside, SQLite may make that log's index (`-shm`) again.
+- No Go server starts on the demo's file. `audit` reads it, with a note on standard error
+  that it is the demo's, and `audit checkpoint` does not sign it.
+- The Python server does not know the mark: it starts on the Go demo's file, and the Go demo
+  refuses a file that the Python one made. Both demos use `state/demo.sqlite` unless told
+  otherwise, so delete the Python one's first.
+- `demo` can be run on its file any number of times. Each run is dated after the ones that
+  have ended.
 
 On the command line, every option is written in full, `--` alone is not understood, and
 `--help` after any command prints the whole usage.

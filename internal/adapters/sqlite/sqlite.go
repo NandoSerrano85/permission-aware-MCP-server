@@ -15,6 +15,8 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
+	"strings"
 	"sync"
 	"time"
 
@@ -91,16 +93,114 @@ type State struct {
 
 var _ ports.StateStore = (*State)(nil)
 
-// Open opens the state file, creating or upgrading it.
-func Open(path string) (*State, error) {
-	// Made absolute without being tidied: "link/../x" must mean what it means to the system,
-	// and to the Python server, or the two would keep their state in different files.
-	if !filepath.IsAbs(path) {
-		directory, err := os.Getwd()
-		if err != nil {
-			return nil, err
+// absolute makes a path absolute without tidying it: "link/../x" must mean what it means to
+// the system, and to the Python server, or the two would keep their state in different files.
+func absolute(path string) (string, error) {
+	if filepath.IsAbs(path) {
+		return path, nil
+	}
+	directory, err := os.Getwd()
+	return directory + string(filepath.Separator) + path, err
+}
+
+// Seen is what a look at a file found.
+type Seen struct {
+	Empty bool   // a database with nothing in it, or a file of no bytes
+	State bool   // a state store, if only the first of its tables: a server makes them one by one
+	Value string // of the setting asked for, or ""
+}
+
+// Peek looks at a file that is there and changes nothing in it, where Open would upgrade it.
+// It leaves no file beside it either: SQLite is told that nobody writes to it, unless a log
+// beside it says that somebody did. A server that starts at this very moment may be missed,
+// so what is decided by it must be checked again by what is done next, as Create does.
+func Peek(path, key string) (seen Seen, err error) {
+	if path, err = absolute(path); err != nil {
+		return seen, err
+	}
+	alone := "&immutable=1"
+	beside := path
+	if target, err := filepath.EvalSymlinks(path); err == nil {
+		beside = target
+	}
+	for _, log := range []string{"-wal", "-journal"} {
+		if _, err := os.Lstat(beside + log); !errors.Is(err, fs.ErrNotExist) {
+			alone = ""
 		}
-		path = directory + string(filepath.Separator) + path
+	}
+	uri := (&url.URL{Scheme: "file", Path: path}).String() + "?mode=ro&_pragma=busy_timeout(10000)" + alone
+	db, err := sql.Open("sqlite", uri)
+	if err != nil {
+		return seen, err
+	}
+	defer func() { _ = db.Close() }()
+	var has int
+	err = db.QueryRow("SELECT count(*) = 0 AND (SELECT user_version FROM pragma_user_version) = 0, "+
+		"count(*) FILTER (WHERE name = 'pending') > 0, count(*) FILTER (WHERE name = 'settings') FROM sqlite_master").
+		Scan(&seen.Empty, &seen.State, &has)
+	if err != nil || !seen.State || has == 0 {
+		return seen, err
+	}
+	err = db.QueryRow("SELECT value FROM settings WHERE key = ?", key).Scan(&seen.Value)
+	if errors.Is(err, sql.ErrNoRows) {
+		err = nil
+	}
+	return seen, err
+}
+
+// Failed says whether an error is SQLite's own: of the file, or of what is in it.
+func Failed(err error) bool {
+	var failed *driver.Error
+	return errors.As(err, &failed) || err != nil && strings.HasPrefix(err.Error(), "sql: ")
+}
+
+var errorCode = regexp.MustCompile(` \(\d+\)$`)
+
+// Reason is the text of an error, without the number that SQLite's own end with.
+func Reason(err error) string {
+	if !Failed(err) {
+		return err.Error()
+	}
+	return errorCode.ReplaceAllString(err.Error(), "")
+}
+
+// ErrInUse is why Create made nothing.
+var ErrInUse = errors.New("there is something in the file already")
+
+// Create makes a state file with a setting that it has from the start. A server that opens
+// the file at the same moment either made the first table before, and this is refused with
+// ErrInUse, or finds the setting: it looks only after it has made or found the tables.
+func Create(path, key, value string) (*State, error) {
+	return open(path, func(s *State) error {
+		return s.transaction(func(c conn) error {
+			var things, found int
+			err := c.row("SELECT (SELECT count(*) FROM sqlite_master), (SELECT user_version FROM pragma_user_version)").
+				Scan(&things, &found)
+			if err != nil {
+				return err
+			}
+			if things > 0 || found > 0 {
+				return ErrInUse
+			}
+			if _, err := c.exec(schema); err != nil {
+				return err
+			}
+			if err := s.upgrade(c); err != nil {
+				return err
+			}
+			_, err = set(c, key, value)
+			return err
+		})
+	})
+}
+
+// Open opens the state file, creating or upgrading it.
+func Open(path string) (*State, error) { return open(path, (*State).prepare) }
+
+func open(path string, prepare func(*State) error) (*State, error) {
+	path, err := absolute(path)
+	if err != nil {
+		return nil, err
 	}
 	parent, _ := filepath.Split(path)
 	// The file holds work notes awaiting approval and the audit log. A new one is created
@@ -135,7 +235,7 @@ func Open(path string) (*State, error) {
 	state := &State{db: db}
 	err = state.useWAL()
 	if err == nil {
-		err = state.prepare()
+		err = prepare(state)
 	}
 	if err != nil {
 		_ = db.Close()
@@ -282,17 +382,6 @@ func (s *State) Mode() (string, error) {
 		return "normal", err
 	}
 	return value, nil
-}
-
-// SetMode sets the mode and returns the one it replaced.
-func (s *State) SetMode(mode string) (string, error) {
-	s.turn.Lock()
-	defer s.turn.Unlock()
-	before, err := s.setting("mode", mode)
-	if before == nil {
-		return "normal", err
-	}
-	return *before, err
 }
 
 // AddPending stores a previewed change.
@@ -460,31 +549,39 @@ func (s *State) Setting(key string) (string, bool, error) {
 	return value, err == nil, err
 }
 
-func (s *State) setting(key, value string) (before *string, err error) {
+func set(c conn, key, value string) (before string, err error) {
+	err = c.row("SELECT value FROM settings WHERE key = ?", key).Scan(&before)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return "", err
+	}
+	_, err = c.exec("INSERT INTO settings VALUES (?, ?) "+
+		"ON CONFLICT (key) DO UPDATE SET value = excluded.value", key, value)
+	return before, err
+}
+
+// SetSetting sets a setting and returns the value it replaced, or "".
+func (s *State) SetSetting(key, value string) (before string, err error) {
+	s.turn.Lock()
+	defer s.turn.Unlock()
 	err = s.transaction(func(c conn) error {
-		var old string
-		switch err := c.row("SELECT value FROM settings WHERE key = ?", key).Scan(&old); {
-		case err == nil:
-			before = &old
-		case !errors.Is(err, sql.ErrNoRows):
-			return err
-		}
-		_, err := c.exec("INSERT INTO settings VALUES (?, ?) "+
-			"ON CONFLICT (key) DO UPDATE SET value = excluded.value", key, value)
+		before, err = set(c, key, value)
 		return err
 	})
 	return before, err
 }
 
-// SetSetting sets a setting and returns the value it replaced, or "".
-func (s *State) SetSetting(key, value string) (string, error) {
+// Switch sets a setting and logs it, in one transaction.
+func (s *State) Switch(key, value string, logged func(before string) domain.AuditEntry) (before string, err error) {
 	s.turn.Lock()
 	defer s.turn.Unlock()
-	before, err := s.setting(key, value)
-	if before == nil {
-		return "", err
-	}
-	return *before, err
+	err = s.transaction(func(c conn) error {
+		if before, err = set(c, key, value); err != nil {
+			return err
+		}
+		_, err = appendAudit(c, logged(before))
+		return err
+	})
+	return before, err
 }
 
 // AddCursor stores a search cursor.
@@ -670,32 +767,37 @@ func (s *State) CallCounts(windowStart float64) (map[string]int, error) {
 // AppendAudit appends one entry, chained to the recorded head. Chaining to the head and
 // not to the last line means that appending after the newest lines were deleted leaves a
 // visible gap instead of covering it.
-func (s *State) AppendAudit(at float64, session, user, tool, argsHash, outcome, detail string) (domain.AuditEntry, error) {
+func (s *State) AppendAudit(at float64, session, user, tool, argsHash, outcome, detail string) (entry domain.AuditEntry, err error) {
 	s.turn.Lock()
 	defer s.turn.Unlock()
-	entry := domain.AuditEntry{At: at, Session: session, User: user, Tool: tool,
-		ArgsHash: argsHash, Outcome: outcome, Detail: detail}
-	err := s.transaction(func(c conn) error {
-		head, err := readHead(c.row(headQuery))
-		if err != nil {
-			return err
-		}
-		if head == nil {
-			return errNoHead
-		}
-		entry.Seq, entry.PrevHash = head.Seq+1, head.EntryHash
-		entry.EntryHash = domain.ChainHash(entry.PrevHash, entry.Seq, at, session, user, tool, argsHash, outcome, detail)
-		if _, err := c.exec("INSERT INTO audit VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-			entry.Seq, at, session, user, tool, argsHash, outcome, detail, entry.PrevHash, entry.EntryHash); err != nil {
-			return err
-		}
-		_, err = c.exec("UPDATE audit_head SET seq = ?, entry_hash = ?", entry.Seq, entry.EntryHash)
+	err = s.transaction(func(c conn) error {
+		entry, err = appendAudit(c, domain.AuditEntry{At: at, Session: session, User: user, Tool: tool,
+			ArgsHash: argsHash, Outcome: outcome, Detail: detail})
 		return err
 	})
 	if err != nil {
 		return domain.AuditEntry{}, err
 	}
 	return entry, nil
+}
+
+// appendAudit chains an entry to the head and stores both.
+func appendAudit(c conn, e domain.AuditEntry) (domain.AuditEntry, error) {
+	head, err := readHead(c.row(headQuery))
+	if err != nil {
+		return e, err
+	}
+	if head == nil {
+		return e, errNoHead
+	}
+	e.Seq, e.PrevHash = head.Seq+1, head.EntryHash
+	e.EntryHash = domain.ChainHash(e.PrevHash, e.Seq, e.At, e.Session, e.User, e.Tool, e.ArgsHash, e.Outcome, e.Detail)
+	if _, err := c.exec("INSERT INTO audit VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+		e.Seq, e.At, e.Session, e.User, e.Tool, e.ArgsHash, e.Outcome, e.Detail, e.PrevHash, e.EntryHash); err != nil {
+		return e, err
+	}
+	_, err = c.exec("UPDATE audit_head SET seq = ?, entry_hash = ?", e.Seq, e.EntryHash)
+	return e, err
 }
 
 const headQuery = "SELECT seq, entry_hash FROM audit_head"

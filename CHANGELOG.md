@@ -7,6 +7,10 @@ change what tools return.
 
 ### Security
 
+- Both servers: `mode` and `auto-approve` store the switch and its audit entry in one
+  transaction. They were two steps, so that an entry the store refused left a switch that
+  was made and not logged.
+
 - Go server: what is sent to `localhost` over plain HTTP goes to a loopback address or is
   not sent, whatever the name resolves to, and never through a proxy named in the
   environment, however the name is spelled.
@@ -15,6 +19,12 @@ change what tools return.
   when the state store fails for a moment.
 
 ### Added
+
+- Go server: `ticket-mcp auto-approve`, `reviews` and `demo`. Both servers report the same
+  from one state store, and the switch that one sets is the one the other obeys:
+  `tests/test_go_oversight.py` runs both, on SQLite and PostgreSQL. `auto-approve` and
+  `reviews` are refused for the issue tracker. `demo` uses the sample users whatever the
+  scope file says, and only a state file of its own. The README lists every difference.
 
 - Go server: OpenTelemetry tracing, off by default, with the Python server's setting
   (`TICKET_MCP_TRACING=otlp` or `console`) and the standard `OTEL_*` variables. The spans
@@ -113,6 +123,13 @@ change what tools return.
   site before using either backend on one that matters.
 
 ### Changed
+
+- Go server: `mode` without an argument, and `approve`, no longer make a state file that is
+  not there. They say so and exit 2, as `audit` does. **A script that runs `mode` before the
+  server's first start must set a mode (`mode normal`) instead.** The same now holds for an
+  empty file, and no command or server adds its tables to another program's database.
+
+- Go server: an error from the state file names the file.
 
 - Where `TICKET_MCP_TENANTS` is set, `approve`, `mode`, `reviews`, `auto-approve`,
   `audit`, `policy compile` and `policy check` need `TICKET_MCP_TENANT` to say which tenant

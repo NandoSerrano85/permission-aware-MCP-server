@@ -219,7 +219,7 @@ def schema(path: Path) -> list[tuple[str, ...]]:
 
 def test_both_create_the_same_state_file(tmp_path: Path) -> None:
     async def body(pair: Pair) -> None:
-        assert pair.operate("go", "mode")[0] == 0
+        assert pair.operate("go", "mode", "normal")[0] == 0
 
     with_pair(tmp_path, body)
     with SqliteState(tmp_path / "python.sqlite"):

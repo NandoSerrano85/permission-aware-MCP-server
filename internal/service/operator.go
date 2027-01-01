@@ -134,14 +134,24 @@ func SetMode(state ports.StateStore, mode, operator string, clock Clock) (string
 	if !domain.KnownMode(mode) {
 		return "", ApprovalError("mode must be one of: " + strings.Join(domain.Modes, ", "))
 	}
-	before, err := state.SetMode(mode)
-	if err != nil {
-		return "", err
+	return turned(state, "mode", mode, "normal", operator, "mode", domain.Object{{Key: "mode", Value: mode}}, clock)
+}
+
+// turned sets a setting an operator switches, and logs it as tool in the same step. It
+// returns what it replaced, which is unset if nothing was set before.
+func turned(state ports.StateStore, key, value, unset, operator, tool string, arguments domain.Object, clock Clock) (string, error) {
+	was := func(before string) string {
+		if before == "" {
+			return unset
+		}
+		return before
 	}
-	_, err = state.AppendAudit(clock(), "operator", operator, "mode",
-		domain.HashArguments(domain.Object{{Key: "mode", Value: mode}}), "changed",
-		domain.Visible(before)+" -> "+mode)
-	return before, err
+	before, err := state.Switch(key, value, func(before string) domain.AuditEntry {
+		return domain.AuditEntry{At: clock(), Session: "operator", User: operator, Tool: tool,
+			ArgsHash: domain.HashArguments(arguments), Outcome: "changed",
+			Detail: domain.Visible(was(before)) + " -> " + value}
+	})
+	return was(before), err
 }
 
 // Progress is where a change's approval stands after one operator approved it. Token is
@@ -399,18 +409,11 @@ func autoApprove(ctx context.Context, state ports.StateStore, changeID string, l
 // SetAutoApproval switches automatic approval of low-risk changes on or off, and logs it.
 // It returns whether it was on. It affects changes previewed after the switch.
 func SetAutoApproval(state ports.StateStore, on bool, operator string, clock Clock) (bool, error) {
-	word := func(on bool) string {
-		if on {
-			return "on"
-		}
-		return "off"
+	value := "off"
+	if on {
+		value = "on"
 	}
-	previous, err := state.SetSetting(autoApproveSetting, word(on))
-	if err != nil {
-		return false, err
-	}
-	before := previous == "on"
-	_, err = state.AppendAudit(clock(), "operator", operator, "auto-approve",
-		domain.HashArguments(domain.Object{{Key: "on", Value: on}}), "changed", word(before)+" -> "+word(on))
-	return before, err
+	before, err := turned(state, autoApproveSetting, value, "off", operator, "auto-approve",
+		domain.Object{{Key: "on", Value: on}}, clock)
+	return before == "on", err
 }

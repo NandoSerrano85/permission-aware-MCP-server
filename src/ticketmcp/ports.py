@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import re
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from math import ceil
 from typing import Protocol
 
@@ -133,10 +133,6 @@ class StateStore(Protocol):
         """The operating mode an operator set, or "normal" if none was set."""
         ...
 
-    def set_mode(self, mode: str) -> str:
-        """Set the operating mode. Returns the mode it replaced."""
-        ...
-
     def add_pending(self, pending: PendingChange) -> None: ...
 
     def get_pending(self, change_id: str) -> PendingChange | None: ...
@@ -201,7 +197,22 @@ class StateStore(Protocol):
     def get_setting(self, key: str) -> str | None: ...
 
     def set_setting(self, key: str, value: str) -> str | None:
-        """Set a setting. Returns the value it replaced."""
+        """Set a setting. Returns the value it replaced. Logs nothing: what an operator
+        switches goes through ``switch``."""
+        ...
+
+    def switch(
+        self,
+        key: str,
+        value: str,
+        at: float,
+        operator: str,
+        tool: str,
+        args_hash: str,
+        detail: Callable[[str | None], str],
+    ) -> str | None:
+        """Set a setting and append the audit entry for it, in one step: neither stands
+        without the other. ``detail`` is given the value replaced, which is returned."""
         ...
 
     def count_calls(

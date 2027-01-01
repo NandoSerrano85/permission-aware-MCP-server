@@ -329,6 +329,15 @@ evidence = [
   "tests/test_approval_levels.py::test_lowering_the_number_needed_in_the_store_leaves_a_change_no_one_can_approve",
   "tests/test_approval_levels.py::test_with_automatic_approval_on_a_low_risk_preview_carries_its_token",
   "tests/test_approval_levels.py::test_automatic_approval_never_covers_a_normal_or_high_risk_change",
+  "internal/service/approvals_test.go::TestAHighRiskChangeNeedsTwoDifferentOperators",
+  "internal/service/approvals_test.go::TestTheRequesterCannotApproveAHighRiskChange",
+  "internal/service/approvals_test.go::TestLoweringTheNumberNeededInTheStoreBreaksTheChange",
+  "internal/service/approvals_test.go::TestAutomaticApprovalCoversOnlyLowRisk",
+  "internal/cli/oversight_test.go::TestAutomaticApprovalIsShownAndSwitched",
+  "internal/cli/oversight_test.go::TestASwitchThatCannotBeReadOrLoggedIsAnError",
+  "tests/test_go_oversight.py::test_a_low_risk_change_needs_no_person_once_the_other_switched_it_on",
+  "tests/test_go_tenants.py::test_automatic_approval_is_switched_and_obeyed_for_one_tenant_alone",
+  "tests/test_state_contract.py::test_a_switch_is_logged_or_not_made",
   "tests/test_state_contract.py::test_operators_approving_at_once_from_many_processes_are_all_recorded",
 ]
 
@@ -469,6 +478,10 @@ evidence = [
   "tests/test_oversight.py::test_a_quick_approval_is_timed_from_the_first_showing",
   "tests/test_oversight.py::test_the_terminal_report_names_who_is_flagged_and_why",
   "tests/test_dashboard.py::test_review_health_is_timed_from_the_page_showing_the_change",
+  "internal/service/approvals_test.go::TestAnApprovalIsTimedFromTheFirstShowing",
+  "internal/service/approvals_test.go::TestOneAlertWhenAnOperatorTipsIntoRubberStamping",
+  "internal/cli/oversight_test.go::TestReviewsNamesWhoIsFlaggedAndWhy",
+  "tests/test_go_oversight.py::test_both_report_the_same_reviews",
   "internal/remote/page_test.go::TestTheConsoleListsWaitingChangesAndNeverANoteOrAToken",
 ]
 

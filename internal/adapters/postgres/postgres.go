@@ -330,15 +330,6 @@ func (s *State) Mode() (string, error) {
 	return value, nil
 }
 
-// SetMode sets the mode and returns the one it replaced.
-func (s *State) SetMode(mode string) (string, error) {
-	before, found, err := s.set("mode", mode)
-	if !found {
-		return "normal", err
-	}
-	return before, err
-}
-
 // Setting returns a setting and whether it is set.
 func (s *State) Setting(key string) (value string, found bool, err error) {
 	found, err = s.one("SELECT value FROM settings WHERE key = $1", []any{key}, &value)
@@ -346,23 +337,39 @@ func (s *State) Setting(key string) (value string, found bool, err error) {
 }
 
 // SetSetting sets a setting and returns the value it replaced, or "".
-func (s *State) SetSetting(key, value string) (string, error) {
-	before, _, err := s.set(key, value)
+func (s *State) SetSetting(key, value string) (before string, err error) {
+	err = s.transaction(func(t tx) error {
+		before, err = set(t, key, value)
+		return err
+	})
 	return before, err
 }
 
-func (s *State) set(key, value string) (before string, found bool, err error) {
-	err = s.transaction(func(t tx) error {
-		err := t.row("SELECT value FROM settings WHERE key = $1 FOR UPDATE", key).Scan(&before)
-		if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+func set(t tx, key, value string) (before string, err error) {
+	err = t.row("SELECT value FROM settings WHERE key = $1 FOR UPDATE", key).Scan(&before)
+	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+		return "", err
+	}
+	_, err = t.exec("INSERT INTO settings VALUES ($1, $2) "+
+		"ON CONFLICT (tenant, key) DO UPDATE SET value = excluded.value", key, value)
+	return before, err
+}
+
+// Switch sets a setting and logs it, in one transaction. The head is locked first, so that
+// of two switches at once the second finds what the first one set.
+func (s *State) Switch(key, value string, logged func(before string) domain.AuditEntry) (before string, err error) {
+	err = s.logging("the switch was not made", func(t tx) error {
+		head, err := s.lockHead(t)
+		if err != nil {
 			return err
 		}
-		found = err == nil
-		_, err = t.exec("INSERT INTO settings VALUES ($1, $2) "+
-			"ON CONFLICT (tenant, key) DO UPDATE SET value = excluded.value", key, value)
+		if before, err = set(t, key, value); err != nil {
+			return err
+		}
+		_, err = s.appendAudit(t, head, logged(before))
 		return err
 	})
-	return before, found, err
+	return before, err
 }
 
 // --- pending changes ----------------------------------------------------------------
@@ -597,35 +604,51 @@ const (
 )
 
 // AppendAudit appends one entry, chained to the head, with the head row locked meanwhile.
-func (s *State) AppendAudit(at float64, session, user, tool, argsHash, outcome, detail string) (domain.AuditEntry, error) {
-	entry := domain.AuditEntry{At: at, Session: session, User: user, Tool: tool,
-		ArgsHash: argsHash, Outcome: outcome, Detail: detail}
-	err := s.within(pgx.TxOptions{}, func(t tx) error {
-		err := t.row(headQuery+" FOR UPDATE", s.tenant).Scan(&entry.Seq, &entry.PrevHash)
-		if errors.Is(err, pgx.ErrNoRows) {
-			return AuditIntegrityError("the audit log's head is missing")
-		}
+func (s *State) AppendAudit(at float64, session, user, tool, argsHash, outcome, detail string) (entry domain.AuditEntry, err error) {
+	err = s.logging("the audit entry was refused", func(t tx) error {
+		head, err := s.lockHead(t)
 		if err != nil {
 			return err
 		}
-		entry.Seq++
-		entry.EntryHash = domain.ChainHash(entry.PrevHash, entry.Seq, at, session, user, tool, argsHash, outcome, detail)
-		if _, err := t.exec("INSERT INTO audit VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)",
-			entry.Seq, at, session, user, tool, argsHash, outcome, detail, entry.PrevHash, entry.EntryHash); err != nil {
-			return err
-		}
-		_, err = t.exec("UPDATE audit_head SET seq = $1, entry_hash = $2 WHERE tenant = $3",
-			entry.Seq, entry.EntryHash, s.tenant)
+		entry, err = s.appendAudit(t, head, domain.AuditEntry{At: at, Session: session, User: user, Tool: tool,
+			ArgsHash: argsHash, Outcome: outcome, Detail: detail})
 		return err
 	})
-	var integrity AuditIntegrityError
-	if errors.As(err, &integrity) || errors.Is(err, bypasses) {
+	if err != nil {
 		return domain.AuditEntry{}, err
 	}
-	if err != nil {
-		return domain.AuditEntry{}, AuditIntegrityError("the audit entry was refused: " + describe(err))
-	}
 	return entry, nil
+}
+
+// logging is a transaction that appends to the audit log. refused is what it means if the
+// database does not take it.
+func (s *State) logging(refused string, work func(tx) error) error {
+	err := s.within(pgx.TxOptions{}, work)
+	var integrity AuditIntegrityError
+	if err == nil || errors.As(err, &integrity) || errors.Is(err, bypasses) {
+		return err
+	}
+	return AuditIntegrityError(refused + ": " + describe(err))
+}
+
+func (s *State) lockHead(t tx) (head domain.AuditHead, err error) {
+	err = t.row(headQuery+" FOR UPDATE", s.tenant).Scan(&head.Seq, &head.EntryHash)
+	if errors.Is(err, pgx.ErrNoRows) {
+		err = AuditIntegrityError("the audit log's head is missing")
+	}
+	return head, err
+}
+
+// appendAudit chains an entry to the head, which is locked, and stores both.
+func (s *State) appendAudit(t tx, head domain.AuditHead, e domain.AuditEntry) (domain.AuditEntry, error) {
+	e.Seq, e.PrevHash = head.Seq+1, head.EntryHash
+	e.EntryHash = domain.ChainHash(e.PrevHash, e.Seq, e.At, e.Session, e.User, e.Tool, e.ArgsHash, e.Outcome, e.Detail)
+	if _, err := t.exec("INSERT INTO audit VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)",
+		e.Seq, e.At, e.Session, e.User, e.Tool, e.ArgsHash, e.Outcome, e.Detail, e.PrevHash, e.EntryHash); err != nil {
+		return e, err
+	}
+	_, err := t.exec("UPDATE audit_head SET seq = $1, entry_hash = $2 WHERE tenant = $3", e.Seq, e.EntryHash, s.tenant)
+	return e, err
 }
 
 // AuditEntries returns every entry, or one session's.

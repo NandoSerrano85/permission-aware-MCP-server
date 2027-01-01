@@ -97,6 +97,9 @@ func TestATenantSetupThatWouldNotHoldIsRefused(t *testing.T) {
 		{map[string]string{"TICKET_MCP_TENANT": "Bad Name"}, []string{"mode"}, "TICKET_MCP_TENANT: a tenant name is"},
 		{map[string]string{"TICKET_MCP_TENANT": "Bad Name"}, []string{"audit", "verify"}, "TICKET_MCP_TENANT: a tenant name is"},
 		{map[string]string{"TICKET_MCP_TENANT": "Bad Name"}, []string{"approve", "chg_1"}, "TICKET_MCP_TENANT: a tenant name is"},
+		{map[string]string{"TICKET_MCP_TENANT": "Bad Name"}, []string{"auto-approve"}, "TICKET_MCP_TENANT: a tenant name is"},
+		{map[string]string{"TICKET_MCP_TENANT": "Bad Name"}, []string{"reviews"}, "TICKET_MCP_TENANT: a tenant name is"},
+		{map[string]string{"TICKET_MCP_TENANT": "initech"}, []string{"reviews"}, "tenant 'initech' needs TENANT_INITECH__"},
 		{map[string]string{"TICKET_MCP_TENANT": "Bad Name"}, []string{"approvals"}, "TICKET_MCP_TENANT: a tenant name is"},
 		{map[string]string{"TICKET_MCP_TENANT": "initech"}, []string{"approve", "chg_1"}, "tenant 'initech' needs TENANT_INITECH__"},
 		{map[string]string{"TICKET_MCP_TENANT": "acme", "TICKET_MCP_TENANTS": "", "TICKET_MCP_SCOPES": "x"}, []string{"serve"},
@@ -107,6 +110,8 @@ func TestATenantSetupThatWouldNotHoldIsRefused(t *testing.T) {
 			"set TICKET_MCP_BACKEND for each tenant"},
 		{nil, []string{"mode", "paused"}, "TICKET_MCP_TENANTS is set, so set TICKET_MCP_TENANT to the tenant this is for: globex,acme"},
 		{nil, []string{"audit", "verify"}, "set TICKET_MCP_TENANT to the tenant this is for"},
+		{nil, []string{"auto-approve", "on"}, "set TICKET_MCP_TENANT to the tenant this is for"},
+		{nil, []string{"reviews"}, "set TICKET_MCP_TENANT to the tenant this is for"},
 		{nil, []string{"approve", "chg_1"}, "set TICKET_MCP_TENANT to the tenant this is for"},
 		{nil, []string{"approvals"}, "set TICKET_MCP_TENANT to the tenant this is for"},
 		{nil, []string{"state", "add-tenant"}, "use: ticket-mcp state add-tenant NAME"},
@@ -365,6 +370,22 @@ func TestACommandForATenantSetUpAsATrackerLeavesItsStoreAsItWas(t *testing.T) {
 			t.Errorf("%v: %d %s", command, code, said)
 		}
 	}
+	// Whatever else is wrong with its settings.
+	for _, change := range []map[string]string{{}, {"TENANT_ACME__TICKET_MCP_SCOPES": ""}, {"TICKET_MCP_BACKEND": "tracker"}, {"TENANT_ACME__FOO": "x"}} {
+		changed := maps.Clone(env)
+		for name, value := range change {
+			if changed[name] = value; value == "" {
+				delete(changed, name)
+			}
+		}
+		for _, command := range [][]string{{"auto-approve", "on"}, {"auto-approve"}, {"reviews"}} {
+			app, out, said := tenantApp(changed)
+			if code := app.Run(command); code != exitError || out.String() != "" ||
+				said.String() != "error: "+command[0]+" is for a ticket server, and TENANT_ACME__TICKET_MCP_BACKEND is tracker\n" {
+				t.Errorf("%v with %v: %d %s%s", command, change, code, out, said)
+			}
+		}
+	}
 	env["TENANT_ACME__TICKET_MCP_BACKEND"], env["TICKET_MCP_TENANT"] = "fake", ""
 	app, _, _ := tenantApp(env)
 	_, closeAll, err := app.tenants(slog.New(slog.DiscardHandler))
@@ -384,9 +405,16 @@ func TestSettingAModeSaysWhereAndWhetherItIsServed(t *testing.T) {
 		{"globex", "note: tenant acme is not in TICKET_MCP_TENANTS, so a server with these settings does not serve it\n"},
 	} {
 		env["TICKET_MCP_TENANTS"], env["TICKET_MCP_TENANT"] = c.listed, "acme"
-		for _, command := range [][]string{{"mode", "paused"}, {"mode", "normal"}} {
+		for _, set := range []struct {
+			command []string
+			begins  string
+		}{
+			{[]string{"mode", "paused"}, "mode of tenant acme: "}, {[]string{"mode", "normal"}, "mode of tenant acme: "},
+			{[]string{"auto-approve", "on"}, "automatic approval of low-risk changes of tenant acme: off -> on. "},
+			{[]string{"auto-approve", "off"}, "automatic approval of low-risk changes of tenant acme: on -> off. "},
+		} {
 			app, out, said := tenantApp(env)
-			if code := app.Run(command); code != exitOK || !strings.HasPrefix(out.String(), "mode of tenant acme: ") || said.String() != c.note {
+			if code := app.Run(set.command); code != exitOK || !strings.HasPrefix(out.String(), set.begins) || said.String() != c.note {
 				t.Errorf("%q: %d %q %q", c.listed, code, out, said)
 			}
 		}
@@ -405,7 +433,11 @@ func TestCommandsActOnTheSelectedTenantOnly(t *testing.T) {
 		{"acme", []string{"mode", "paused"}, exitOK, "mode of tenant acme: normal -> paused. Takes effect on the next call."},
 		{"acme", []string{"audit", "verify"}, exitOK, "1 entries"},
 		{"globex", []string{"mode"}, exitOK, "normal\n"},
-		{"globex", []string{"audit", "verify"}, exitOK, "0 entries"},
+		{"globex", []string{"auto-approve", "on"}, exitOK, "of tenant globex: off -> on"},
+		{"acme", []string{"auto-approve"}, exitOK, "off\n"},
+		{"globex", []string{"auto-approve"}, exitOK, "on\n"},
+		{"globex", []string{"reviews"}, exitOK, "No approvals by people in this time.\n"},
+		{"globex", []string{"audit", "verify"}, exitOK, "1 entries"},
 		{"", []string{"mode"}, exitOK, "normal\n"},
 		{"default", []string{"mode"}, exitOK, "normal\n"},
 		{"initech", []string{"mode"}, exitError, "tenant 'initech' is not set up in this database"},

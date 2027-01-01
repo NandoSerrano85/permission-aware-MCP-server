@@ -102,10 +102,10 @@ def _pending(change_id: str = "chg_1", expires_at: float = 2_000.0) -> PendingCh
 # --- the contract ---------------------------------------------------------------------
 
 
-def test_mode_defaults_to_normal_and_reports_what_it_replaced(store: StateStore) -> None:
+def test_mode_defaults_to_normal_and_is_a_setting(store: StateStore) -> None:
     assert store.get_mode() == "normal"
-    assert store.set_mode("paused") == "normal"
-    assert store.set_mode("read-only") == "paused"
+    assert store.set_setting("mode", "paused") is None
+    assert store.set_setting("mode", "read-only") == "paused"
     assert store.get_mode() == "read-only"
 
 
@@ -389,6 +389,32 @@ def test_settings_return_what_they_replace(store: StateStore) -> None:
     assert store.get_mode() == "normal", "other settings are left alone"
 
 
+def test_a_switch_is_logged_or_not_made(store: StateStore) -> None:
+    def switch(value: str, operator: str) -> str | None:
+        return store.switch(
+            "auto_approve",
+            value,
+            1.0,
+            operator,
+            "auto-approve",
+            "h",
+            lambda was: f"{was} -> {value}",
+        )
+
+    assert switch("off", "dana") is None
+    # A login name that is not text cannot be logged.
+    with pytest.raises((UnicodeError, AuditIntegrityError)):
+        switch("on", "da\udcffna")
+    assert store.get_setting("auto_approve") == "off"
+    assert switch("on", "dana") == "off"
+    entries, head = store.audit_snapshot()
+    for entry, detail in zip(entries, ("None -> off", "off -> on"), strict=True):
+        assert (entry.at, entry.session, entry.user) == (1.0, "operator", "dana")
+        assert (entry.tool, entry.args_hash, entry.outcome) == ("auto-approve", "h", "changed")
+        assert entry.detail == detail
+    assert first_problem(entries, head) is None
+
+
 def _approve_from_process(kind: str, where: str, approver: str) -> None:
     opened = _open(kind, where)
     try:
@@ -484,6 +510,17 @@ def test_a_whole_approved_change_runs_on_the_store(store: StateStore) -> None:
 
 
 @needs_postgres
+def test_a_switch_that_is_not_stored_is_not_said_to_be_the_logs_fault(
+    pg_store: PostgresState, pg_schema: str
+) -> None:
+    with _connect() as conn:
+        conn.execute(f"ALTER TABLE {pg_schema}.settings ADD CHECK (value <> 'on')")
+    with pytest.raises(AuditIntegrityError, match=r"^the switch was not made: "):
+        pg_store.switch("mode", "on", 1.0, "dana", "mode", "h", lambda _: "")
+    assert pg_store.audit_entries() == []
+
+
+@needs_postgres
 def test_no_one_can_change_delete_or_truncate_an_audit_entry(
     pg_store: PostgresState, pg_schema: str
 ) -> None:
@@ -531,7 +568,7 @@ def test_the_server_role_has_only_its_grants(pg_schema: str) -> None:
             limited.note_decided("chg_1", "bob", "terminal", "normal", 20, 4.0)
             assert [r.decided_at for r in limited.reviews(0.0)] == [4.0]
             assert limited.purge_reviews(10.0) == 1
-            limited.set_mode("paused")
+            limited.set_setting("mode", "paused")
         import psycopg
 
         with psycopg.connect(as_role, autocommit=True) as conn:

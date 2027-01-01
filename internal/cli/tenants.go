@@ -42,6 +42,7 @@ func (a *App) forTenant(name string) *App {
 	}
 	its := *a
 	its.tenant, its.unsettled = name, err
+	its.trackerTenant = environ[domain.TenantPrefix(name)+"TICKET_MCP_BACKEND"] == trackerKind // whatever else is wrong
 	its.LookupEnv = func(key string) (string, bool) {
 		if slices.Contains(domain.PerTenant, key) {
 			value, set := values[key]

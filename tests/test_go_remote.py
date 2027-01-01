@@ -891,7 +891,7 @@ SERVED = {
     "TICKET_MCP_TRACING",
     "OTEL_SERVICE_NAME",
 }
-# It does not start with one of these, each of a part that it does not have yet:
+# It does not start with one of these, each of a part that it does not have:
 NOT_PORTED = [
     "TICKET_MCP_CEDAR_POLICIES",
     "TICKET_MCP_POLICY_ENGINE",
@@ -923,13 +923,13 @@ def test_the_go_server_says_at_startup_what_it_lacks(tmp_path: Path, keys_url: s
         said = server.log.read_text(encoding="utf-8")
     finally:
         server.close()
-    notice = [line for line in said.splitlines() if "not the whole server yet" in line]
+    notice = [line for line in said.splitlines() if "does not have every part" in line]
     assert len(notice) == 1, said
     assert "level=WARN" in notice[0]
     assert f'lacks="{", ".join(lacks)}"' in notice[0]
     # The README says the same, and each of them is a setting that stops it: see NOT_PORTED.
     readme = " ".join((ROOT / "README.md").read_text(encoding="utf-8").split())
-    assert "It does not have these yet: Cedar policies." in readme
+    assert "It has no Cedar policies, and so no `policy` command" in readme
     assert "says so in its log each time it starts" in readme
 
 

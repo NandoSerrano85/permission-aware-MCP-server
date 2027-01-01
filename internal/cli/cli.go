@@ -24,6 +24,7 @@ import (
 	"strings"
 	"syscall"
 	"time"
+	"unicode/utf8"
 
 	"github.com/NandoSerrano85/permission-aware-MCP-server/internal/adapters/ciba"
 	"github.com/NandoSerrano85/permission-aware-MCP-server/internal/adapters/fake"
@@ -58,9 +59,11 @@ type App struct {
 	Stdout, Stderr io.Writer
 
 	// Of a tenant: see forTenant.
-	tenant      string
-	unsettled   error
-	connections int32
+	tenant    string
+	unsettled error
+	// trackerTenant is whether the tenant is set up as a tracker, which none can be.
+	trackerTenant bool
+	connections   int32
 
 	// Clock and AnyUser are for the test build (internal/testserver) alone: no setting,
 	// variable or flag sets them. Clock tells the time to the server and the operator
@@ -120,7 +123,7 @@ func problem(format string, args ...any) error { return cliError(fmt.Sprintf(for
 
 var errBroken = errors.New("the audit chain is broken")
 
-const usage = `usage: ticket-mcp {serve,approve,mode,state,tools,approvals,audit} ...
+const usage = `usage: ticket-mcp {serve,approve,mode,auto-approve,reviews,state,tools,approvals,audit,demo} ...
 
   serve                          run the MCP server on stdio
         [--http]                 serve over HTTP instead, with an access token on each request
@@ -128,6 +131,8 @@ const usage = `usage: ticket-mcp {serve,approve,mode,state,tools,approvals,audit
         [--port PORT]            with --http: port to listen on (8000)
   approve CHANGE_ID [--yes]      review and approve one pending change
   mode [normal|read-only|paused] show or change what the server may do
+  auto-approve [on|off]          show or switch automatic approval of low-risk changes (see [approvals])
+  reviews                        how carefully each operator read changes before approving, this week
   state migrate                  create or update the PostgreSQL schema, as its owner
         [--grant-to ROLE]        also grant this role what the server needs, and nothing more
   state add-tenant NAME          set up a tenant in the schema, as its owner
@@ -146,13 +151,14 @@ const usage = `usage: ticket-mcp {serve,approve,mode,state,tools,approvals,audit
         [--after-seq N]          export: only entries after entry N
         [--log-name NAME]        checkpoint and export: the log's name
         [--out FILE]             checkpoint: write it to this new file
+  demo [--state FILE]            one scripted session on synthetic tickets (state/demo.sqlite)
 
 With PostgreSQL state, serve --http serves every tenant that TICKET_MCP_TENANTS names, each
 under /t/NAME/ and with its own settings behind its prefix, such as TENANT_ACME__TICKET_MCP_SCOPES.
-approve, mode and audit act on the one tenant that TICKET_MCP_TENANT names, and are refused
-without it where TICKET_MCP_TENANTS is set.
+approve, mode, auto-approve, reviews and audit act on the one tenant that TICKET_MCP_TENANT
+names, and are refused without it where TICKET_MCP_TENANTS is set.
 
-This is the Go port, which is not complete. Settings come from TICKET_MCP_* environment variables.
+This is the Go server, which has no Cedar policies. Settings come from TICKET_MCP_* environment variables.
 `
 
 // Run runs one command and returns its exit code.
@@ -176,6 +182,11 @@ func (a *App) Run(args []string) int {
 	case errors.As(err, &known):
 		fmt.Fprintf(a.Stderr, "error: %s\n", known)
 		return exitError
+	}
+	if sqlite.Failed(err) {
+		if path, unknown := a.statePath(); unknown == nil {
+			err = unusable(path, err)
+		}
 	}
 	fmt.Fprintf(a.Stderr, "error: %v\n", err)
 	return exitError
@@ -272,6 +283,27 @@ func (a *App) run(args []string) error {
 			return err
 		}
 		return a.mode(p.positional)
+	case "auto-approve":
+		p, err := a.arguments(rest, 1, nil, nil)
+		if err != nil {
+			return err
+		}
+		return a.autoApprove(p.positional)
+	case "reviews":
+		if _, err := a.arguments(rest, 0, nil, nil); err != nil {
+			return err
+		}
+		return a.reviews()
+	case "demo":
+		p, err := a.arguments(rest, 0, nil, []string{"--state"})
+		if err != nil {
+			return err
+		}
+		path, given := p.options["--state"]
+		if !given {
+			path = demoFile
+		}
+		return a.demo(path)
 	case "state":
 		p, err := a.arguments(rest, 2, nil, []string{"--grant-to"})
 		if err != nil {
@@ -297,8 +329,10 @@ func (a *App) run(args []string) error {
 			return err
 		}
 		return a.audit(p)
+	case "policy":
+		return problem("this server has no policy command: it has no Cedar policies, and the scope file alone decides")
 	}
-	return problem("unknown command %s; this build has serve, approve, mode, state, tools, approvals and audit", domain.Repr(command))
+	return problem("unknown command %s; this build has serve, approve, mode, auto-approve, reviews, state, tools, approvals, audit and demo", domain.Repr(command))
 }
 
 var negative = regexp.MustCompile(`^-(\d+|\d*\.\d+)$`)
@@ -398,6 +432,15 @@ type stateStore interface {
 
 // openState opens PostgreSQL when TICKET_MCP_STATE_URL is set, else the SQLite file.
 func (a *App) openState() (stateStore, error) {
+	state, err := a.openStore()
+	if err != nil {
+		return nil, err
+	}
+	return a.ownStore(state)
+}
+
+// openStore is openState for whoever the store belongs to.
+func (a *App) openStore() (stateStore, error) {
 	if url := a.Getenv("TICKET_MCP_STATE_URL"); url != "" {
 		tenant, connections := domain.DefaultTenant, int32(postgres.Connections)
 		if a.tenant != "" {
@@ -410,7 +453,7 @@ func (a *App) openState() (stateStore, error) {
 		if err != nil {
 			return nil, err // not state: a nil *State would not be a nil stateStore
 		}
-		return a.ownStore(state)
+		return state, nil
 	}
 	if a.tenant != "" {
 		return nil, errTenantState
@@ -419,15 +462,47 @@ func (a *App) openState() (stateStore, error) {
 	if err != nil {
 		return nil, err
 	}
-	state, err := sqlite.Open(path)
-	if err != nil {
+	if err := isFile(path); err != nil {
 		return nil, err
 	}
-	return a.ownStore(state)
+	// Opening it would add a state store's tables to whatever is in it.
+	if seen, err := sqlite.Peek(path, servesKey); err == nil && !seen.Empty && !seen.State {
+		return nil, unusable(path, errors.New("it is the database of another program"))
+	}
+	state, err := sqlite.Open(path)
+	if err != nil {
+		return nil, unusable(path, err)
+	}
+	return state, nil
 }
 
-// What a state store is marked with once a tracker server has used it.
-const servesKey, servesTracker = "serves", "tracker"
+// isFile refuses a path that is there and is not a file, and one that names a folder: the
+// first could be waited on without end, and the second would be made.
+func isFile(path string) error {
+	_, name := filepath.Split(path)
+	found, err := os.Stat(path)
+	switch {
+	case name == "" || name == "." || name == ".." || err == nil && found.IsDir():
+		return unusable(path, errors.New("it is a folder"))
+	case err == nil && !found.Mode().IsRegular():
+		return unusable(path, errors.New("it is not a regular file"))
+	case err != nil && !errors.Is(err, fs.ErrNotExist):
+		return unusable(path, err)
+	}
+	return nil
+}
+
+// unusable says which state file cannot be used, and why, in characters that print.
+func unusable(path string, err error) error {
+	var at *fs.PathError
+	if errors.As(err, &at) {
+		err = at.Err
+	}
+	return problem("cannot use the state file %s: %s", domain.Visible(path), domain.Visible(sqlite.Reason(err)))
+}
+
+// What a state store is marked with once a tracker server, or the demo, has used it.
+const servesKey, servesTracker, servesDemo = "serves", "tracker", "demo"
 
 // ownStore refuses a state store that belongs to the other kind of server. A tracker
 // server marks a store that is still empty as its own and refuses any other it did not
@@ -449,6 +524,9 @@ func (a *App) ownStore(state stateStore) (stateStore, error) {
 	case marked && serves == servesTracker:
 		return refuse(problem("this state store belongs to a tracker server (TICKET_MCP_BACKEND=tracker): " +
 			"a ticket server must not share it; name another with TICKET_MCP_STATE or TICKET_MCP_STATE_URL"))
+	case marked && serves == servesDemo:
+		return refuse(problem("this state store is the demo's, with made-up approvals in it: " +
+			"name another with TICKET_MCP_STATE"))
 	case marked:
 		return refuse(problem("this state store is marked for another kind of server, so it is not used"))
 	}
@@ -479,12 +557,15 @@ func (a *App) stateSchema() string {
 func (a *App) operator() (string, error) {
 	for _, name := range []string{"LOGNAME", "USER", "LNAME", "USERNAME"} {
 		if value := a.Getenv(name); value != "" {
+			if !utf8.ValidString(value) {
+				return "", problem("the account name in %s is not UTF-8, so what it does could not be logged", name)
+			}
 			return value, nil
 		}
 	}
 	current, err := user.Current()
 	if err != nil {
-		return "", problem("cannot tell which account is approving: %v", err)
+		return "", problem("cannot tell which account this is, and what it does must be logged under its name: %v", err)
 	}
 	return current.Username, nil
 }
@@ -583,14 +664,13 @@ func (a *App) pushSettings() (*ciba.Settings, error) {
 	return &made, nil
 }
 
-// unportedServer refuses the server's settings for parts that are not ported yet.
+// unportedServer refuses the settings for parts of the Python server that this one does not have.
 func (a *App) unportedServer() error {
 	if domain.Strip(a.Getenv("TICKET_MCP_CEDAR_POLICIES")) != "" {
-		return problem("TICKET_MCP_CEDAR_POLICIES is set, and the Go server does not have it yet: use the Python server")
+		return problem("TICKET_MCP_CEDAR_POLICIES is set, and the Go server has no Cedar policies: the scope file alone decides")
 	}
 	if engine := a.Getenv("TICKET_MCP_POLICY_ENGINE"); engine != "" && engine != "scopes" {
-		return problem("the Go server has only the scopes policy engine yet: use the Python server for " +
-			"TICKET_MCP_POLICY_ENGINE")
+		return problem("TICKET_MCP_POLICY_ENGINE is set, and the Go server has only the scopes engine")
 	}
 	return nil
 }
@@ -942,6 +1022,9 @@ func (a *App) approve(changeID string, yes bool) error {
 	if err != nil {
 		return err
 	}
+	if err := a.hasState("no change waits in it"); err != nil {
+		return err
+	}
 	state, err := a.openState()
 	if err != nil {
 		return err
@@ -1005,8 +1088,18 @@ func (a *App) mode(positional []string) error {
 	if err != nil {
 		return err
 	}
-	operator, err := a.operator()
-	if err != nil {
+	if len(positional) == 0 {
+		return a.show(func(state stateStore) (string, error) { return state.Mode() })
+	}
+	return a.turn(func(state stateStore, operator string) (string, error) {
+		before, err := service.SetMode(state, positional[0], operator, a.Clock)
+		return fmt.Sprintf("mode%s: %s -> %s. Takes effect on the next call.", a.ofTenant(), domain.Visible(before), positional[0]), err
+	})
+}
+
+// show prints one thing the state store holds. It makes no store to look into.
+func (a *App) show(read func(stateStore) (string, error)) error {
+	if err := a.hasState("nothing is set in it"); err != nil {
 		return err
 	}
 	state, err := a.openState()
@@ -1014,30 +1107,57 @@ func (a *App) mode(positional []string) error {
 		return err
 	}
 	defer func() { _ = state.Close() }()
-	if len(positional) == 0 {
-		mode, err := state.Mode()
-		if err != nil {
-			return err
-		}
-		fmt.Fprintln(a.Stdout, mode)
-		return nil
-	}
-	before, err := service.SetMode(state, positional[0], operator, a.Clock)
+	value, err := read(state)
 	if err != nil {
 		return err
 	}
-	of := ""
-	if a.tenant != "" {
-		of = " of tenant " + a.tenant
+	fmt.Fprintln(a.Stdout, domain.Visible(value))
+	return nil
+}
+
+// turn lets the operator switch something, and prints what was done. A server that has not
+// started yet may be switched, so a store that is missing is made, and that is said.
+func (a *App) turn(change func(state stateStore, operator string) (string, error)) error {
+	operator, err := a.operator()
+	if err != nil {
+		return err
 	}
-	fmt.Fprintf(a.Stdout, "mode%s: %s -> %s. Takes effect on the next call.\n", of, domain.Visible(before), positional[0])
+	missing := a.hasState("") != nil
+	state, err := a.openState()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = state.Close() }()
+	done, err := change(state, operator)
+	if err != nil {
+		return err
+	}
+	fmt.Fprintln(a.Stdout, done)
+	a.noteUnserved()
+	if missing {
+		path, _ := a.statePath()
+		fmt.Fprintf(a.Stderr, "note: there was no state in the file %s before; if a server is running, it uses another one\n",
+			domain.Visible(path))
+	}
+	return nil
+}
+
+// ofTenant says in an answer which tenant was changed, if one was named.
+func (a *App) ofTenant() string {
+	if a.tenant == "" {
+		return ""
+	}
+	return " of tenant " + a.tenant
+}
+
+// noteUnserved says when what was changed is of a tenant these settings do not serve.
+func (a *App) noteUnserved() {
 	if listed := a.Getenv(tenantsVariable); a.tenant != "" && listed != "" {
 		if names, err := domain.TenantNames(listed); err == nil && !slices.Contains(names, a.tenant) {
 			fmt.Fprintf(a.Stderr, "note: tenant %s is not in %s, so a server with these settings does not serve it\n",
 				a.tenant, tenantsVariable)
 		}
 	}
-	return nil
 }
 
 // state creates or updates the PostgreSQL schema, or sets up a tenant in it, as its owner.
@@ -1089,6 +1209,6 @@ func (a *App) tools(full bool) error {
 func formatEntry(e domain.AuditEntry) string {
 	when := time.UnixMicro(int64(e.At * 1e6)).UTC().Format("15:04:05")
 	return fmt.Sprintf("%3d  %s  %-12s  %-8s  %-16s  %-10s  args %s  %s", e.Seq, when,
-		domain.Visible(e.Session), domain.Visible(e.User), e.Tool, e.Outcome,
-		domain.Truncate(e.ArgsHash, 10), domain.Visible(e.Detail))
+		domain.Visible(e.Session), domain.Visible(e.User), domain.Visible(e.Tool), domain.Visible(e.Outcome),
+		domain.Visible(domain.Truncate(e.ArgsHash, 10)), domain.Visible(e.Detail))
 }

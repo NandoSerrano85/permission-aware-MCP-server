@@ -42,6 +42,9 @@ pytestmark = [
 ]
 
 
+LOW_RISK = {"mode": "dry_run", "number": "INC0010003", "work_note": "Changed the toner."}
+
+
 def settings(folder: Path, keys: str, database: Database) -> dict[str, str]:
     made = {
         "TICKET_MCP_TENANTS": ",".join(TENANTS),
@@ -55,9 +58,12 @@ def settings(folder: Path, keys: str, database: Database) -> dict[str, str]:
         "TICKET_MCP_SCOPES": "",
     }
     for tenant in TENANTS:
+        scopes = _scope_file(folder, tenant)
+        with scopes.open("a", encoding="utf-8") as file:
+            file.write('\n[approvals]\nlow_risk_priorities = ["4 - Low"]\n')
         made |= _settings(
             tenant,
-            TICKET_MCP_SCOPES=str(_scope_file(folder, tenant)),
+            TICKET_MCP_SCOPES=str(scopes),
             TICKET_MCP_BACKEND="fake",
             TICKET_MCP_PUBLIC_URL=_url(tenant),
             TICKET_MCP_ISSUER=_issuer(tenant),
@@ -283,6 +289,39 @@ def test_commands_for_one_tenant_say_and_do_the_same(
             0,
             f"tenant {name} was already there {added}",
         )
+
+
+@pytest.mark.parametrize(("first", "second"), [("go", "python"), ("python", "go")])
+def test_automatic_approval_is_switched_and_obeyed_for_one_tenant_alone(
+    servers: dict[str, Remote], first: str, second: str
+) -> None:
+    def run(language: str, tenant: str, *arguments: str) -> str:
+        server = servers[language]
+        before = dict(server.env)
+        server.env["TICKET_MCP_TENANT"] = tenant
+        code, said = server.run(*arguments)
+        server.env = before
+        assert code == 0, said
+        return said
+
+    low = "automatic approval of low-risk changes"
+    named = {"go": " of tenant acme", "python": ""}
+    for switch, was in (("on", "off"), ("off", "on")):
+        said = run(first, "acme", "auto-approve", switch)
+        assert said.startswith(f"{low}{named[first]}: {was} -> {switch}. ")
+        for language, server in servers.items():
+            assert run(language, "acme", "auto-approve") == f"{switch}\n"
+            assert run(language, "globex", "auto-approve") == "off\n"
+            if language == second:
+                for tenant in TENANTS:
+                    bearer = _bearer(tenant, f"{tenant}-alice", WRITE)
+                    refused, text = call(server, tenant, bearer, LOW_RISK)
+                    assert not refused, text
+                    preview = json.loads(text)
+                    given = tenant == "acme" and switch == "on"
+                    assert (preview["risk"], "approval_token" in preview) == ("low", given)
+    for tenant in TENANTS:
+        assert run("go", tenant, "reviews") == run("python", tenant, "reviews")
 
 
 @pytest.mark.parametrize(
