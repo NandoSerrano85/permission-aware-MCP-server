@@ -120,7 +120,7 @@ func problem(format string, args ...any) error { return cliError(fmt.Sprintf(for
 
 var errBroken = errors.New("the audit chain is broken")
 
-const usage = `usage: ticket-mcp {serve,approve,mode,state,tools,approvals,audit} ...
+const usage = `usage: ticket-mcp {serve,approve,mode,auto-approve,reviews,state,tools,approvals,audit,demo} ...
 
   serve                          run the MCP server on stdio
         [--http]                 serve over HTTP instead, with an access token on each request
@@ -128,6 +128,8 @@ const usage = `usage: ticket-mcp {serve,approve,mode,state,tools,approvals,audit
         [--port PORT]            with --http: port to listen on (8000)
   approve CHANGE_ID [--yes]      review and approve one pending change
   mode [normal|read-only|paused] show or change what the server may do
+  auto-approve [on|off]          show or switch automatic approval of low-risk changes (see [approvals])
+  reviews                        how carefully each operator read changes before approving, this week
   state migrate                  create or update the PostgreSQL schema, as its owner
         [--grant-to ROLE]        also grant this role what the server needs, and nothing more
   state add-tenant NAME          set up a tenant in the schema, as its owner
@@ -146,11 +148,12 @@ const usage = `usage: ticket-mcp {serve,approve,mode,state,tools,approvals,audit
         [--after-seq N]          export: only entries after entry N
         [--log-name NAME]        checkpoint and export: the log's name
         [--out FILE]             checkpoint: write it to this new file
+  demo [--state FILE]            one scripted session on synthetic tickets (state/demo.sqlite)
 
 With PostgreSQL state, serve --http serves every tenant that TICKET_MCP_TENANTS names, each
 under /t/NAME/ and with its own settings behind its prefix, such as TENANT_ACME__TICKET_MCP_SCOPES.
-approve, mode and audit act on the one tenant that TICKET_MCP_TENANT names, and are refused
-without it where TICKET_MCP_TENANTS is set.
+approve, mode, auto-approve, reviews and audit act on the one tenant that TICKET_MCP_TENANT
+names, and are refused without it where TICKET_MCP_TENANTS is set.
 
 This is the Go port, which is not complete. Settings come from TICKET_MCP_* environment variables.
 `
@@ -272,6 +275,27 @@ func (a *App) run(args []string) error {
 			return err
 		}
 		return a.mode(p.positional)
+	case "auto-approve":
+		p, err := a.arguments(rest, 1, nil, nil)
+		if err != nil {
+			return err
+		}
+		return a.autoApprove(p.positional)
+	case "reviews":
+		if _, err := a.arguments(rest, 0, nil, nil); err != nil {
+			return err
+		}
+		return a.reviews()
+	case "demo":
+		p, err := a.arguments(rest, 0, nil, []string{"--state"})
+		if err != nil {
+			return err
+		}
+		path, given := p.options["--state"]
+		if !given {
+			path = "state/demo.sqlite"
+		}
+		return a.demo(path)
 	case "state":
 		p, err := a.arguments(rest, 2, nil, []string{"--grant-to"})
 		if err != nil {
@@ -298,7 +322,7 @@ func (a *App) run(args []string) error {
 		}
 		return a.audit(p)
 	}
-	return problem("unknown command %s; this build has serve, approve, mode, state, tools, approvals and audit", domain.Repr(command))
+	return problem("unknown command %s; this build has serve, approve, mode, auto-approve, reviews, state, tools, approvals, audit and demo", domain.Repr(command))
 }
 
 var negative = regexp.MustCompile(`^-(\d+|\d*\.\d+)$`)
@@ -1026,18 +1050,27 @@ func (a *App) mode(positional []string) error {
 	if err != nil {
 		return err
 	}
-	of := ""
-	if a.tenant != "" {
-		of = " of tenant " + a.tenant
+	fmt.Fprintf(a.Stdout, "mode%s: %s -> %s. Takes effect on the next call.\n", a.ofTenant(), domain.Visible(before), positional[0])
+	a.noteUnserved()
+	return nil
+}
+
+// ofTenant says in an answer which tenant was changed, if one was named.
+func (a *App) ofTenant() string {
+	if a.tenant == "" {
+		return ""
 	}
-	fmt.Fprintf(a.Stdout, "mode%s: %s -> %s. Takes effect on the next call.\n", of, domain.Visible(before), positional[0])
+	return " of tenant " + a.tenant
+}
+
+// noteUnserved says when what was changed is of a tenant these settings do not serve.
+func (a *App) noteUnserved() {
 	if listed := a.Getenv(tenantsVariable); a.tenant != "" && listed != "" {
 		if names, err := domain.TenantNames(listed); err == nil && !slices.Contains(names, a.tenant) {
 			fmt.Fprintf(a.Stderr, "note: tenant %s is not in %s, so a server with these settings does not serve it\n",
 				a.tenant, tenantsVariable)
 		}
 	}
-	return nil
 }
 
 // state creates or updates the PostgreSQL schema, or sets up a tenant in it, as its owner.

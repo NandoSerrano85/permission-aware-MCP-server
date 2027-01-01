@@ -488,7 +488,7 @@ ticket-mcp serve --http --host 0.0.0.0 --port 8000
   server process or holds the schema owner's password: the server names the tenant.
 - Commands act on one tenant at a time, with that tenant's settings:
   `TICKET_MCP_TENANT=acme ticket-mcp approve chg_...`, and the same for `mode`,
-  `reviews` and `audit`. Where `TICKET_MCP_TENANTS` is set, a command that names no tenant
+  `auto-approve`, `reviews` and `audit`. Where `TICKET_MCP_TENANTS` is set, a command that names no tenant
   is refused. There is no command that pauses every tenant at once: run `mode paused` for
   each.
 - State from before tenants is the tenant `default`; list it in `TICKET_MCP_TENANTS` to
@@ -810,8 +810,9 @@ person with `SERVICENOW_AUTH=per-user`), Jira Service Management and Zendesk, th
 approval page and the operators' console (`TICKET_MCP_APPROVAL_CLIENT_ID`), approving in
 Slack (the four `SLACK_` and `TICKET_MCP_SLACK_` settings), approving by push (the three
 `TICKET_MCP_CIBA_` settings), several tenants, and the commands `approve`, `mode`,
-`state migrate`, `state add-tenant`, `tools` and `audit`, with signed checkpoints and
-exports, and OpenTelemetry traces (`TICKET_MCP_TRACING`).
+`auto-approve`, `reviews`, `state migrate`, `state add-tenant`, `tools`, `demo` and
+`audit`, with signed checkpoints and exports, and OpenTelemetry traces
+(`TICKET_MCP_TRACING`).
 
 It does not have these yet: Cedar policies.
 This is on purpose, one part at a time. A setting for a part it lacks stops it at startup
@@ -853,8 +854,8 @@ It differs in these ways:
   that says what is served names only the tenants that are.
 - `/t/acme` is `404`, not a redirect to `/t/acme/`. So are `/t/acme/mcp//`, the metadata
   path with `//` at its end, and `/t/acme/.well-known/oauth-protected-resource/t/acme/mcp`.
-- `mode` names the tenant whose mode it sets, and says so when that tenant is not in
-  `TICKET_MCP_TENANTS`.
+- `mode` and `auto-approve` name the tenant they change, and say so when that tenant is not
+  in `TICKET_MCP_TENANTS`.
 - When the database refuses `state add-tenant`, the error gives PostgreSQL's code without
   the name that the Python driver adds to it.
 
@@ -889,6 +890,14 @@ in these ways:
   noticed.
 - Tools of the issue tracker, which the Python server lacks, map to List, Read or Update
   in OCSF events. A person's decision on a proposal maps to Other.
+
+Its `auto-approve`, `reviews` and `demo` say what the Python server's do
+(`tests/test_go_oversight.py`), but for this:
+
+- `auto-approve` and `reviews` are refused with `TICKET_MCP_BACKEND=tracker`, where a person
+  decides on every proposal and neither has anything to act on.
+- `demo` always uses the sample users, whatever scope file is set, and refuses a state file
+  that holds a server's records: its made-up approvals could not be taken out of that log.
 
 On the command line, every option is written in full, `--` alone is not understood, and
 `--help` after any command prints the whole usage.
