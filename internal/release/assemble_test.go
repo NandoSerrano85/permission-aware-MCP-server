@@ -4,10 +4,12 @@ import (
 	"bytes"
 	"crypto/sha256"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"io/fs"
 	"maps"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -51,9 +53,9 @@ func standIn(t target) []byte {
 }
 
 func sbomOf(program []byte) []byte {
-	return fmt.Appendf(nil, `{"metadata": {"component": {"name": "server", "purl": "pkg:x?goarch=amd64&goos=y"},
+	return fmt.Appendf(nil, `{"metadata": {"component": {"name": "server", "version": "v`+domain.Version+`", "purl": "pkg:x?goarch=amd64&goos=y"},
 		"properties": [{"name": "cdx:gomod:binary:hash:SHA-256", "value": "%x"}, {"name": "cdx:gomod:build:env:GOARCH", "value": "amd64"}, {"name": "kept", "value": "1"}]},
-		"components": [{"name": "a", "version": "v1", "evidence": {"licenses": [{}]}}]}`, sha256.Sum256(program))
+		"components": [{"name": "a", "version": "v1", "evidence": {"licenses": [{}]}}, {"name": "std", "version": "v2"}]}`, sha256.Sum256(program))
 }
 
 func parts() (map[target]made, []file) {
@@ -136,6 +138,16 @@ func TestALookAtAReleaseFindsWhatIsWrong(t *testing.T) {
 			its.sbom = bytes.Replace(its.sbom, []byte("{"), []byte(`{"serialNumber": "urn:1",`), 1)
 			built[target{"linux", "amd64"}] = its
 		},
+		"a list of another version": func(built map[target]made, _ *[]file) {
+			its := built[target{"linux", "amd64"}]
+			its.sbom = bytes.Replace(its.sbom, []byte(`"v`+domain.Version+`"`), []byte(`"v0"`), 1)
+			built[target{"linux", "amd64"}] = its
+		},
+		"a list without the standard library": func(built map[target]made, _ *[]file) {
+			its := built[target{"linux", "amd64"}]
+			its.sbom = bytes.Replace(its.sbom, []byte(`"std"`), []byte(`"b"`), 1)
+			built[target{"linux", "amd64"}] = its
+		},
 		"a list without licences": func(built map[target]made, _ *[]file) {
 			its := built[target{"linux", "amd64"}]
 			its.sbom = bytes.Replace(its.sbom, []byte("[{}]"), []byte("[]"), 1)
@@ -144,20 +156,29 @@ func TestALookAtAReleaseFindsWhatIsWrong(t *testing.T) {
 	} {
 		built, beside := parts()
 		spoil(built, &beside)
-		out, image, err := assembled(t, built, beside)
-		if err == nil {
-			err = inspect(out, image, dated)
-		}
-		if err == nil {
+		if _, _, err := assembled(t, built, beside); err == nil {
 			t.Errorf("%s: not found", name)
 		}
 	}
 	built, beside := parts()
 	for name, spoil := range map[string]func(out, image string) error{
-		"a file too many":      func(out, _ string) error { return os.WriteFile(filepath.Join(out, "x"), nil, 0o600) },
-		"no bundle":            func(out, _ string) error { return os.Remove(filepath.Join(out, prefix+"macos.mcpb")) },
-		"no checksums":         func(out, _ string) error { return os.Remove(filepath.Join(out, "SHA256SUMS")) },
-		"old checksums":        func(out, _ string) error { return os.WriteFile(filepath.Join(out, "SHA256SUMS"), []byte("x"), 0o600) },
+		"a file too many":                  func(out, _ string) error { return os.WriteFile(filepath.Join(out, "x"), nil, 0o600) },
+		"no bundle":                        func(out, _ string) error { return os.Remove(filepath.Join(out, prefix+"macos.mcpb")) },
+		"no checksums":                     func(out, _ string) error { return os.Remove(filepath.Join(out, "SHA256SUMS")) },
+		"old checksums":                    func(out, _ string) error { return os.WriteFile(filepath.Join(out, "SHA256SUMS"), []byte("x"), 0o600) },
+		"another program in the image":     func(_, image string) error { return longer(filepath.Join(image, "amd64", "ticket-mcp")) },
+		"another ARM program in the image": func(_, image string) error { return longer(filepath.Join(image, "arm64", "ticket-mcp")) },
+		"another program in the bundle for Windows": func(out, _ string) error {
+			return rebundled(t, out, prefix+"windows.mcpb", "server/ticket-mcp.exe", nil)
+		},
+		"another program in the bundle for macOS": func(out, _ string) error {
+			arm := standIn(target{"darwin", "arm64"})
+			both, err := universalBinary(append(standIn(target{"darwin", "amd64"}), 1), arm)
+			if err != nil {
+				return err
+			}
+			return rebundled(t, out, prefix+"macos.mcpb", "server/ticket-mcp", both)
+		},
 		"an empty ARM program": func(_, image string) error { return os.Truncate(filepath.Join(image, "arm64", "ticket-mcp"), 0) },
 		"a program only its owner runs": func(_, image string) error {
 			return os.Chmod(filepath.Join(image, "amd64", "ticket-mcp"), 0o700)
@@ -198,6 +219,97 @@ func TestALookAtAReleaseFindsWhatIsWrong(t *testing.T) {
 	binary.BigEndian.PutUint32(both[16:], 4096)
 	if got, err := runsOn(both); err == nil {
 		t.Errorf("a part that begins within a page: %s", got)
+	}
+}
+
+func longer(path string) error {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return err
+	}
+	return os.WriteFile(path, append(data, 1), 0o600) // which keeps the mode
+}
+
+// rebundled puts another program into a bundle, with everything else of the release right.
+func rebundled(t *testing.T, out, bundle, program string, its []byte) error {
+	t.Helper()
+	there, err := unpacked(filepath.Join(out, bundle), dated)
+	if err != nil {
+		return err
+	}
+	if its == nil {
+		its = append(there[program].data, 1)
+	}
+	var files []file
+	for name, f := range there {
+		if name == program {
+			f.data = its
+			if strings.Contains(bundle, "macos") {
+				list := filepath.Join(out, "ticket-mcp_"+domain.Version+"_macos.cdx.json")
+				if err := os.WriteFile(list, sbomOf(its), 0o600); err != nil {
+					return err
+				}
+			}
+		}
+		files = append(files, file{name, f.data, name == program})
+	}
+	return errors.Join(write(out, bundle, zipped, files, dated), os.Remove(filepath.Join(out, "SHA256SUMS")), checksums(out))
+}
+
+// A commit's files and nothing else are what a release is made from.
+func TestAReleaseIsMadeOfWhatIsCommitted(t *testing.T) {
+	t.Chdir(t.TempDir())
+	git := func(arguments ...string) {
+		t.Helper()
+		out, err := exec.Command("git", append([]string{"-c", "user.name=a", "-c", "user.email=a@example.com", "-c", "commit.gpgsign=false"}, arguments...)...).CombinedOutput()
+		if err != nil {
+			t.Fatalf("git %v: %v\n%s", arguments, err, out)
+		}
+	}
+	save := func(name, text string) {
+		t.Helper()
+		if err := errors.Join(os.MkdirAll(filepath.Dir(name), 0o755), os.WriteFile(name, []byte(text), 0o600)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	git("init", "-q")
+	git("config", "core.autocrlf", "true") // as Git for Windows has it
+	save(".gitattributes", "* text=auto eol=lf\n")
+	save(".gitignore", "local.go\n")
+	save("cmd/main.go", "package main\n")
+	git("add", ".")
+	git("commit", "-q", "-m", "one")
+	save("cmd/local.go", "package main\n")
+	commit, _, err := commitOf(false)
+	if err != nil || len(commit) != 40 {
+		t.Fatal(commit, err)
+	}
+	here, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	out, image := "dist", ""
+	leave, err := enter(commit, filepath.Join(t.TempDir(), "source"), &out, &image)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat("cmd/local.go"); !errors.Is(err, fs.ErrNotExist) {
+		t.Error("a file that git ignores is among the sources")
+	}
+	if got := read(t, "cmd/main.go"); got != "package main\n" {
+		t.Errorf("got %q", got)
+	}
+	leave()
+	if at, _ := os.Getwd(); at != here || out != filepath.Join(here, "dist") || image != "" {
+		t.Error(at, out, image)
+	}
+	save("cmd/new.go", "package main\n")
+	git("config", "status.showUntrackedFiles", "no")
+	if _, _, err := commitOf(false); err == nil || !strings.Contains(err.Error(), "cmd/new.go") {
+		t.Errorf("a new file: %v", err)
+	}
+	if got, _, err := commitOf(true); err != nil || got != commit+"+changes" {
+		t.Errorf("for a trial: %s, %v", got, err)
 	}
 }
 

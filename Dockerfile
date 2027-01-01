@@ -17,6 +17,9 @@ COPY --chown=65532:65532 state/ /state/
 ENV TICKET_MCP_STATE=/state/ticketmcp.sqlite
 VOLUME /state
 
+# Everybody in a container has one account, so here an operator has to give a name.
+ENV TICKET_MCP_IN_IMAGE=1
+
 USER 65532:65532
 ENTRYPOINT ["/ticket-mcp"]
 CMD ["serve"]

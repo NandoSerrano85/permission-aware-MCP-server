@@ -56,8 +56,8 @@ disappears.
 | S | A note dressed up as the approval screen's own fields | Escaped, length shown, look-alike characters refused (C06) |
 | T | The pending change is edited after the operator approves it | The token's stored hash is bound to the change's fingerprint; approval refuses a change altered since it was shown (C04) |
 | T | The ticket changes between approval and commit | The fingerprint covers the ticket's version (C05) |
-| R | An approval or mode change with no record | Both are logged with the operator's login name. In the container image, where everybody has one account, the operator gives a name, and is refused without one (C09, C12) |
-| E | One operator, or the person who asked, decides a change too risky for one person | High-risk changes need two to five different operators, none of them the requester; the number is fixed in the change's fingerprint (C21) |
+| R | An approval or mode change with no record | Both are logged with the operator's login name. In the container image, where everybody has one account, the operator gives a name, and is refused without one (C09, C12). In a terminal that name is the operator's own word: see the [limits](../README.md#limits) |
+| E | One operator, or the person who asked, decides a change too risky for one person | High-risk changes need two to five different operators, none of them the requester; the number is fixed in the change's fingerprint (C21). In a terminal this rests on operators giving their true names. In remote mode they sign in |
 | E | Automatic approval lets a model write on its own | Off unless an operator switches it on; covers only low-risk changes (a note, no state, on the priorities named); every one is logged and the ticket names it (C21) |
 
 **4. Server → ServiceNow (HTTPS).**
@@ -176,8 +176,8 @@ over an API with different ways to get them wrong. Both use one integration acco
 | | Threat | Answer |
 |---|---|---|
 | T | A tool description changes after people trusted the server | Tool-list hash published and tested (C13) |
-| T | The published package is not what this repository built | Releases are built in CI with provenance attestations and an SBOM (C13). One commit gives the same files on any machine, whatever Go version, settings or tags it has. CI checks it by building them on two, one with such settings, so anyone can rebuild them and compare |
-| T | A dependency or an action in the release workflow is changed | Go modules are fixed by `go.sum`, actions by commit, and the base image by digest. The jobs that publish hold no stored secret |
+| T | The published package is not what this repository built | Releases are built in CI with provenance attestations and an SBOM (C13). One commit gives the same files on any machine, whatever Go version, settings, tags or ignored files it has. CI checks it by building them on Linux, macOS and Windows, one with such settings, so anyone can rebuild them and compare. The image and the bundles must hold the archives' programs |
+| T | A dependency or an action in the release workflow is changed | Go modules are fixed by `go.sum`, actions by commit, npm packages by a lock file, and the base image by digest. The npm packages only check the bundles' manifests, on a machine whose files go nowhere. The jobs that publish hold no stored secret |
 
 **8. Agent → tracker (`TICKET_MCP_BACKEND=tracker`).** The server fronts the Zentik issue
 tracker instead of a ticketing system. Two rules here are looser than the ticket server's,

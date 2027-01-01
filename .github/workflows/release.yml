@@ -85,13 +85,14 @@ jobs:
           SOURCE_DATE_EPOCH=$(git log -1 --format=%ct) docker buildx build --platform linux/amd64,linux/arm64 --provenance=false \
             --output "type=image,name=$IMAGE,push=true,push-by-digest=true,name-canonical=true,rewrite-timestamp=true" \
             --metadata-file pushed.json --file Dockerfile image
-          echo "digest=$(jq -re '."containerimage.digest"' pushed.json)" >> "$GITHUB_OUTPUT"
+          digest=$(jq -re '."containerimage.digest"' pushed.json)
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
       - name: Use it
         env:
           DIGEST: ${{ steps.push.outputs.digest }}
         run: |
           docker pull "$IMAGE@$DIGEST"
-          python3 scripts/smoke_release.py --image "$IMAGE@$DIGEST"
+          python3 scripts/smoke_release.py --image "$IMAGE@$DIGEST" --commit "$(git rev-parse HEAD)"
       - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-name: ${{ env.IMAGE }}
@@ -103,8 +104,12 @@ jobs:
         run: |
           tag="$IMAGE:${GITHUB_REF_NAME#v}"
           digest_of() { docker buildx imagetools inspect "$1" --format '{{.Manifest.Digest}}'; }
-          if there=$(digest_of "$tag" 2>/dev/null); then
+          if there=$(digest_of "$tag" 2>problem.txt); then
             test "$there" = "$DIGEST" || { echo "::error::$tag is already $there. A version is never given to another image."; exit 1; }
+          elif ! grep -qF "$tag: not found" problem.txt; then
+            cat problem.txt
+            echo "::error::Whether $tag exists already cannot be told, so it is not written."
+            exit 1
           else
             docker buildx imagetools create --tag "$tag" "$IMAGE@$DIGEST"
             test "$(digest_of "$tag")" = "$DIGEST"
@@ -132,7 +137,14 @@ jobs:
         with:
           subject-path: dist/*
       - run: |
-          draft=$(gh release view "$GITHUB_REF_NAME" --json isDraft --jq .isDraft 2>/dev/null || echo none)
+          if ! draft=$(gh release view "$GITHUB_REF_NAME" --json isDraft --jq .isDraft 2>problem.txt); then
+            if [ "$(cat problem.txt)" != "release not found" ]; then
+              cat problem.txt
+              echo "::error::Whether the release exists already cannot be told, so it is not written."
+              exit 1
+            fi
+            draft=none
+          fi
           if [ "$draft" = false ]; then
             gh release download "$GITHUB_REF_NAME" --pattern SHA256SUMS --dir published
             diff published/SHA256SUMS dist/SHA256SUMS
@@ -160,7 +172,7 @@ jobs:
         run: |
           image="$IMAGE:${GITHUB_REF_NAME#v}"
           docker pull "$image" || { echo "::error::$image cannot be pulled without signing in. Make the package public in its settings on GitHub, then run this job again."; exit 1; }
-          python3 scripts/smoke_release.py --image "$image"
+          python3 scripts/smoke_release.py --image "$image" --commit "$(git rev-parse HEAD)"
       - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
       - name: Download mcp-publisher and verify its signature
         run: |

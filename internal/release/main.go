@@ -27,6 +27,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"io/fs"
 	"maps"
 	"os"
@@ -153,6 +154,13 @@ func release(out, image string, changes bool) error {
 		return err
 	}
 	defer func() { _ = os.RemoveAll(tools) }()
+	if !strings.HasSuffix(commit, withChanges) {
+		leave, err := enter(commit, filepath.Join(tools, "source"), &out, &image)
+		if err != nil {
+			return err
+		}
+		defer leave()
+	}
 	goVersion, err := toolchain()
 	if err != nil {
 		return err
@@ -175,10 +183,7 @@ func release(out, image string, changes bool) error {
 	if err != nil {
 		return err
 	}
-	if err := assemble(out, image, built, beside, manifest, date); err != nil {
-		return err
-	}
-	return inspect(out, image, date)
+	return assemble(out, image, built, beside, manifest, date)
 }
 
 // texts is what goes beside the program, wherever it goes.
@@ -227,7 +232,8 @@ func withWholeLinks(readme []byte) []byte {
 	})
 }
 
-// assemble writes every file of a release, and the image's folder if one is named.
+// assemble writes every file of a release, and the image's folder if one is named. Then it
+// looks at them.
 func assemble(out, image string, built map[target]made, beside []file, manifest []byte, date time.Time) error {
 	for _, t := range targets {
 		if len(built[t].program) == 0 {
@@ -285,7 +291,10 @@ func assemble(out, image string, built map[target]made, beside []file, manifest 
 			return err
 		}
 	}
-	return checksums(out)
+	if err := checksums(out); err != nil {
+		return err
+	}
+	return inspect(out, image, date)
 }
 
 // fresh makes a folder, which must not hold anything yet.
@@ -305,11 +314,11 @@ func toolchain() (string, error) {
 	if err != nil {
 		return "", err
 	}
-	named := regexp.MustCompile(`(?m)^toolchain (go\S+)$`).FindSubmatch(data)
+	named := regexp.MustCompile(`(?m)^go (\d+\.\d+\.\d+)$`).FindSubmatch(data)
 	if named == nil {
-		return "", errors.New("go.mod names no toolchain")
+		return "", errors.New("go.mod does not name one version of Go")
 	}
-	return string(named[1]), nil
+	return "go" + string(named[1]), nil
 }
 
 // kept is what the Go command may be told by this machine: where to get modules from and
@@ -391,6 +400,11 @@ func compile(t target, goVersion, commit, path string) error {
 	if err != nil {
 		return err
 	}
+	return madeAs(its, t, goVersion)
+}
+
+// madeAs is nil if a program says that it was made for this system, as above.
+func madeAs(its *buildinfo.BuildInfo, t target, goVersion string) error {
 	want := map[string]string{"GOOS": t.system, "GOARCH": t.processor, "CGO_ENABLED": "0", "-trimpath": "true"}
 	switch t.processor {
 	case "amd64":
@@ -422,6 +436,11 @@ func build(t target, goVersion, commit, lister string) (made, error) {
 	if err := compile(t, goVersion, commit, path); err != nil {
 		return made{}, err
 	}
+	// Read before another program is run on it.
+	its, err := os.ReadFile(path)
+	if err != nil {
+		return made{}, err
+	}
 	// Without a serial number and a date, which would differ each time.
 	if err := run(t.settings(goVersion), lister, "bin", "-json", "-noserial", "-notimestamp", "-licenses", "-std",
 		"-version", "v"+domain.Version, "-output", sbom, path); err != nil {
@@ -431,10 +450,7 @@ func build(t target, goVersion, commit, lister string) (made, error) {
 	if err != nil {
 		return made{}, err
 	}
-	if listed, err = withoutTheLister(listed); err != nil {
-		return made{}, err
-	}
-	its, err := os.ReadFile(path)
+	listed, err = withoutTheLister(listed)
 	return made{its, listed}, err
 }
 
@@ -516,6 +532,64 @@ func indented(its map[string]any) ([]byte, error) {
 	return text.Bytes(), err
 }
 
+// enter makes the files of a commit in a new folder and goes there, until leave is called. So
+// a file that git ignores, which its status does not show and Go would compile, is in no
+// release. The paths are made to mean what they did.
+func enter(commit, source string, paths ...*string) (leave func(), err error) {
+	before, err := os.Getwd()
+	if err != nil {
+		return nil, err
+	}
+	for _, path := range paths {
+		if *path != "" {
+			if *path, err = filepath.Abs(*path); err != nil {
+				return nil, err
+			}
+		}
+	}
+	packed, err := exec.Command("git", "archive", "--format=tar", commit).Output()
+	if err != nil {
+		return nil, fmt.Errorf("git archive: %w", err)
+	}
+	if err := os.Mkdir(source, 0o755); err != nil {
+		return nil, err
+	}
+	root, err := os.OpenRoot(source)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = root.Close() }()
+	for archive := tar.NewReader(bytes.NewReader(packed)); ; {
+		header, err := archive.Next()
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			return nil, err
+		}
+		name := filepath.FromSlash(strings.TrimSuffix(header.Name, "/"))
+		switch header.Typeflag {
+		case tar.TypeXGlobalHeader: // the commit's name
+		case tar.TypeDir:
+			err = root.Mkdir(name, 0o755)
+		case tar.TypeReg:
+			var data []byte
+			if data, err = io.ReadAll(archive); err == nil {
+				err = root.WriteFile(name, data, 0o644)
+			}
+		default:
+			err = fmt.Errorf("%s is neither a file nor a folder", header.Name)
+		}
+		if err != nil {
+			return nil, err
+		}
+	}
+	return func() { _ = os.Chdir(before) }, os.Chdir(source)
+}
+
+// withChanges comes after the commit for a tree that is not as it was committed.
+const withChanges = "+changes"
+
 // commitOf is which commit this tree is, and its date.
 func commitOf(changes bool) (string, time.Time, error) {
 	said, err := exec.Command("git", "log", "-1", "--format=%H %ct").Output()
@@ -527,7 +601,7 @@ func commitOf(changes bool) (string, time.Time, error) {
 	if err != nil {
 		return "", time.Time{}, err
 	}
-	changed, err := exec.Command("git", "status", "--porcelain").Output()
+	changed, err := exec.Command("git", "status", "--porcelain", "--untracked-files=all").Output()
 	if err != nil {
 		return "", time.Time{}, fmt.Errorf("git status: %w", err)
 	}
@@ -536,7 +610,7 @@ func commitOf(changes bool) (string, time.Time, error) {
 			return "", time.Time{}, fmt.Errorf("the tree is not as it was committed, so nobody else could make these files. "+
 				"For a trial, allow it with --allow-changes (make release CHANGES=1):\n%s", changed)
 		}
-		commit += "+changes"
+		commit += withChanges
 	}
 	return commit, time.Unix(seconds, 0).UTC(), nil
 }

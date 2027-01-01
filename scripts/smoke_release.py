@@ -2,6 +2,7 @@
 
     python scripts/smoke_release.py build/dist            # this system's archive and bundle
     python scripts/smoke_release.py --image <image>       # the container image
+    ... --commit <commit>                                 # also: it was made from this one
 
 It checks the checksums, unpacks into a new folder, runs the sample session, and has a
 change previewed over MCP, approved by a second process and then committed, all outside a
@@ -24,7 +25,7 @@ import tempfile
 import threading
 import zipfile
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
 SYSTEMS = {"Darwin": "darwin", "Linux": "linux", "Windows": "windows"}
 PROCESSORS = {"x86_64": "amd64", "amd64": "amd64", "arm64": "arm64", "aarch64": "arm64"}
@@ -97,17 +98,25 @@ class Client:
         check(self.server.wait(30) == 0, "the server stops when its client does")
 
 
+class Made(NamedTuple):
+    """What a program has to say of itself. Without a commit it may be from any."""
+
+    version: str
+    commit: str
+
+
 def use(
-    command: list[str], env: dict[str, str], cwd: Path, approver: list[str], version: str
+    command: list[str], env: dict[str, str], cwd: Path, approver: list[str], made: Made
 ) -> None:
     """Preview over MCP, approve with another process, commit, and look at the log."""
     said = run([*approver, "version"], env, cwd)
-    check(said.startswith(f"ticket-mcp {version} ("), f"it is version {version}: {said.strip()}")
+    start = f"ticket-mcp {made.version} ({made.commit}"
+    check(said.startswith(start), f"it is {start.removeprefix('ticket-mcp ')}...: {said.strip()}")
     client = Client([*command, "serve"], env, cwd)
     about = {"name": "smoke", "version": "1"}
     hello = {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": about}
     its = client.ask("initialize", hello)["serverInfo"]["version"]
-    check(its == version, f"the server says it is {its}")
+    check(its == made.version, f"the server says it is {its}")
     client.send({"method": "notifications/initialized"})
     offered = sorted(tool["name"] for tool in client.ask("tools/list")["tools"])
     check(offered == TOOLS, "the four tools are offered")
@@ -148,7 +157,7 @@ def clean(home: Path) -> dict[str, str]:
     return {**kept, "HOME": str(home), "USERPROFILE": str(home), "LOGNAME": OPERATOR}
 
 
-def packages(dist: Path, work: Path, processor: str) -> None:
+def packages(dist: Path, work: Path, processor: str, commit: str) -> None:
     listed = [line.split("  ") for line in (dist / "SHA256SUMS").read_text().splitlines()]
     there = {path.name for path in dist.iterdir()} - {"SHA256SUMS"}
     check({name for _, name in listed} == there, "every file is in SHA256SUMS")
@@ -161,7 +170,7 @@ def packages(dist: Path, work: Path, processor: str) -> None:
     program = "ticket-mcp.exe" if system == "windows" else "ticket-mcp"
     (archive,) = (p for p in dist.glob(f"*_{system}_{processor}.*") if p.suffix != ".json")
     print(f"-- {archive.name}")
-    version = archive.name.split("_")[1]
+    made = Made(archive.name.split("_")[1], commit)
     unpack(archive, work / "archive")
     (folder,) = (work / "archive").iterdir()
     check(archive.name.startswith(folder.name + "."), "it unpacks into a folder of its own")
@@ -170,7 +179,7 @@ def packages(dist: Path, work: Path, processor: str) -> None:
     home.mkdir()
     demo = run([*command, "demo", "--state", str(work / "demo.sqlite")], clean(home), folder)
     check("hash chain: intact" in demo, "the sample session runs")
-    use(command, {**clean(home), "TICKET_MCP_USER": "alice"}, folder, command, version)
+    use(command, {**clean(home), "TICKET_MCP_USER": "alice"}, folder, command, made)
     check((home / ".ticketmcp" / "ticketmcp.sqlite").is_file(), "its state is in the home folder")
 
     if system == "windows":
@@ -213,10 +222,10 @@ def packages(dist: Path, work: Path, processor: str) -> None:
     env = {**clean(home), **{name: fill(text) for name, text in started["env"].items()}}
     command = [fill(started["command"])]
     check(started["args"] == ["serve"], "the bundle starts the server")
-    use(command, env, work, command, version)
+    use(command, env, work, command, made)
 
 
-def image(name: str, work: Path) -> None:
+def image(name: str, work: Path, commit: str) -> None:
     volume = f"ticket-mcp-smoke-{os.getpid()}"
     mount = f"type=volume,source={volume},target=/state"
     docker = ["docker", "run", "--rm", "-i", "--mount", mount]
@@ -224,18 +233,20 @@ def image(name: str, work: Path) -> None:
     version = json.loads((Path(__file__).parents[1] / "server.json").read_text())["version"]
     try:
         command = [*docker, "-e", "TICKET_MCP_USER=alice", name]
-        use(command, env, work, [*docker, "-e", f"LOGNAME={OPERATOR}", name], version)
-        nobody = subprocess.run(  # noqa: S603 - the image under test
-            [*docker, name, "mode", "paused"],
-            env=env,
-            cwd=work,
-            capture_output=True,
-            encoding="utf-8",
-            timeout=120,
-            check=False,
-        )
-        refused = nobody.returncode == 2 and "LOGNAME" in nobody.stderr
-        check(refused, "an operator who gives no name is refused")
+        approver = [*docker, "-e", f"LOGNAME={OPERATOR}", name]
+        use(command, env, work, approver, Made(version, commit))
+        for root in ([], ["--user", "0"]):
+            nobody = subprocess.run(  # noqa: S603 - the image under test
+                [*docker, *root, name, "mode", "paused"],
+                env=env,
+                cwd=work,
+                capture_output=True,
+                encoding="utf-8",
+                timeout=120,
+                check=False,
+            )
+            refused = nobody.returncode == 2 and "LOGNAME" in nobody.stderr
+            check(refused, f"an operator who gives no name is refused ({root or 'its own user'})")
         user = run(["docker", "image", "inspect", "-f", "{{.Config.User}}", name], env, work)
         check(user.strip() == "65532:65532", "it does not run as root")
     finally:
@@ -250,6 +261,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("dist", nargs="?", type=Path)
     parser.add_argument("--image")
+    parser.add_argument("--commit", default="")
     here = PROCESSORS[platform.machine().lower()]
     # Python can be a program for another processor than the machine's own.
     parser.add_argument("--processor", default=here, choices=sorted(set(PROCESSORS.values())))
@@ -259,9 +271,9 @@ def main() -> None:
     # Windows can hold on to a program for a moment after it has ended.
     with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as work:
         if args.image:
-            image(args.image, Path(work))
+            image(args.image, Path(work), args.commit)
         else:
-            packages(args.dist.resolve(), Path(work), args.processor)
+            packages(args.dist.resolve(), Path(work), args.processor, args.commit)
 
 
 if __name__ == "__main__":

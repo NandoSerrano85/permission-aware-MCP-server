@@ -13,7 +13,9 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"regexp"
+	"runtime/debug"
 	"slices"
 	"strings"
 	"testing"
@@ -242,6 +244,21 @@ func TestTheBundleOfEachSystem(t *testing.T) {
 		if its.Server.EntryPoint != program || its.Server.Config.Command != "${__dirname}/"+program ||
 			!slices.Equal(its.Server.Config.Args, []string{"serve"}) || !slices.Equal(its.Compatibility.Platforms, []string{platform}) {
 			t.Errorf("%s: %+v, %v", platform, its.Server, its.Compatibility)
+		}
+		// Only what differs between the systems is changed.
+		var before, after map[string]any
+		if err := errors.Join(json.Unmarshal([]byte(read(t, "manifest.json")), &before), json.Unmarshal(made, &after)); err != nil {
+			t.Fatal(err)
+		}
+		for _, its := range []map[string]any{before, after} {
+			server := its["server"].(map[string]any)
+			delete(its, "version")
+			delete(its, "compatibility")
+			delete(server, "entry_point")
+			delete(server["mcp_config"].(map[string]any), "command")
+		}
+		if !reflect.DeepEqual(before, after) {
+			t.Errorf("%s: the manifest is %v, and was %v", platform, after, before)
 		}
 		var tools, offered []string
 		for _, tool := range its.Tools {
@@ -479,6 +496,30 @@ func TestTheReadmeInAReleaseLinksToTheRepository(t *testing.T) {
 	want := "[a](" + at + "/blob/v" + domain.Version + "/docs/a.md#b) ![p](" + at + "/raw/v" + domain.Version + "/docs/p.png) [c](#here) [d](https://x.example/y) [e](LICENSE)"
 	if got != want {
 		t.Errorf("got  %s\nwant %s", got, want)
+	}
+}
+
+func TestAProgramMadeOtherwiseIsRefused(t *testing.T) {
+	its := func(goVersion string, more ...debug.BuildSetting) *debug.BuildInfo {
+		return &debug.BuildInfo{GoVersion: goVersion, Settings: append([]debug.BuildSetting{{Key: "GOOS", Value: "linux"}, {Key: "GOARCH", Value: "arm64"},
+			{Key: "CGO_ENABLED", Value: "0"}, {Key: "-trimpath", Value: "true"}}, more...)}
+	}
+	on, level := target{"linux", "arm64"}, debug.BuildSetting{Key: "GOARM64", Value: "v8.0"}
+	if err := madeAs(its("go9", level), on, "go9"); err != nil {
+		t.Error(err)
+	}
+	for name, one := range map[string]*debug.BuildInfo{
+		"another Go":           its("go8", level),
+		"no level":             its("go9"),
+		"another level":        its("go9", debug.BuildSetting{Key: "GOARM64", Value: "v9.0"}),
+		"something of a clone": its("go9", level, debug.BuildSetting{Key: "vcs.revision", Value: "x"}),
+	} {
+		if err := madeAs(one, on, "go9"); err == nil {
+			t.Errorf("%s: taken", name)
+		}
+	}
+	if err := madeAs(its("go9", level), target{"darwin", "arm64"}, "go9"); err == nil {
+		t.Error("another system: taken")
 	}
 }
 

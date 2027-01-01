@@ -114,8 +114,9 @@ gh attestation verify <file> --repo NandoSerrano85/permission-aware-MCP-server -
 gh attestation verify oci://ghcr.io/nandoserrano85/ticket-mcp:<version> --repo NandoSerrano85/permission-aware-MCP-server --signer-workflow "$release"
 ```
 
-`ticket-mcp version` says which commit a program was made from. In that commit,
-`make release` makes the same files again, whatever system you are on. The
+`ticket-mcp version` says which commit a program was made from, or which version `go install`
+fetched. In that commit, `make release` makes the same files again on macOS, Linux and
+Windows. On Windows without `make`, run `go run ./internal/release --out build/dist`. The
 programs are not signed with an Apple or Microsoft certificate, so macOS and Windows may
 warn about a copy downloaded with a browser, or refuse it. `go install` builds it on your
 own machine instead.
@@ -167,6 +168,9 @@ docker run --rm -it --mount type=volume,source=ticket-mcp,target=/state \
 
 Everybody in a container has the same account, so `LOGNAME` is what the audit log and the
 rule of separate approvers go by. `approve`, `mode` and `auto-approve` are refused without it.
+Nothing checks that name: whoever can start the container can give any. The same goes for a
+terminal outside a container, where `LOGNAME` comes before the account's own name. Where
+separate people have to approve, use remote mode, whose approvers sign in.
 With a scope file of your own, give these to both commands:
 
 ```bash
@@ -1422,6 +1426,7 @@ Checked by hand before publishing: the MCP Python SDK is at major version 2, whi
 - **Not run against a live ServiceNow instance, Jira site or Zendesk account.** For ServiceNow, field names such as `sys_mod_count`, the work notes a read with display values returns, the `kb_knowledge` table and its `workflow_state` value, the behavior of `sysparm_input_display_value` on `state`, and the `assignment_group.name` search filter come from documentation and are the most likely things to need fixing.
 - **No model in the loop.** How often a given model follows the injected ticket is unmeasured. The claim here is narrower: even when it does, the write does not happen.
 - **One operator, one machine.** Approval is a terminal command reading the same file as the server.
+- **An operator's name in a terminal is their own word.** It comes from `LOGNAME` or the account, and nothing checks it. One person can give two names, and so approve a high-risk change alone. Remote mode signs each approver in.
 - **A shared service account with basic authentication, by default.** Anyone holding those credentials bypasses this server entirely. `SERVICENOW_AUTH=per-user` removes the shared account; the server's private key and OAuth client secret then need the same care.
 - **The scope file is the security policy and is plain TOML.** Whoever can edit it, or the Cedar policy file when one is set, can grant themselves anything. Protect both as you would the credentials.
 - **The audit log detects tampering; it does not prevent deletion.** Detecting a consistent rewrite needs a head kept outside the state file.

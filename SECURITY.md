@@ -24,6 +24,8 @@ improvements are welcome as ordinary issues.
 Known limits worth repeating:
 
 - An agent with a shell on the operator's machine can run the approval command itself.
+- In a terminal, an operator's name comes from `LOGNAME` or the account, and nothing checks
+  it. Remote mode signs each approver in.
 - Anyone who can edit the state file can rewrite the audit log and its head together.
   Only a head kept elsewhere detects that.
 - Identity is a configured user name, and the backend account is shared.

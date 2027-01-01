@@ -259,7 +259,8 @@ func TestStoppingDoesNotWaitForACollectorThatIsNotThere(t *testing.T) {
 	if took := time.Since(began); took > 800*time.Millisecond { // the first wait is a second
 		t.Errorf("it took %s", took)
 	}
-	if !strings.Contains(said, "could not be reached (connection refused)") || strings.Contains(said, address) {
+	// Windows says it in a sentence of its own.
+	if !regexp.MustCompile(`could not be reached \([^)]*refused`).MatchString(said) || strings.Contains(said, address) {
 		t.Errorf("the log says %s", said)
 	}
 }
