@@ -17,6 +17,7 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"time"
@@ -28,6 +29,7 @@ import (
 // words, and asks nothing of the code that made it, so that a part left out is missed.
 func inspect(out, image string, date time.Time) error {
 	prefix := "ticket-mcp_" + domain.Version + "_"
+	archived := map[string][]byte{}
 	want := []string{"SHA256SUMS", prefix + "macos.cdx.json", prefix + "macos.mcpb", prefix + "windows.mcpb"}
 	programs := map[string][]byte{}
 	for name, kind := range map[string]string{
@@ -48,7 +50,7 @@ func inspect(out, image string, date time.Time) error {
 		if err := complete(files, its, kind, base+"/LICENSE", base+"/README.md", base+"/THIRD_PARTY_LICENSES", base+"/scopes.example.toml"); err != nil {
 			return fmt.Errorf("%s: %w", name, err)
 		}
-		programs[base+".cdx.json"] = files[its].data
+		programs[base+".cdx.json"], archived[kind] = files[its].data, files[its].data
 	}
 	for name, its := range map[string]struct{ platform, program, kind string }{
 		"macos":   {"darwin", "server/ticket-mcp", "darwin/amd64 darwin/arm64"},
@@ -76,6 +78,15 @@ func inspect(out, image string, date time.Time) error {
 		}
 		if name == "macos" {
 			programs[prefix+"macos.cdx.json"] = files[its.program].data
+			intel, apple, err := halves(files[its.program].data)
+			if err != nil {
+				return err
+			}
+			if !bytes.Equal(intel, archived["darwin/amd64"]) || !bytes.Equal(apple, archived["darwin/arm64"]) {
+				return errors.New("the bundle for macos holds other programs than the archives")
+			}
+		} else if !bytes.Equal(files[its.program].data, archived[its.kind]) {
+			return fmt.Errorf("the bundle for %s holds another program than the archive", name)
 		}
 	}
 	for name, program := range programs {
@@ -89,7 +100,20 @@ func inspect(out, image string, date time.Time) error {
 	if image == "" {
 		return nil
 	}
-	return inspectImage(image)
+	return inspectImage(image, archived["linux/amd64"], archived["linux/arm64"])
+}
+
+// halves are the two programs in one for both kinds of Mac.
+func halves(program []byte) (intel, apple []byte, err error) {
+	both, err := macho.NewFatFile(bytes.NewReader(program))
+	if err != nil {
+		return nil, nil, err
+	}
+	part := func(n int) []byte {
+		at := both.Arches[n].FatArchHeader
+		return program[at.Offset : at.Offset+at.Size]
+	}
+	return part(0), part(1), nil
 }
 
 // member is a file in an archive, or in a folder.
@@ -223,6 +247,7 @@ func listsProgram(path string, program []byte) error {
 			Timestamp  string
 			Properties []struct{ Name, Value string }
 			Component  struct {
+				Version    string
 				Properties []struct{ Name, Value string }
 			}
 		}
@@ -238,14 +263,15 @@ func listsProgram(path string, program []byte) error {
 	if its.SerialNumber != "" || its.Metadata.Timestamp != "" {
 		return errors.New("a number or a date in it differs each time")
 	}
-	licensed := 0
+	licensed, standard := 0, false
 	for _, c := range its.Components {
+		standard = standard || c.Name == "std"
 		if len(c.Licenses)+len(c.Evidence.Licenses) > 0 {
 			licensed++
 		}
 	}
-	if licensed == 0 {
-		return errors.New("it names no licence")
+	if licensed == 0 || !standard || its.Metadata.Component.Version != "v"+domain.Version {
+		return fmt.Errorf("it names %d licences, the standard library: %t, and version %q", licensed, standard, its.Metadata.Component.Version)
 	}
 	sum := fmt.Sprintf("%x", sha256.Sum256(program))
 	for _, p := range slices.Concat(its.Metadata.Properties, its.Metadata.Component.Properties) {
@@ -284,7 +310,8 @@ func summed(out string, want []string) error {
 	return nil
 }
 
-func inspectImage(image string) error {
+// inspectImage looks at what the image is made of. The programs in it must be the archives'.
+func inspectImage(image string, amd64, arm64 []byte) error {
 	got := map[string]member{}
 	folders := map[string]bool{}
 	err := filepath.WalkDir(image, func(path string, entry fs.DirEntry, err error) error {
@@ -300,11 +327,17 @@ func inspectImage(image string) error {
 			return err
 		}
 		if name = filepath.ToSlash(name); entry.IsDir() {
-			folders[name] = about.Mode().Perm() == 0o755
+			folders[name] = about.Mode().Perm() == 0o755 || runtime.GOOS == "windows"
 			return nil
 		}
+		mode := about.Mode()
+		if runtime.GOOS == "windows" { // whose files have no such mode, and docker gives them one
+			if mode = 0o644; strings.HasSuffix(name, "/ticket-mcp") {
+				mode = 0o755
+			}
+		}
 		data, err := os.ReadFile(path)
-		got[name] = member{about.Mode(), data}
+		got[name] = member{mode, data}
 		return err
 	})
 	if err != nil {
@@ -312,6 +345,9 @@ func inspectImage(image string) error {
 	}
 	if !maps.Equal(folders, map[string]bool{"amd64": true, "arm64": true, "state": true}) {
 		return fmt.Errorf("the image's folders are %v", folders)
+	}
+	if !bytes.Equal(got["amd64/ticket-mcp"].data, amd64) || !bytes.Equal(got["arm64/ticket-mcp"].data, arm64) {
+		return errors.New("the image holds other programs than the archives")
 	}
 	intel := map[string]member{"LICENSE": got["LICENSE"], "THIRD_PARTY_LICENSES": got["THIRD_PARTY_LICENSES"], "amd64/ticket-mcp": got["amd64/ticket-mcp"]}
 	arm := map[string]member{"arm64/ticket-mcp": got["arm64/ticket-mcp"]}

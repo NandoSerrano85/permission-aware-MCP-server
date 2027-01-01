@@ -117,8 +117,9 @@ gh attestation verify <file> --repo NandoSerrano85/permission-aware-MCP-server -
 gh attestation verify oci://ghcr.io/nandoserrano85/ticket-mcp:<version> --repo NandoSerrano85/permission-aware-MCP-server --signer-workflow "$release"
 ```
 
-`ticket-mcp version` says which commit a program was made from. In that commit,
-`make release` makes the same files again, whatever system you are on. The
+`ticket-mcp version` says which commit a program was made from, or which version `go install`
+fetched. In that commit, `make release` makes the same files again on macOS, Linux and
+Windows. On Windows without `make`, run `go run ./internal/release --out build/dist`. The
 programs are not signed with an Apple or Microsoft certificate, so macOS and Windows may
 warn about a copy downloaded with a browser, or refuse it. `go install` builds it on your
 own machine instead.
@@ -171,6 +172,9 @@ docker run --rm -it --mount type=volume,source=ticket-mcp,target=/state \
 
 Everybody in a container has the same account, so `LOGNAME` is what the audit log and the
 rule of separate approvers go by. `approve`, `mode` and `auto-approve` are refused without it.
+Nothing checks that name: whoever can start the container can give any. The same goes for a
+terminal outside a container, where `LOGNAME` comes before the account's own name. Where
+separate people have to approve, use remote mode, whose approvers sign in.
 With a scope file of your own, give these to both commands:
 
 ```bash

@@ -1,2 +1,3 @@
-# Written by `python -m evals vectors`: collapsed in diffs, and not counted as source.
-evals/vectors.json linguist-generated=true
+# The same line ends in every checkout, or a release made from one would differ.
+* text=auto eol=lf
+

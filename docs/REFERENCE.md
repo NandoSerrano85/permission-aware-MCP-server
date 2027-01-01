@@ -44,9 +44,11 @@ Options are written in full; `--` alone is not understood.
   else the account's name. Nothing checks it, and `may_approve` is not asked for in a
   terminal. So "different operators" means different names there, and whoever has a shell on
   the state can give two. On the approval page, in Slack and by push an operator is who
-  signed in. `nonroot` can switch and approve nothing: it is the container
-  image's one account, which everybody in a container has.
-- `ticket-mcp version` names the commit that the program was made from.
+  signed in. In the container image, where everybody has one
+  account, a name has to be given with `LOGNAME`. A name that is blank or has spaces around it
+  is refused.
+- `ticket-mcp version` names the commit that the program was made from, or the version that
+  `go install` fetched.
 - The names of files are printed with characters that do not print made visible.
 
 **Cedar.** Earlier versions, written in Python, could decide with [Cedar](https://www.cedarpolicy.com)
