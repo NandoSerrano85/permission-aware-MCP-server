@@ -459,6 +459,20 @@ func TestTheOwnerMigratesAndAddsTenants(t *testing.T) {
 	asRole, asOwner := env["TICKET_MCP_STATE_URL"], os.Getenv("TICKET_MCP_TEST_POSTGRES_URL")
 	schema := env["TICKET_MCP_STATE_SCHEMA"]
 	role := "cr_" + strings.TrimPrefix(schema, "c_")
+	conn, err := pgx.Connect(context.Background(), asOwner)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = conn.Close(context.Background()) }()
+	if _, err := conn.Exec(context.Background(), "REVOKE ALL ON SCHEMA "+schema+" FROM "+role); err != nil {
+		t.Fatal(err)
+	}
+	granted := func() (may bool) {
+		if err := conn.QueryRow(context.Background(), "SELECT has_schema_privilege($1, $2, 'USAGE')", role, schema).Scan(&may); err != nil {
+			t.Fatal(err)
+		}
+		return may
+	}
 	for _, c := range []struct {
 		url     string
 		command []string
@@ -481,6 +495,9 @@ func TestTheOwnerMigratesAndAddsTenants(t *testing.T) {
 		}
 		if code != exitOK && !strings.Contains(got, "42501") {
 			t.Errorf("%v: %q does not say that the role may not", c.command, got)
+		}
+		if want := len(c.command) != 1; granted() != want { // all but the first come after the grant
+			t.Errorf("after %v the role may use the schema: %v", c.command, !want)
 		}
 	}
 }
