@@ -24,6 +24,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -1036,6 +1037,9 @@ func TestTheSigningKeyMustBePrivateRSAAndLongEnough(t *testing.T) {
 		{"too long", write(t, "k", append(pkcs8, make([]byte, 64<<10)...), 0o600), "cannot be read"},
 	} {
 		t.Run(c.name, func(t *testing.T) {
+			if runtime.GOOS == "windows" && strings.Contains(c.says, "by other users") {
+				t.Skip("Windows has access lists, not these permissions: the README says what to do there")
+			}
 			_, err := servicenow.LoadSigningKey(c.path)
 			if err == nil {
 				t.Fatal("accepted")

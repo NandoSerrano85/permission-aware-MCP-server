@@ -158,7 +158,8 @@ check of the log before it is published. The tests of the server's parts run the
 those of its commands on Linux and macOS only.
 Keep the state file where only you can read it: the server sets its permissions on the other
 systems, and cannot on Windows. For the same reason it neither makes a signing key for
-checkpoints there nor uses one.
+checkpoints there nor uses one. A key file named by `SERVICENOW_JWT_KEY_FILE` it does use,
+without the check for other readers that it makes elsewhere: see to that yourself.
 
 Against your own ServiceNow developer instance:
 

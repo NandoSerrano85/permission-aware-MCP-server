@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -335,6 +336,9 @@ func TestTamperingWithTheLogIsDetected(t *testing.T) {
 // --- the state file -------------------------------------------------------------------
 
 func TestANewStateFileIsReadableByItsOwnerOnly(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Windows has access lists, not these permissions: the README says what to do there")
+	}
 	path := filepath.Join(t.TempDir(), "private", "state.sqlite")
 	state, err := sqlite.Open(path)
 	must(t, err)
