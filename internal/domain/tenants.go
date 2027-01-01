@@ -79,13 +79,18 @@ func TenantNames(listed string) ([]string, error) {
 	return names, nil
 }
 
+// TenantPrefix is what the names of a tenant's own settings begin with.
+func TenantPrefix(name string) string {
+	return "TENANT_" + strings.ReplaceAll(strings.ToUpper(name), "-", "_") + "__"
+}
+
 // TenantEnvironment is one tenant's settings, under the names that a server for one tenant
 // uses. environ is the process's.
 func TenantEnvironment(environ map[string]string, name string) (map[string]string, error) {
 	if err := CheckTenantName(name); err != nil {
 		return nil, err
 	}
-	prefix := "TENANT_" + strings.ReplaceAll(strings.ToUpper(name), "-", "_") + "__"
+	prefix := TenantPrefix(name)
 	var shared []string
 	for _, setting := range PerTenant {
 		if setting != readOnlySetting && environ[setting] != "" {

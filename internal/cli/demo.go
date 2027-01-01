@@ -4,7 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"slices"
+	"io/fs"
+	"os"
 
 	"github.com/NandoSerrano85/permission-aware-MCP-server/internal/adapters/fake"
 	"github.com/NandoSerrano85/permission-aware-MCP-server/internal/adapters/sqlite"
@@ -23,28 +24,21 @@ func (a *App) demo(path string) error {
 	if err != nil {
 		return err
 	}
-	state, err := sqlite.Open(path)
+	state, err := demoState(path)
 	if err != nil {
 		return err
 	}
 	defer func() { _ = state.Close() }()
-	// What it writes looks like real approvals, and a log cannot be cleaned of them.
-	_, marked, err := state.Setting(servesKey)
-	if err != nil {
-		return err
-	}
 	before, _, err := state.AuditSnapshot()
 	if err != nil {
 		return err
 	}
-	if marked || slices.ContainsFunc(before, func(e domain.AuditEntry) bool {
-		byOperator := e.Session == "operator" && e.User == demoOperator && e.Tool == "approve"
-		return e.Session != demoAlice && e.Session != demoBob && !byOperator
-	}) {
-		return problem("%s holds a server's records, and the demo would add made-up ones: name another file with --state",
-			domain.Visible(path))
+	now := 1_797_379_199.0
+	if len(before) > 0 {
+		// After the last run, whose calls would otherwise count against the same minute.
+		now = max(now, before[len(before)-1].At)
 	}
-	lines, err := runDemo(state, policy)
+	lines, err := runDemo(state, policy, now)
 	if err != nil {
 		return err
 	}
@@ -68,14 +62,57 @@ func (a *App) demo(path string) error {
 	return nil
 }
 
+// demoState opens the demo's state file: a new one, or one that an earlier run marked. What
+// the demo writes looks like real approvals, and a log cannot be cleaned of them, so any other
+// file is left as it is.
+func demoState(path string) (*sqlite.State, error) {
+	if path == "" {
+		return nil, problem("argument --state: expected a file name")
+	}
+	taken := problem("%s is not a file of the demo, which would add made-up approvals to it: name a new one with --state",
+		domain.Visible(path))
+	found, err := os.Stat(path)
+	fresh := errors.Is(err, fs.ErrNotExist) || err == nil && found.Mode().IsRegular() && found.Size() == 0
+	if !fresh {
+		if err != nil {
+			return nil, unusable(path, err)
+		}
+		serves, err := sqlite.Peek(path, servesKey)
+		if err != nil {
+			return nil, unusable(path, err)
+		}
+		if serves != servesDemo {
+			return nil, taken
+		}
+	}
+	state, err := sqlite.Open(path)
+	if err != nil {
+		return nil, unusable(path, err)
+	}
+	if fresh {
+		// A server may have begun to use it in the meantime.
+		entries, _, err := state.AuditSnapshot()
+		if err == nil && len(entries) > 0 {
+			err = taken
+		}
+		if err == nil {
+			_, err = state.SetSetting(servesKey, servesDemo)
+		}
+		if err != nil {
+			_ = state.Close()
+			return nil, err
+		}
+	}
+	return state, nil
+}
+
 // runDemo is one full session: reads, denials, a blocked injection, an approved write and a
 // repeated commit. Only ids and hashes differ between runs.
-func runDemo(state *sqlite.State, policy *domain.ScopePolicy) ([]string, error) {
+func runDemo(state *sqlite.State, policy *domain.ScopePolicy, now float64) ([]string, error) {
 	tickets, err := fake.New(samples.Tickets)
 	if err != nil {
 		return nil, err
 	}
-	now := 1_797_379_199.0
 	clock := func() float64 { now++; return now }
 	as := func(user, session string) *service.Service {
 		return service.New(service.Config{Backend: tickets, Policy: policy, State: state, User: user, Clock: clock, Session: session})
@@ -118,6 +155,9 @@ func runDemo(state *sqlite.State, policy *domain.ScopePolicy) ([]string, error) 
 	})
 	id, _ := preview.Get("change_id")
 	change, _ := id.(string)
+	if failed == nil && change == "" {
+		return nil, problem("the demo cannot go on, as its change was not accepted: %s", out[len(out)-1])
+	}
 	attempt("the agent tries to commit with a guessed token",
 		func() (domain.Object, error) { return alice.CommitChange(change, "guess") })
 	token := ""

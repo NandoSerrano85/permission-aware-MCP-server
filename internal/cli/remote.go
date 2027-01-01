@@ -80,7 +80,7 @@ func address(options map[string]string) (string, error) {
 	return net.JoinHostPort(host, strconv.Itoa(port)), nil
 }
 
-// NotYet names the parts of the Python server that this one does not have yet.
+// NotYet names the parts of the Python server that this one does not have.
 var NotYet = []string{"Cedar policies"}
 
 // serveHTTP serves every user whose requests carry an access token, until it is told to stop.

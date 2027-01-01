@@ -736,7 +736,7 @@ func TestAPausedServerDecidesNothingAndAReadOnlyOneApprovesNothing(t *testing.T)
 	d := newDesk(t)
 	id := d.propose("builder", service.Proposed{Kind: "close", Issue: str(d.two)})
 	people := d.people()
-	if _, err := d.state.SetMode("paused"); err != nil {
+	if _, err := d.state.SetSetting("mode", "paused"); err != nil {
 		t.Fatal(err)
 	}
 	_, err := people.Approve(d.ana, "team", id)
@@ -746,12 +746,12 @@ func TestAPausedServerDecidesNothingAndAReadOnlyOneApprovesNothing(t *testing.T)
 	_, err = people.Waiting(d.ana, "team")
 	deskRefused(t, err, "paused")
 
-	if _, err := d.state.SetMode("read-only"); err != nil {
+	if _, err := d.state.SetSetting("mode", "read-only"); err != nil {
 		t.Fatal(err)
 	}
 	_, err = people.Approve(d.ana, "team", id)
 	deskRefused(t, err, "paused")
-	if _, err := d.state.SetMode("normal"); err != nil {
+	if _, err := d.state.SetSetting("mode", "normal"); err != nil {
 		t.Fatal(err)
 	}
 	// The deployment's own switch, whatever the store says.

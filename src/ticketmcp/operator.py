@@ -110,17 +110,16 @@ def set_mode(state: StateStore, mode: str, operator: str, clock: Callable[[], fl
     """
     if mode not in MODES:
         raise ApprovalError(f"mode must be one of: {', '.join(MODES)}")
-    before = state.set_mode(mode)
-    state.append_audit(
+    before = state.switch(
+        "mode",
+        mode,
         clock(),
-        "operator",
         operator,
         "mode",
         hash_arguments({"mode": mode}),
-        "changed",
-        f"{visible(before)} -> {mode}",
+        lambda before: f"{visible(before or 'normal')} -> {mode}",
     )
-    return before
+    return before or "normal"
 
 
 @dataclass(frozen=True, slots=True)
@@ -405,14 +404,14 @@ def set_auto_approval(
 
     Returns whether it was on. It affects changes previewed after the switch.
     """
-    before = state.set_setting(AUTO_APPROVE_SETTING, "on" if on else "off") == "on"
-    state.append_audit(
+    value = "on" if on else "off"
+    before = state.switch(
+        AUTO_APPROVE_SETTING,
+        value,
         clock(),
-        "operator",
         operator,
         "auto-approve",
         hash_arguments({"on": on}),
-        "changed",
-        f"{'on' if before else 'off'} -> {'on' if on else 'off'}",
+        lambda before: f"{visible(before or 'off')} -> {value}",
     )
-    return before
+    return before == "on"

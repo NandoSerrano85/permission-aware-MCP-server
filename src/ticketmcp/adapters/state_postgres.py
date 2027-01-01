@@ -27,7 +27,7 @@ logged or put in an error message.
 from __future__ import annotations
 
 import re
-from collections.abc import Iterator, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
 from importlib import resources
 from typing import Any
@@ -294,18 +294,6 @@ class PostgresState:
             row = conn.execute("SELECT value FROM settings WHERE key = 'mode'").fetchone()
         return str(row[0]) if row else "normal"
 
-    def set_mode(self, mode: str) -> str:
-        with self._transaction() as conn:
-            row = conn.execute(
-                "SELECT value FROM settings WHERE key = 'mode' FOR UPDATE"
-            ).fetchone()
-            conn.execute(
-                "INSERT INTO settings VALUES ('mode', %s) "
-                "ON CONFLICT (tenant, key) DO UPDATE SET value = excluded.value",
-                (mode,),
-            )
-        return str(row[0]) if row else "normal"
-
     # --- pending changes ------------------------------------------------------------
 
     def add_pending(self, pending: PendingChange) -> None:
@@ -449,15 +437,36 @@ class PostgresState:
 
     def set_setting(self, key: str, value: str) -> str | None:
         with self._transaction() as conn:
-            row = conn.execute(
-                "SELECT value FROM settings WHERE key = %s FOR UPDATE", (key,)
-            ).fetchone()
-            conn.execute(
-                "INSERT INTO settings VALUES (%s, %s) "
-                "ON CONFLICT (tenant, key) DO UPDATE SET value = excluded.value",
-                (key, value),
-            )
+            return self._set(conn, key, value)
+
+    @staticmethod
+    def _set(conn: Any, key: str, value: str) -> str | None:
+        row = conn.execute(
+            "SELECT value FROM settings WHERE key = %s FOR UPDATE", (key,)
+        ).fetchone()
+        conn.execute(
+            "INSERT INTO settings VALUES (%s, %s) "
+            "ON CONFLICT (tenant, key) DO UPDATE SET value = excluded.value",
+            (key, value),
+        )
         return str(row[0]) if row else None
+
+    def switch(
+        self,
+        key: str,
+        value: str,
+        at: float,
+        operator: str,
+        tool: str,
+        args_hash: str,
+        detail: Callable[[str | None], str],
+    ) -> str | None:
+        with self._logging() as (conn, head):
+            before = self._set(conn, key, value)
+            self._append(
+                conn, head, at, "operator", operator, tool, args_hash, "changed", detail(before)
+            )
+        return before
 
     # --- rate limits --------------------------------------------------------------------
 
@@ -570,8 +579,12 @@ class PostgresState:
         detail: str,
     ) -> AuditEntry:
         """Append one entry, chained to the head, with the head row locked meanwhile."""
-        from ticketmcp.domain.audit import chain_hash
+        with self._logging() as (conn, head):
+            return self._append(conn, head, at, session, user, tool, args_hash, outcome, detail)
 
+    @contextmanager
+    def _logging(self) -> Iterator[tuple[Any, tuple[int, str]]]:
+        """A transaction that appends to the audit log, and the log's head, locked."""
         try:
             with self._transaction() as conn:
                 head = conn.execute(
@@ -580,34 +593,33 @@ class PostgresState:
                 ).fetchone()
                 if head is None:
                     raise AuditIntegrityError("the audit log's head is missing")
-                seq, prev_hash = int(head[0]) + 1, str(head[1])
-                entry_hash = chain_hash(
-                    prev_hash, seq, at, session, user, tool, args_hash, outcome, detail
-                )
-                conn.execute(
-                    "INSERT INTO audit VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)",
-                    (
-                        seq,
-                        at,
-                        session,
-                        user,
-                        tool,
-                        args_hash,
-                        outcome,
-                        detail,
-                        prev_hash,
-                        entry_hash,
-                    ),
-                )
-                conn.execute(
-                    "UPDATE audit_head SET seq = %s, entry_hash = %s WHERE tenant = %s",
-                    (seq, entry_hash, self._tenant),
-                )
+                yield conn, (int(head[0]), str(head[1]))
         except self._errors as exc:
             raise AuditIntegrityError(f"the audit entry was refused: {_describe(exc)}") from None
-        return AuditEntry(
-            seq, at, session, user, tool, args_hash, outcome, detail, prev_hash, entry_hash
+
+    def _append(
+        self,
+        conn: Any,
+        head: tuple[int, str],
+        at: float,
+        session: str,
+        user: str,
+        tool: str,
+        args_hash: str,
+        outcome: str,
+        detail: str,
+    ) -> AuditEntry:
+        from ticketmcp.domain.audit import chain_hash
+
+        seq, prev_hash = head[0] + 1, head[1]
+        entry_hash = chain_hash(prev_hash, seq, at, session, user, tool, args_hash, outcome, detail)
+        entry = (seq, at, session, user, tool, args_hash, outcome, detail, prev_hash, entry_hash)
+        conn.execute("INSERT INTO audit VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)", entry)
+        conn.execute(
+            "UPDATE audit_head SET seq = %s, entry_hash = %s WHERE tenant = %s",
+            (seq, entry_hash, self._tenant),
         )
+        return AuditEntry(*entry)
 
     _AUDIT_COLUMNS = (
         'seq, at, session, "user", tool, args_hash, outcome, detail, prev_hash, entry_hash'

@@ -77,7 +77,7 @@ def _fill(store: PostgresState) -> None:
     """One of everything a tenant keeps, under keys another tenant may use too."""
     store.add_pending(_pending("chg_1"))
     store.add_cursor(SearchCursor("k", "alice", "b", 1, 1.0, 2_000.0))
-    store.set_mode("paused")
+    store.set_setting("mode", "paused")
     store.set_setting("auto_approve", "on")
     store.add_approval("chg_1", "carol", 3.0)
     store.note_shown("chg_1", "carol", "terminal", "normal", 20, 3.0)
