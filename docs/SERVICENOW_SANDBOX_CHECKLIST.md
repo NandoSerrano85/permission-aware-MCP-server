@@ -48,7 +48,7 @@ Set `TICKET_MCP_BACKEND=servicenow`, `TICKET_MCP_USER`, `TICKET_MCP_SCOPES`,
 | 1.2 | `search_tickets` for a word that is only in incidents of the group left out of scope | No tickets. The group filter is part of the query, so this shows the instance applied it |
 | 1.3 | `get_ticket` for an incident in scope, then for one out of scope, then for a number that does not exist | The first is returned with its description. The other two both say `ticket not found, or outside your scope` |
 | 1.4 | `search_knowledge` for a word in a published article and in a draft | The published article only |
-| 1.5 | Look at a returned state, group and priority | Each is the name a person sees (`In Progress`), not a number or a `sys_id` |
+| 1.5 | Look at a returned state, group and priority | Each is the name a person sees (`In Progress`), not a number or a `sys_id`. Every state and priority in the scope file is spelled the same, letter for letter: nothing else checks that |
 
 ## 2. Pages
 
@@ -68,12 +68,14 @@ Use an incident nobody needs.
 | 3.2 | `build/ticket-mcp approve <change_id>` in your own terminal, then `update_ticket` with `"mode": "commit"`, the `change_id` and the token | `"written": true, "confirmed": true`. The instance shows the note once, with the line that names the approver |
 | 3.3 | The same with a state the scope file allows | The state changes, to the state asked for |
 | 3.4 | Preview a change, edit the incident in the instance, then approve and commit | The commit is refused because the ticket changed since the preview. Nothing is written |
-| 3.5 | Commit the same `change_id` a second time | Refused. The note is on the incident once |
+| 3.5 | Commit the same `change_id` with the same token a second time | The first answer again, with `"repeat": true`. Nothing is written: the note is on the incident once, and the audit log says `repeated` |
+| 3.6 | For each priority in `high_risk_priorities` and each state in `high_risk_states`, preview a change it is meant for | The preview says high risk and how many operators it needs. If it does not, the name is not the instance's and the rule is off |
 
 Row 3.2 is the one that tells most. The server reads the incident again after writing
 and looks for the change's id in the work notes. If the instance returns notes in a
-form the server does not expect, the write lands and the answer says
-`"confirmed": false`.
+form the server does not expect, the write lands and the answer is an error that says it is
+not confirmed, which the audit log calls `mismatch`. `"confirmed": false` is for a second
+read that failed.
 
 ## 4. Refusals
 
@@ -103,7 +105,8 @@ Remove the rule afterwards.
 
 Set the instance up as the README's steps for `SERVICENOW_AUTH=per-user` say, with two
 users in the scope file mapped to two sandbox users who can read different groups.
-Unset `SERVICENOW_USER` and `SERVICENOW_PASSWORD`.
+Unset `SERVICENOW_USER` and `SERVICENOW_PASSWORD`. `live-check` and `serve` over stdio act as
+the person `TICKET_MCP_USER` names. Unset it before `serve --http`, which does not start with it.
 
 | # | Do | Expect |
 |---|---|---|
@@ -122,5 +125,5 @@ Unset `SERVICENOW_USER` and `SERVICENOW_PASSWORD`.
 
 For each row write: passed, or what differed. Add the instance's release name and the
 date. A row that differs is a difference between the stand-ins and a real instance:
-open an issue for it, without the address or any ticket text, before relying on the Go
+open an issue for it, without the address or any ticket text, before relying on the
 server for that part.

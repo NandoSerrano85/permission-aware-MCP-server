@@ -13,6 +13,10 @@ updates:
     directories: ["/", "/internal/release/tools"]
     schedule:
       interval: weekly
+  - package-ecosystem: npm
+    directory: /internal/release/tools/mcpb
+    schedule:
+      interval: weekly
   - package-ecosystem: docker
     directory: /
     schedule:

@@ -87,8 +87,7 @@ jobs:
       - uses: actions/setup-python@v7
         with:
           python-version: "3.13"
-      # The cedar extra too: it is the one optional dependency the README tells people to add
-      # for a security decision.
+      # The cedar extra too, for as long as the Python source is here.
       - run: pip install -e ".[cedar]" pip-audit
       # Known vulnerabilities in the installed dependencies fail the build.
       - run: pip-audit --skip-editable

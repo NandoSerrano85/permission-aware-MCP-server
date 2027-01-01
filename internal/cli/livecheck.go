@@ -12,17 +12,20 @@ import (
 )
 
 // serviceNowNotes heads every entry of the one string in which ServiceNow returns a
-// ticket's work notes.
+// ticket's work notes, where the account's language is English.
 const serviceNowNotes = "(Work notes)"
 
 // liveCheck reads from the ticketing system the settings name, and writes nothing. The
 // adapters were built from the vendors' references and tested against stand-ins: this is how
 // to find out what a real system returns. It prints counts, the names of fields and of the
 // scope file's states, and for Jira the names of transitions and fields that would stop a
-// change; never the text of a ticket.
+// change; never the text of a ticket. What it did not check it says, too.
 func (a *App) liveCheck() error {
 	a, err := a.selected()
 	if err != nil {
+		return err
+	}
+	if err := a.settled(); err != nil { // a tenant's settings that are refused are not read either
 		return err
 	}
 	switch a.backendKind() {
@@ -118,8 +121,11 @@ func (l *live) read(word string) error {
 	}
 	l.say(true, "search_tickets: %d returned", len(tickets))
 	if len(tickets) == 0 {
-		l.say(false, "  group filter: NOT CHECKED, nothing found; set LIVE_CHECK_WORD to a word\n"+
-			"  in the title of a ticket in one of your scope file's groups")
+		why := "nothing found; set LIVE_CHECK_WORD to a word\n  in the title of a ticket in one of your scope file's groups"
+		if len(groups) == 0 {
+			why = "the scope file names no assignment group"
+		}
+		l.say(false, "  group filter: NOT CHECKED, %s", why)
 	} else {
 		// A system can ignore a condition it does not understand, so see that the filter held.
 		outside := 0
@@ -151,6 +157,7 @@ func (l *live) one(ctx context.Context, tickets []domain.Ticket, states []string
 		{"sys_id", func(t domain.Ticket) string { return t.SysID }},
 		{"state", func(t domain.Ticket) string { return t.State }},
 		{"assignment_group", func(t domain.Ticket) string { return t.AssignmentGroup }},
+		{"priority", func(t domain.Ticket) string { return t.Priority }},
 		{"version", func(t domain.Ticket) string { return t.Version }},
 	} {
 		filled := 0
@@ -159,7 +166,8 @@ func (l *live) one(ctx context.Context, tickets []domain.Ticket, states []string
 				filled++
 			}
 		}
-		l.say(filled > 0, "  %s: filled in %d of %d", field.name, filled, len(tickets))
+		// A ticket can be without a priority. No other rule here can do without its field.
+		l.say(filled > 0 || field.name == "priority", "  %s: filled in %d of %d", field.name, filled, len(tickets))
 	}
 	first := tickets[0]
 	again, err := l.backend.GetTicket(ctx, first.Number)
@@ -183,9 +191,16 @@ func (l *live) one(ctx context.Context, tickets []domain.Ticket, states []string
 	l.say(same, "read_back: %s", matches(same))
 	l.say(true, "  internal notes returned: %s (no is expected only if it has none)", yes(after != nil && after.NoteFound))
 	if l.kind == "servicenow" {
+		l.say(true, "  the scope file's states and priorities: NOT CHECKED. A risk rule with a name the instance does\n"+
+			"  not have never applies, so compare them with the instance's own, letter for letter")
 		return nil
 	}
 	l.say(true, "  customer-visible comments returned: %s", yes(after != nil && after.Exposed))
+	if l.kind == "zendesk" {
+		l.say(true, "  whether a ticket could take the scope file's states: NOT CHECKED, Zendesk says so only when\n"+
+			"  a change is written (it refuses any on a closed ticket, and \"hold\" where that is not switched on)")
+		return nil
+	}
 	for _, state := range states {
 		err := l.backend.CheckChange(ctx, first, domain.Change{State: &state})
 		var refused ports.ChangeRefused

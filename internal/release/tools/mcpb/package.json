@@ -1,0 +1,8 @@
+{
+  "name": "mcpb",
+  "description": "What checks the manifest of a desktop bundle in CI. Nothing of it is in a release.",
+  "private": true,
+  "dependencies": {
+    "@anthropic-ai/mcpb": "2.1.2"
+  }
+}

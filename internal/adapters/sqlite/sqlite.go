@@ -238,9 +238,9 @@ func open(path string, prepare func(*State) error) (*State, error) {
 		return nil, err
 	}
 	// Write-ahead logging with synchronous=FULL keeps every commit durable and lets readers
-	// not wait.
+	// not wait. secure_delete overwrites what is deleted, which can be the text of a note.
 	uri := address(filepath.ToSlash(path)) +
-		"?_pragma=busy_timeout(10000)&_pragma=synchronous(FULL)"
+		"?_pragma=busy_timeout(10000)&_pragma=synchronous(FULL)&_pragma=secure_delete(ON)"
 	db, err := sql.Open("sqlite", uri)
 	if err != nil {
 		return nil, err

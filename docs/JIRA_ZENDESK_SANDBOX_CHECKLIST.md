@@ -78,7 +78,7 @@ Do each of these on a ticket made for the purpose.
 | Jira: a status two transitions lead to | Refused until `JIRA_TRANSITIONS` names one |
 | Jira: a transition that needs a field | Refused at the preview, naming the field |
 | Change the ticket in the site between the preview and the commit | Refused: the ticket changed. Zendesk also refuses one changed during the write |
-| Commit the same change twice | The second is refused; one note is on the ticket |
+| Commit the same change twice, with the same token | The second gets the first answer again, with `"repeat": true`; one note is on the ticket, and the audit log says `repeated` |
 | Zendesk: set `hold` where the account has not turned it on, `solved` on a ticket with no assignee, and anything on a closed ticket | Each is refused by Zendesk, and the answer says the ticketing system refused it. Nothing is written |
 | Jira: a note on an issue that is not a service desk request | Refused; nothing is written |
 | More than 30 changes to one Zendesk ticket in ten minutes | `try again in N seconds` |

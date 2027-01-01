@@ -572,34 +572,45 @@ func (a *App) stateSchema() string {
 	return "public"
 }
 
-// operator is the account the command runs as, found as Python's getpass finds it.
+// operator is the account the command runs as, found as Python's getpass finds it. In the
+// container image everybody has the same account, so there it is the name they give.
 func (a *App) operator() (string, error) {
 	for _, name := range []string{"LOGNAME", "USER", "LNAME", "USERNAME"} {
 		if value := a.Getenv(name); value != "" {
 			if !utf8.ValidString(value) {
 				return "", problem("the account name in %s is not UTF-8, so what it does could not be logged", name)
 			}
-			return named(value)
+			if domain.Strip(value) != value {
+				return "", problem("the account name in %s is blank, or has spaces around it, so it could pass for another", name)
+			}
+			if value == imageAccount && a.inImage() {
+				return "", errNoName
+			}
+			return value, nil
 		}
+	}
+	if a.inImage() {
+		return "", errNoName
 	}
 	current, err := user.Current()
 	if err != nil {
 		return "", problem("cannot tell which account this is, and what it does must be logged under its name: %v", err)
 	}
-	return named(current.Username)
+	return current.Username, nil
 }
 
-// imageAccount is the one account in the container image. Whoever works in a container has
-// it, so it says nothing of who approved a change, and two people would count as one.
-const imageAccount = "nonroot"
+// The Dockerfile sets imageVariable. imageAccount is the account the image has, and a
+// container can be started with another: none of them says who approved a change, and two
+// people would count as one.
+const (
+	imageVariable = "TICKET_MCP_IN_IMAGE"
+	imageAccount  = "nonroot"
+)
 
-func named(operator string) (string, error) {
-	if operator == imageAccount {
-		return "", problem("this would be logged as done by %s, the container's own account, and not by you: "+
-			"give your name to the container, as in docker run -e LOGNAME=\"$(id -un)\" ...", imageAccount)
-	}
-	return operator, nil
-}
+func (a *App) inImage() bool { return a.Getenv(imageVariable) != "" }
+
+var errNoName = problem("this would be logged as done by the container's own account, and not by you: " +
+	"give your name to the container, as in docker run -e LOGNAME=\"$(id -un)\" ...")
 
 func (a *App) enabledTools() ([]string, error) {
 	raw := domain.Strip(a.Getenv("TICKET_MCP_TOOLS"))
@@ -969,6 +980,12 @@ func (a *App) open(w *wiring) (closeAll func(), err error) {
 	}
 	if w.check != nil {
 		if err := w.check(); err != nil {
+			closeAll()
+			return nil, err
+		}
+	}
+	if w.config.Tracker == nil { // a tracker's proposals are kept for longer
+		if err := service.Forget(state, a.Clock()); err != nil {
 			closeAll()
 			return nil, err
 		}

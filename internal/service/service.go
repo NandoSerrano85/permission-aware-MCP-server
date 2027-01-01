@@ -25,6 +25,12 @@ import (
 	"github.com/NandoSerrano85/permission-aware-MCP-server/internal/telemetry"
 )
 
+// Forget deletes the ticket changes whose time to be committed is long past. It is done at
+// each preview, and when a server starts.
+func Forget(state ports.StateStore, now float64) error {
+	return state.PurgePending(now - pendingRetention)
+}
+
 const (
 	// A pending change holds the text of its work note. It is kept this long after it
 	// expires, so a late commit is told "expired" and not "unknown", and then deleted.
@@ -607,7 +613,7 @@ func (s *Service) PreviewChange(number string, workNote, state *string) (domain.
 		Risk:            risk,
 		ApprovalsNeeded: needed,
 	}
-	if err := s.State.PurgePending(now - pendingRetention); err != nil {
+	if err := Forget(s.State, now); err != nil {
 		return nil, err
 	}
 	if err := s.State.PurgeReviews(now - domain.ReviewRetention); err != nil {

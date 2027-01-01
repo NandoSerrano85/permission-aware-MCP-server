@@ -312,6 +312,10 @@ func ParsePolicy(data []byte) (*ScopePolicy, error) {
 	if err != nil {
 		return nil, ScopeError(err.Error())
 	}
+	// A misspelled name would otherwise turn off what was written under it.
+	if other := unknownKeys(raw, "users", "limits", "approvals"); len(other) > 0 {
+		return nil, scopeError("unknown sections: %s (there are users, limits and approvals)", ReprList(other))
+	}
 	policy := &ScopePolicy{Users: map[string]UserScope{}}
 	users := map[string]any{}
 	if value, present := raw["users"]; present {
@@ -348,8 +352,24 @@ func ParsePolicy(data []byte) (*ScopePolicy, error) {
 	return policy, nil
 }
 
+// unknownKeys are the keys of a table that are not among those it may have, sorted.
+func unknownKeys(table map[string]any, known ...string) []string {
+	var unknown []string
+	for key := range table {
+		if !slices.Contains(known, key) {
+			unknown = append(unknown, key)
+		}
+	}
+	slices.Sort(unknown)
+	return unknown
+}
+
 func parseUser(name string, section map[string]any, others map[string]UserScope) (UserScope, error) {
 	var scope UserScope
+	if other := unknownKeys(section, "tools", "assignment_groups", "may_set_states", "may_add_work_notes", "subject",
+		"servicenow_user", "may_approve", "slack_user", "service", "push_approvals", "push_login_hint"); len(other) > 0 {
+		return scope, scopeError("users.%s has unknown keys: %s", name, ReprList(other))
+	}
 	for _, list := range []struct {
 		key string
 		to  *[]string
@@ -503,14 +523,7 @@ func parseRisk(raw map[string]any) (RiskRules, error) {
 	for _, list := range lists {
 		known = append(known, list.key)
 	}
-	var unknown []string
-	for key := range section {
-		if !slices.Contains(known, key) {
-			unknown = append(unknown, key)
-		}
-	}
-	if len(unknown) > 0 {
-		slices.Sort(unknown)
+	if unknown := unknownKeys(section, known...); len(unknown) > 0 {
 		return rules, scopeError("approvals has unknown keys: %s", ReprList(unknown))
 	}
 	for _, list := range lists {

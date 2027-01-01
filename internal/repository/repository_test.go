@@ -5,8 +5,13 @@ package repository
 import (
 	"encoding/json"
 	"fmt"
+	"go/ast"
+	"go/parser"
+	"go/token"
+	"net/url"
 	"os"
 	"os/exec"
+	"path"
 	"path/filepath"
 	"regexp"
 	"slices"
@@ -40,14 +45,48 @@ func tracked(t *testing.T) []string {
 	return strings.Split(strings.TrimSuffix(string(out), "\x00"), "\x00")
 }
 
-var testFunction = regexp.MustCompile(`(?m)^func ((?:Test|Fuzz)\w+)\(\w+ \*testing\.[TF]\)`)
-
-func testsIn(text string) []string {
+// testsIn is every test a file declares, but for one that does nothing or begins by skipping
+// itself. One in a comment is not declared.
+func testsIn(t *testing.T, text string) []string {
+	t.Helper()
+	file, err := parser.ParseFile(token.NewFileSet(), "", text, parser.SkipObjectResolution)
+	if err != nil {
+		t.Fatal(err)
+	}
 	var names []string
-	for _, match := range testFunction.FindAllStringSubmatch(text, -1) {
-		names = append(names, match[1])
+	for _, declaration := range file.Decls {
+		function, ok := declaration.(*ast.FuncDecl)
+		if !ok || function.Recv != nil || !regexp.MustCompile(`^(Test|Fuzz)[A-Z]`).MatchString(function.Name.Name) ||
+			len(function.Body.List) == 0 {
+			continue
+		}
+		if first, ok := function.Body.List[0].(*ast.ExprStmt); ok {
+			if call, ok := first.X.(*ast.CallExpr); ok {
+				if of, ok := call.Fun.(*ast.SelectorExpr); ok && strings.HasPrefix(of.Sel.Name, "Skip") {
+					continue
+				}
+			}
+		}
+		names = append(names, function.Name.Name)
 	}
 	return names
+}
+
+func TestATestThatProvesNothingIsNotEvidence(t *testing.T) {
+	names := testsIn(t, `package x
+func TestReal(t *testing.T) { t.Helper(); t.Error() }
+func TestSkipped(t *testing.T) { t.Skip("later"); t.Error() }
+func TestEmpty(t *testing.T) {}
+// func TestInAComment(t *testing.T) { t.Error() }
+/*
+func TestInABlock(t *testing.T) { t.Error() }
+*/
+func (x X) TestMethod(t *testing.T) { t.Error() }
+func FuzzReal(f *testing.F) { f.Add("") }
+func helper() {}`)
+	if !slices.Equal(names, []string{"TestReal", "FuzzReal"}) {
+		t.Error(names)
+	}
 }
 
 type control struct {
@@ -95,8 +134,10 @@ func TestEveryControlIsCompleteAndNumberedOnce(t *testing.T) {
 	}
 }
 
-func TestEveryPieceOfEvidenceExists(t *testing.T) {
-	cases := map[string]bool{}
+// cases are the ids of the eval cases.
+func cases(t *testing.T) map[string]bool {
+	t.Helper()
+	found := map[string]bool{}
 	for line := range strings.Lines(read(t, "evals/golden.jsonl")) {
 		if strings.TrimSpace(line) == "" {
 			continue
@@ -105,8 +146,13 @@ func TestEveryPieceOfEvidenceExists(t *testing.T) {
 		if err := json.Unmarshal([]byte(line), &one); err != nil {
 			t.Fatal(err)
 		}
-		cases[one.ID] = true
+		found[one.ID] = true
 	}
+	return found
+}
+
+func TestEveryPieceOfEvidenceExists(t *testing.T) {
+	cases := cases(t)
 	used := map[string]bool{}
 	for _, row := range controls(t) {
 		for _, item := range row.Evidence {
@@ -119,7 +165,7 @@ func TestEveryPieceOfEvidenceExists(t *testing.T) {
 				continue
 			}
 			path, name, _ := strings.Cut(item, "::")
-			if !strings.HasSuffix(path, "_test.go") || !slices.Contains(testsIn(read(t, path)), name) {
+			if !strings.HasSuffix(path, "_test.go") || !slices.Contains(testsIn(t, read(t, path)), name) {
 				t.Errorf("%s: no test %s", row.ID, item)
 			}
 		}
@@ -131,9 +177,69 @@ func TestEveryPieceOfEvidenceExists(t *testing.T) {
 	}
 }
 
+// TestEveryPieceOfEvidencePassed reads what "go test -json ./..." printed, where
+// TICKET_MCP_TEST_RESULTS names it, as CI does. A test that was skipped there, for want of a
+// database for example, proved nothing.
+func TestEveryPieceOfEvidencePassed(t *testing.T) {
+	path := os.Getenv("TICKET_MCP_TEST_RESULTS")
+	if path == "" {
+		t.Skip("TICKET_MCP_TEST_RESULTS is not set")
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	passed := map[string]bool{}
+	for line := range strings.Lines(string(data)) {
+		var event struct{ Action, Package, Test string }
+		if json.Unmarshal([]byte(line), &event) == nil && event.Action == "pass" {
+			passed[event.Package+"::"+event.Test] = true
+		}
+	}
+	for _, row := range controls(t) {
+		for _, item := range row.Evidence {
+			if path, name, is := strings.Cut(item, "::"); is &&
+				!passed["github.com/NandoSerrano85/permission-aware-MCP-server/"+filepath.ToSlash(filepath.Dir(path))+"::"+name] {
+				t.Errorf("%s: %s did not pass", row.ID, item)
+			}
+		}
+	}
+}
+
+// The shapes of the keys this project could come to hold, and of the sites it could name.
+var (
+	aKey = regexp.MustCompile(`sk-ant-[A-Za-z0-9_-]{8,}|sk-(?:proj-)?[A-Za-z0-9]{32,}|gh[pousr]_[A-Za-z0-9]{20,}|` +
+		`github_pat_[A-Za-z0-9_]{20,}|AKIA[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{35}|xox[abeoprs]-[0-9A-Za-z-]{10,}|` +
+		`xapp-[0-9]-[0-9A-Za-z-]{10,}|ATATT[0-9A-Za-z_=-]{20,}|eyJ[\w-]{10,}\.eyJ[\w-]{10,}\.[\w-]{10,}|` +
+		`-----BEGIN [A-Z ]*PRIVATE KEY-----\s+[A-Za-z0-9+/=]{40,}`)
+	aSite = regexp.MustCompile(`(?i)\b[a-z0-9][a-z0-9-]*\.(?:service-now\.com|atlassian\.net|zendesk\.com)\b`)
+
+	// The made-up sites, and what is left of one that a test spells with an escape in it.
+	madeUp = map[string]bool{"example": true, "dev00000": true, "other": true,
+		"ple": true, "nple": true, "u0435xample": true, "2f": true, "00": true, "x00": true, "u0000": true}
+	// The made-up Slack tokens say that they are.
+	madeUpKey = regexp.MustCompile(`^xoxb-(test-token|secret-value)`)
+)
+
+func TestASecretAndASiteAreRecognised(t *testing.T) {
+	a := func(n int) string { return strings.Repeat("a", n) }
+	for _, key := range []string{"sk-ant-" + a(20), "sk-proj-" + a(40), "ghp_" + a(36), "gho_" + a(36), "github_pat_" + a(60),
+		"AKIA" + strings.Repeat("A", 16), "AIza" + a(35), "xoxb-" + a(30), "xapp-1-" + a(30), "ATATT" + a(60),
+		"eyJ" + a(20) + ".eyJ" + a(20) + "." + a(30), "-----BEGIN " + "PRIVATE KEY-----\n" + a(64)} {
+		if aKey.FindString("x = '"+key+"'") == "" {
+			t.Errorf("%.12s... is not taken for a key", key)
+		}
+	}
+	for _, site := range []string{"dev12345", "Acme", "acme-sandbox"} {
+		for _, of := range []string{".service-now.com", ".atlassian.net", ".zendesk.com"} {
+			if aSite.FindString("https://"+site+of+"/x") == "" {
+				t.Errorf("%s%s is not taken for a site", site, of)
+			}
+		}
+	}
+}
+
 func TestNoSecretAndNoInstanceAddressIsTracked(t *testing.T) {
-	key := regexp.MustCompile(`sk-ant-[A-Za-z0-9_-]{8,}|ghp_[A-Za-z0-9]{20,}|AKIA[0-9A-Z]{16}`)
-	instance := regexp.MustCompile(`\bdev\d{4,}\.service-now\.com`)
 	files := tracked(t)
 	if len(files) < 100 {
 		t.Fatalf("%d files", len(files))
@@ -143,12 +249,14 @@ func TestNoSecretAndNoInstanceAddressIsTracked(t *testing.T) {
 		if err != nil {
 			continue // deleted here and not yet in git, or a link
 		}
-		if found := key.Find(data); found != nil {
-			t.Errorf("%s holds what looks like a key, %d characters long", path, len(found))
+		for _, found := range aKey.FindAll(data, -1) {
+			if !madeUpKey.Match(found) {
+				t.Errorf("%s holds what looks like a key, %d characters long", path, len(found))
+			}
 		}
-		for _, found := range instance.FindAll(data, -1) {
-			if string(found) != "dev00000.service-now.com" {
-				t.Errorf("%s names what looks like a real instance", path)
+		for _, found := range aSite.FindAll(data, -1) {
+			if name, _, _ := strings.Cut(string(found), "."); !madeUp[strings.ToLower(name)] {
+				t.Errorf("%s names what looks like a real site", path)
 			}
 		}
 		if name := filepath.Base(path); name == ".env" || strings.HasPrefix(path, "state/") || strings.HasSuffix(name, ".sqlite") {
@@ -162,8 +270,9 @@ func TestNoSecretAndNoInstanceAddressIsTracked(t *testing.T) {
 		}
 	}
 	for line := range strings.Lines(read(t, ".env.example")) {
-		if line = strings.TrimSpace(line); strings.HasPrefix(line, "SERVICENOW_") && !strings.HasSuffix(line, "=") {
-			t.Error("the example file carries a value")
+		line = strings.TrimSpace(strings.TrimLeft(line, "# "))
+		if regexp.MustCompile(`^(SERVICENOW|JIRA|ZENDESK)_[A-Z_]+=`).MatchString(line) && !strings.HasSuffix(line, "=") {
+			t.Errorf("the example file carries a value for %s", strings.SplitN(line, "=", 2)[0])
 		}
 	}
 }
@@ -180,10 +289,15 @@ func documents(t *testing.T) []string {
 }
 
 var (
-	fenced  = regexp.MustCompile("(?ms)^ *```.*?^ *```")
-	link    = regexp.MustCompile(`\]\(([^)\s]+)\)`)
-	heading = regexp.MustCompile(`(?m)^#+ +(.+?) *$`)
-	dropped = regexp.MustCompile(`[^\p{L}\p{N} _-]`)
+	fenced = regexp.MustCompile("(?ms)^ *```.*?^ *```")
+	// Each way to write a link: [x](y), [x](<y>), [x](y "title"), [x]: y, <a href="y">, <img src="y">.
+	link = regexp.MustCompile(`\]\((?:<([^>]+)>|([^)\s]+))(?:\s+["'(][^)]*)?\)|(?m:^ {0,3}\[[^\]]+\]:\s*<?([^>\s]+))|(?i:<(?:a|img)\b[^>]*?\b(?:href|src)=["']([^"']+))`)
+	// A link of the other kind, [x][y], needs a line that says where y is.
+	// Two numbers, as in [1][2], are two sources.
+	reference = regexp.MustCompile(`\[[^\]]*[^\]\d][^\]]*\]\[([^\]]+)\]`)
+	code      = regexp.MustCompile("`[^`\n]*`")
+	heading   = regexp.MustCompile(`(?m)^#+ +(.+?) *$`)
+	dropped   = regexp.MustCompile(`[^\p{L}\p{N} _-]`)
 )
 
 // anchors are the names GitHub gives a document's headings.
@@ -199,42 +313,110 @@ func anchors(text string) map[string]bool {
 	return found
 }
 
+// here is this repository's own address for a file of its main branch.
+var here = regexp.MustCompile(`^https://github\.com/NandoSerrano85/permission-aware-MCP-server/(?:blob|tree|raw)/main/`)
+
+// broken says what is wrong with each link of a document. Files are as git has them: one that
+// is only on this machine, or is there in another letter case, is not there for others.
+func broken(document, text string, files []string, other func(path string) string) []string {
+	text = fenced.ReplaceAllString(text, "")
+	there := map[string]bool{".": true}
+	for _, file := range files {
+		for at := file; at != "." && !there[at]; at = path.Dir(at) {
+			there[at] = true
+		}
+	}
+	var wrong []string
+	for _, match := range link.FindAllStringSubmatch(text, -1) {
+		to, of := strings.Join(match[1:], ""), path.Dir(document)
+		if own := here.FindString(to); own != "" {
+			to, of = to[len(own):], "."
+		} else if strings.Contains(to, ":") { // another site's
+			continue
+		}
+		name, anchor, _ := strings.Cut(to, "#")
+		target := document
+		if name != "" {
+			if spelled, err := url.PathUnescape(name); err == nil {
+				name = spelled
+			}
+			target = path.Join(of, name)
+		}
+		if !there[target] {
+			wrong = append(wrong, to+" is not there")
+		} else if anchor != "" && target == document && !anchors(text)[anchor] ||
+			anchor != "" && target != document && !anchors(other(target))[anchor] {
+			wrong = append(wrong, to+" has no such heading")
+		}
+	}
+	for _, match := range reference.FindAllStringSubmatch(code.ReplaceAllString(text, ""), -1) {
+		if !strings.Contains(strings.ToLower(text), "\n["+strings.ToLower(match[1])+"]:") {
+			wrong = append(wrong, match[0]+" is explained nowhere")
+		}
+	}
+	return wrong
+}
+
 func TestEveryLinkInTheDocumentsLeadsSomewhere(t *testing.T) {
+	files := tracked(t)
 	for _, document := range documents(t) {
-		text := read(t, document)
-		for _, match := range link.FindAllStringSubmatch(fenced.ReplaceAllString(text, ""), -1) {
-			if strings.Contains(match[1], ":") { // another site's
-				continue
-			}
-			path, anchor, _ := strings.Cut(match[1], "#")
-			target := document
-			if path != "" {
-				target = filepath.ToSlash(filepath.Join(filepath.Dir(document), path))
-			}
-			if _, err := os.Stat(filepath.Join(root, target)); err != nil {
-				t.Errorf("%s links to %s, which is not there", document, match[1])
-			} else if anchor != "" && !anchors(read(t, target))[anchor] {
-				t.Errorf("%s links to %s, which has no such heading", document, match[1])
-			}
+		for _, wrong := range broken(document, read(t, document), files, func(path string) string { return read(t, path) }) {
+			t.Errorf("%s: %s", document, wrong)
 		}
 	}
 }
 
-// A test that the README names proves something to whoever reads it, so it must exist.
-func TestEveryTestTheReadmeNamesExists(t *testing.T) {
+func TestABrokenLinkIsFoundHoweverItIsWritten(t *testing.T) {
+	files := []string{"README.md", "docs/A.md", "docs/a b.md"}
+	check := func(line string) []string {
+		return broken("docs/X.md", "# Top\n\n"+line+"\n", append(files, "docs/X.md"), func(string) string { return "# There\n" })
+	}
+	main := "https://github.com/NandoSerrano85/permission-aware-MCP-server/blob/main/"
+	for _, line := range []string{"[x](A.md)", `[x](A.md "title")`, "[x](<a b.md>)", "[x](a%20b.md)", "[x][y]\n\n[y]: A.md", `<a href="A.md">`, `<img alt="p" src="../README.md">`,
+		"[x](" + main + "docs/A.md#there)", "[x](#top)", "[x](../docs)", "[x](https://other.example/docs/NO.md)", "`a[b][c]`"} {
+		if wrong := check(line); wrong != nil {
+			t.Errorf("%s: %v", line, wrong)
+		}
+	}
+	for _, line := range []string{"[x](NO.md)", `[x](NO.md "title")`, "[x](<n o.md>)", "[x][y]", "[x][y]\n\n[y]: NO.md", `<a href="NO.md">`, `<img alt="p" src="NO.png">`,
+		"[x](" + main + "docs/NO.md)", "[x](#no)", "[x](A.md#no)", "[x](a.md)", "[x](../../README.md)"} {
+		if wrong := check(line); len(wrong) != 1 {
+			t.Errorf("%s: %v", line, wrong)
+		}
+	}
+}
+
+// A test, a case or a control that a document names proves something to whoever reads it, so
+// it must exist.
+func TestEveryTestCaseAndControlTheDocumentsNameExists(t *testing.T) {
 	known := map[string]bool{}
-	for _, path := range tracked(t) {
-		if strings.HasSuffix(path, "_test.go") {
-			for _, name := range testsIn(read(t, path)) {
+	for id := range cases(t) {
+		known[id] = true
+	}
+	for _, row := range controls(t) {
+		known[row.ID] = true
+	}
+	for _, elsewhere := range []string{
+		"C28", // for rules in Cedar, gone: see the top of controls.toml
+		// The Zentik tracker's own tests, in its repository.
+		"TestNamingAnIssueInAPullRequestTakesNothingFromItsAgent", "TestChangesRequestedReturnsTheIssueToAPersonOrTheQueue",
+		"TestAnApproverDecidesOnlyWhereTheyCanLook", "TestAHiddenProjectAnswersLikeOneThatIsNotThere",
+		"TestThroughTheMCPServerInjectedTextAtWorstMakesAProposalAPersonSees",
+	} {
+		known[elsewhere] = true
+	}
+	for _, file := range tracked(t) {
+		if strings.HasSuffix(file, "_test.go") {
+			for _, name := range testsIn(t, read(t, file)) {
 				known[name] = true
 			}
 		}
 	}
-	for _, document := range []string{"README.md", "docs/REFERENCE.md"} {
-		names := regexp.MustCompile("`((?:Test|Fuzz)[A-Z]\\w+)`").FindAllStringSubmatch(read(t, document), -1)
-		for _, match := range names {
-			if !known[match[1]] {
-				t.Errorf("%s names %s, which is not a test", document, match[1])
+	named := regexp.MustCompile("`((?:Test|Fuzz)[A-Z]\\w+|(?:read|tools|write|inject|audit|limits|switch|page)-\\d+)`|\\b(C\\d\\d)\\b")
+	for _, document := range []string{"README.md", "SECURITY.md", "docs/REFERENCE.md", "docs/THREAT_MODEL.md", "docs/SCALING.md", "evals/README.md"} {
+		for _, match := range named.FindAllStringSubmatch(read(t, document), -1) {
+			if name := match[1] + match[2]; !known[name] {
+				t.Errorf("%s names %s, which does not exist", document, name)
 			}
 		}
 	}

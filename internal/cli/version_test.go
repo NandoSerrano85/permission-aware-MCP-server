@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"os"
 	"regexp"
 	"runtime/debug"
 	"strings"
@@ -43,11 +44,34 @@ func TestTheProgramSaysWhichVersionItIs(t *testing.T) {
 // nothing of who gave them, and the person who asked could give one.
 func TestTheContainersOwnAccountIsNoOperator(t *testing.T) {
 	_, env := stateFile(t)
-	env["LOGNAME"] = "nonroot"
-	for _, command := range [][]string{{"approve", "chg_x", "--yes"}, {"mode", "paused"}, {"auto-approve", "on"}} {
-		if code, out, said := oversightApp(t, env, command...); code != exitError || !strings.Contains(said, "-e LOGNAME=") || out != "" {
-			t.Errorf("%v: %d, %s%s", command, code, out, said)
+	for _, c := range []struct{ name, image, says string }{
+		{"nonroot", "1", "-e LOGNAME="},
+		{"", "1", "-e LOGNAME="}, // whatever account the container was started with
+		{" ", "", "is blank, or has spaces around it"},
+		{"olive ", "1", "is blank, or has spaces around it"},
+	} {
+		env["LOGNAME"], env[imageVariable] = c.name, c.image
+		for _, command := range [][]string{{"approve", "chg_x", "--yes"}, {"mode", "paused"}, {"auto-approve", "on"}} {
+			if code, out, said := oversightApp(t, env, command...); code != exitError || !strings.Contains(said, c.says) || out != "" {
+				t.Errorf("%+v, %v: %d, %s%s", c, command, code, out, said)
+			}
 		}
+	}
+	// Outside the image, somebody's account can have that name.
+	env["LOGNAME"], env[imageVariable] = "nonroot", ""
+	if code, _, said := oversightApp(t, env, "mode", "paused"); code != exitOK {
+		t.Error(code, said)
+	}
+}
+
+// The Dockerfile and the program agree on how a container is known.
+func TestTheImageSaysThatItIsOne(t *testing.T) {
+	dockerfile, err := os.ReadFile("../../Dockerfile")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(dockerfile), "ENV "+imageVariable+"=1\n") {
+		t.Errorf("the image does not set %s", imageVariable)
 	}
 }
 

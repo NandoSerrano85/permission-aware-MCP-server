@@ -12,7 +12,17 @@ change what tools return.
   Python server; the same page says what to use instead.
 - Every control in `docs/controls.toml` rests on tests of the Go server and on eval cases.
 - `make live-check` runs `ticket-mcp live-check`, a command that comes with every release. It
-  also checks with `SERVICENOW_AUTH=per-user`, as the user `TICKET_MCP_USER` names.
+  also checks with `SERVICENOW_AUTH=per-user`, as the user `TICKET_MCP_USER` names. It says
+  what it did not check, and exits with 2, where the script exited with 1, if it stops after
+  it has begun.
+- A scope file with a section, or a key under a user, that the server does not know stops it at
+  startup. It was ignored, so that a misspelled `[approvals]` was no rule at all.
+- The text of a change is deleted when a server starts too, not only at the next preview, and
+  SQLite writes over it in the file.
+- `make eval` runs the eval cases on the Go server. `make check` no longer shows an old test
+  result, and with a PostgreSQL to test against it fails if a test that a control in
+  `docs/controls.toml` rests on was skipped.
+- `serve --http` no longer warns at startup that the Python server has more parts.
 
 ### Security
 
@@ -47,12 +57,15 @@ change what tools return.
 - Releases are of the Go server: archives for macOS, Linux and Windows on Intel and ARM, a
   desktop bundle for macOS and for Windows, checksums, an SBOM for each program, and a
   container image on ghcr.io for Intel and ARM, all with build provenance. `make release`
-  builds them without publishing anything. CI does so for every pull request, builds them a
-  second time on another system to check that the files are the same, and uses them on Linux,
-  macOS and Windows, on both kinds of processor. Nothing is published to PyPI.
+  builds them from what is committed, without publishing anything. CI does so for every pull
+  request on Linux, macOS and Windows, checks that the files are the same, and uses them on
+  each, on both kinds of processor. Nothing is published to PyPI.
 - Go server: `ticket-mcp version` says which version it is and which commit it was made from.
-- Go server: `approve`, `mode` and `auto-approve` are refused for an operator named
-  `nonroot`, the one account in the container image, which says nothing of who they are.
+- Go server: in the container image, where everybody has one account, `approve`, `mode` and
+  `auto-approve` are refused for an operator who gives no name with `LOGNAME`. Everywhere, a
+  name that is blank or has spaces around it is refused.
+- Building the server needs Go 1.27.5, which the `go` command fetches by itself. Older ones
+  have known flaws in their standard library.
 - Go server: it can open its state file on Windows.
 - Go server: on Windows a signing key for checkpoints is neither made nor used, since the
   server cannot tell there who else can read it.

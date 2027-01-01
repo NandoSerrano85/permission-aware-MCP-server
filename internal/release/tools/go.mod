@@ -3,9 +3,7 @@
 // go.sum pins them and Dependabot sees them.
 module github.com/NandoSerrano85/permission-aware-MCP-server/internal/release/tools
 
-go 1.27.3
-
-toolchain go1.27.5
+go 1.27.5
 
 tool github.com/CycloneDX/cyclonedx-gomod/cmd/cyclonedx-gomod
 
