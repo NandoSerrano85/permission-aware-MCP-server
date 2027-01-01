@@ -1,6 +1,6 @@
 package jira_test
 
-// What the cases of evals/vectors.json cannot hold: where credentials go, what is shown
+// What the cases of recorded/vectors.json cannot hold: where credentials go, what is shown
 // when something fails, and what is refused before it reaches a path.
 
 import (
@@ -274,5 +274,14 @@ func TestTheNoteIsWrittenBeforeTheStateAndAnImpossibleStateWritesNothing(t *test
 	refused(t, err, "this ticket has no transition to 'Cancelled' now")
 	if sent := system.Sent(); len(sent) != 4 || sent[3].Method != http.MethodGet {
 		t.Fatalf("%d requests", len(sent))
+	}
+}
+
+func TestAPageTokenThatIsNotOneIsNotSentBack(t *testing.T) {
+	system := &standin.System{Answers: []standin.Answer{standin.OK(`{"issues":[` + issue + `],"nextPageToken":true}`)}}
+	_, err := backend(t, system, jira.Options{}).SearchTickets(context.Background(), "x", 5, []string{"ITS"}, 0)
+	refused(t, err, "ticketing system returned an unexpected response")
+	if sent := system.Sent(); len(sent) != 1 {
+		t.Errorf("%d requests", len(sent))
 	}
 }

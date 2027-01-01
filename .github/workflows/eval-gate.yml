@@ -31,8 +31,8 @@ jobs:
         with:
           python-version: "3.13"
           cache: pip
-          cache-dependency-path: pyproject.toml
-      - run: pip install -e .
+          cache-dependency-path: requirements.txt
+      - run: pip install -r requirements.txt
 
       - name: Run the eval and apply the gate
         id: gate
@@ -53,15 +53,6 @@ jobs:
       - name: Enforce the gate
         run: exit "${{ steps.gate.outputs.exit_code }}"
 
-      # The same cases again on the Python server, as long as it is here. See
-      # evals/process.py for what a server in any language has to offer.
-      - name: Run the cases against the Python server
-        run: |
-          python -m evals run --server "python -m evals.testserver" \
-            --out results/eval/process.jsonl --summary results/eval/process.md
-          cat results/eval/process.md >>"$GITHUB_STEP_SUMMARY"
-          python -m evals gate --candidate results/eval/process.jsonl
-
   quality:
     runs-on: ubuntu-latest
     timeout-minutes: 15 # a server that hangs takes a minute over each call
@@ -74,8 +65,8 @@ jobs:
         with:
           python-version: "3.13"
           cache: pip
-          cache-dependency-path: pyproject.toml
-      - run: pip install -e .
+          cache-dependency-path: requirements.txt
+      - run: pip install -r requirements.txt
       - name: Quality benchmark and agent eval, on the Go server
         run: |
           set +e

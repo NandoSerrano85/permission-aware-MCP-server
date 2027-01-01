@@ -111,8 +111,7 @@ func TestAServerThatCannotServeSaysSo(t *testing.T) {
 	}
 }
 
-// The approval page is on when a client is named for it, and its settings are the two the
-// Python server reads. tests/test_go_approval_page.py starts both servers with them.
+// The approval page is on when a client is named for it, and its settings are two.
 func TestThePagesSettingsAreTheOnesRead(t *testing.T) {
 	env := map[string]string{
 		"TICKET_MCP_PUBLIC_URL": "https://mcp.example.test/mcp", "TICKET_MCP_ISSUER": "https://idp.example.test",
@@ -139,5 +138,32 @@ func TestThePagesSettingsAreTheOnesRead(t *testing.T) {
 	var refused cliError
 	if !errors.As(err, &refused) || !strings.Contains(err.Error(), "approval page origin 'http://tokens.example.test' must be https") {
 		t.Fatalf("%v", err)
+	}
+}
+
+// Somebody who names every IPv4 address may have firewall rules for those alone.
+func TestItListensOnTheKindOfAddressThatWasNamed(t *testing.T) {
+	for _, c := range []struct{ named, here, other string }{
+		{"0.0.0.0:0", "127.0.0.1", "::1"}, {"127.0.0.1:0", "127.0.0.1", "::1"},
+		{"[::]:0", "::1", "127.0.0.1"}, {"[::1]:0", "::1", "127.0.0.1"},
+	} {
+		listener, err := listen(c.named)
+		if err != nil && strings.HasPrefix(c.named, "[") {
+			t.Logf("no IPv6 here: %v", err)
+			continue
+		} else if err != nil {
+			t.Fatal(err)
+		}
+		_, port, _ := net.SplitHostPort(listener.Addr().String())
+		for host, answers := range map[string]bool{c.here: true, c.other: false} {
+			connection, err := net.DialTimeout("tcp", net.JoinHostPort(host, port), 5*time.Second)
+			if err == nil {
+				_ = connection.Close()
+			}
+			if (err == nil) != answers {
+				t.Errorf("%s: %s answers: %v (%v)", c.named, host, err == nil, err)
+			}
+		}
+		_ = listener.Close()
 	}
 }

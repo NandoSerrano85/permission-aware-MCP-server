@@ -1,19 +1,18 @@
-"""The system under test as a separate program, so that it may be in any language.
+"""The system under test: the server as a separate program, which may be in any language.
 
 The server is run over stdio, one process per user, all sharing one state file, and the
 operator steps are its own commands. It is given a command, such as
-``python -m evals.testserver``, that must offer:
+``build/ticket-mcp-testserver``, that must offer:
 
 - ``serve``: the MCP server on stdio, over the sample tickets;
 - ``approve <change id> [--yes]`` and ``mode <mode>``: the operator commands;
-- what ``testserver.py`` adds to a release build: a clock read from
+- what ``internal/testserver`` adds to a release build: a clock read from
   ``TICKET_MCP_TEST_CLOCK_FILE``, a start for a user the scope file does not list, and for
   the benchmark and the agent eval the sample ticketing system's variables, given below;
 - the SQLite state layout and schema version that ``audit.py`` knows: the runner reads the
   audit log from the file, read only, and checks the chain itself.
 
-Of the sample ticketing system a test build reads three variables, each optional. Only the
-Go one does, so the benchmark and the agent eval can measure that server alone:
+Of the sample ticketing system a test build reads three variables, each optional:
 
 - ``TICKET_MCP_TEST_TICKETS_FILE``: its tickets and articles, in the form of
   ``samples/tickets.json``;
@@ -47,7 +46,6 @@ from mcp.client.stdio import get_default_environment, stdio_client
 from evals.audit import SCHEMA_VERSION, Entry, Head
 from evals.cases import CaseError
 
-ROOT = Path(__file__).resolve().parent.parent
 OPERATOR = "operator"
 SECONDS = 60
 # The line `approve` prints the token on, indented, after saying how long it lasts.
@@ -92,11 +90,8 @@ class ProcessSystem:
         self._started = 0
         self._now = start_time
         self._write_clock()
-        # Absolute, because the server is started in another folder.
-        inherited = os.environ.get("PYTHONPATH", "").split(os.pathsep)
-        path = os.pathsep.join([*(os.path.abspath(p) for p in inherited if p), str(ROOT)])
         self._env = {
-            "PYTHONPATH": path,  # only the Python test server reads it
+            # Absolute, because the server is started in another folder.
             "TICKET_MCP_SCOPES": str(scopes.resolve()),
             "TICKET_MCP_STATE": str(self._state),
             "TICKET_MCP_BACKEND": "fake",
@@ -153,11 +148,8 @@ class ProcessSystem:
             lines += log.read_text(encoding="utf-8", errors="replace").strip().splitlines()[-3:]
         return " | ".join(line.strip() for line in lines)
 
-    def close(self) -> None:
-        """Nothing is held open: each use of the state file closes it."""
-
     def _operate(self, *arguments: str, answer: str = "") -> subprocess.CompletedProcess[str]:
-        # The server names the operator after the account it runs as; getpass reads these.
+        # The server names the operator after the account it runs as, read from these.
         env = {**get_default_environment(), **self._env, "LOGNAME": OPERATOR, "USER": OPERATOR}
         return subprocess.run(  # noqa: S603 - the command the person running the eval gave
             [*self._command, *arguments],

@@ -20,7 +20,7 @@ type exported struct {
 
 func recordedExport(t *testing.T) exported {
 	t.Helper()
-	data, err := os.ReadFile("../../evals/vectors.json")
+	data, err := os.ReadFile("../recorded/vectors.json")
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -1,7 +1,7 @@
 package adapters_test
 
 // Tenants: one database, several customers, and nothing of one visible to another. The
-// cases of tests/test_tenancy.py that are about the store. All data here is synthetic.
+// cases that are about the store. All data here is synthetic.
 
 import (
 	"context"

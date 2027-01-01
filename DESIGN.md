@@ -209,5 +209,5 @@ The stored change in a raised monospace block, wrapped lines hanging at the valu
 - **Don't** group content in cards or lift anything with shadows; rule it with hairlines.
 - **Don't** colour ordinary volume; grey counts, coloured failures and locked approvals.
 - **Don't** add inline styles or scripts, third-party scripts, chart libraries or CDNs; the CSP is `default-src 'none'; script-src 'self'; style-src 'self'`.
-- **Don't** load a web font. A brand typeface needs self-hosted files and `font-src 'self'` added to the CSP in `approval_page.py`.
+- **Don't** load a web font. A brand typeface needs self-hosted files and `font-src 'self'` added to the CSP in `internal/remote/page.go`.
 - **Don't** invent a logo, brand name or typeface; the owner will supply them.

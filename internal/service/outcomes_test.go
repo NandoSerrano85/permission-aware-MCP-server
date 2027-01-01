@@ -1,7 +1,6 @@
 package service_test
 
-// The ticket is read again after every write, and a repeated commit gets the first answer
-// (tests/test_write_outcomes.py).
+// The ticket is read again after every write, and a repeated commit gets the first answer.
 
 import (
 	"context"
@@ -269,7 +268,7 @@ func TestACommitThatLosesToARejectionIsToldSo(t *testing.T) {
 	}
 }
 
-// --- who asked and who approved (tests/test_identity.py) -----------------------------
+// --- who asked and who approved ------------------------------------------------------
 
 func TestTheWrittenNoteNamesWhoAskedAndWhoApproved(t *testing.T) {
 	for _, change := range []struct {

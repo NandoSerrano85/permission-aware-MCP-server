@@ -1,5 +1,5 @@
 // Package sqlite keeps pending changes and the audit log in one SQLite file, the same
-// file and schema the Python server uses, so that either can read what the other wrote.
+// file and schema of the Python server before it, whose files it carries on.
 //
 // SQLite is used because two processes write here: the server and the operator's approve
 // command. Its transactions make "append the next audit entry" and "use this approval
@@ -98,7 +98,7 @@ type State struct {
 var _ ports.StateStore = (*State)(nil)
 
 // absolute makes a path absolute without tidying it: "link/../x" must mean what it means to
-// the system, and to the Python server, or the two would keep their state in different files.
+// the system, and meant to the Python server, or an upgrade would leave the old file behind.
 func absolute(path string) (string, error) {
 	if filepath.IsAbs(path) {
 		return path, nil

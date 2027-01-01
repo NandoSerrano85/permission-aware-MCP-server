@@ -1,6 +1,6 @@
 package zendesk_test
 
-// The Zendesk adapter against a stand-in transport. The cases of evals/vectors.json are
+// The Zendesk adapter against a stand-in transport. The cases of recorded/vectors.json are
 // what the Python server's adapter sends and reads: this one must do the same. The rest are
 // what a list of requests cannot hold. None of it shows that a live account accepts these
 // requests.

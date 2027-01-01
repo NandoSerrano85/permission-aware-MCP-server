@@ -1,8 +1,7 @@
 package ciba_test
 
-// The identity provider's client, as tests/test_push_approvals.py tests the Python
-// server's. What the Python server sends and makes of each answer is replayed from
-// evals/vectors.json; what a replay cannot show has tests of its own below.
+// The identity provider's client. What the Python server sent and made of each answer is
+// replayed from recorded/vectors.json; what a replay cannot show has tests of its own below.
 
 import (
 	"bytes"
@@ -67,7 +66,7 @@ type recorded struct {
 
 func vectors(t *testing.T) recorded {
 	t.Helper()
-	data, err := os.ReadFile("../../../evals/vectors.json")
+	data, err := os.ReadFile("../../recorded/vectors.json")
 	if err != nil {
 		t.Fatal(err)
 	}

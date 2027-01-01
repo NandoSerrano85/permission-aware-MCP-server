@@ -5,6 +5,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"os/exec"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -63,6 +64,56 @@ func TestNothingForThisMachineGoesThroughAProxy(t *testing.T) {
 		by, err := Proxy(httptest.NewRequest(http.MethodPost, address, nil))
 		if err != nil || (by != nil) != proxied {
 			t.Errorf("%s goes through %v (%v)", address, by, err)
+		}
+	}
+}
+
+// A server whose traffic must go through a proxy must not go past it because the proxy is
+// named in the variable for every scheme.
+func TestTheProxyOfTheEnvironmentIsUsed(t *testing.T) {
+	const asked = "OUTBOUND_TEST_ENVIRONMENT"
+	for name, c := range map[string]struct {
+		set         []string
+		http, https string // the proxy's host, or nothing
+	}{
+		"none":                 {nil, "", ""},
+		"one for each":         {[]string{"HTTP_PROXY=http://a.test:1", "HTTPS_PROXY=http://b.test:2"}, "a.test:1", "b.test:2"},
+		"one for all":          {[]string{"ALL_PROXY=http://c.test:3"}, "c.test:3", "c.test:3"},
+		"in small letters":     {[]string{"all_proxy=http://c.test:3"}, "c.test:3", "c.test:3"},
+		"small letters first":  {[]string{"all_proxy=http://c.test:3", "ALL_PROXY=http://d.test:4"}, "c.test:3", "c.test:3"},
+		"its own before all":   {[]string{"https_proxy=http://b.test:2", "ALL_PROXY=http://c.test:3"}, "c.test:3", "b.test:2"},
+		"SOCKS":                {[]string{"ALL_PROXY=socks5h://c.test:3"}, "c.test:3", "c.test:3"},
+		"but not for this one": {[]string{"ALL_PROXY=http://c.test:3", "NO_PROXY=example.test"}, "", ""},
+	} {
+		if which := os.Getenv(asked); which == "" {
+			t.Run(name, func(t *testing.T) {
+				if runtime.GOOS == "windows" && name == "small letters first" {
+					t.Skip("Windows has one variable for both spellings")
+				}
+				again := exec.Command(os.Args[0], "-test.run=^TestTheProxyOfTheEnvironmentIsUsed$", "-test.v")
+				for _, variable := range os.Environ() {
+					if word, _, _ := strings.Cut(variable, "="); !strings.HasSuffix(strings.ToUpper(word), "_PROXY") {
+						again.Env = append(again.Env, variable)
+					}
+				}
+				again.Env = append(append(again.Env, asked+"="+name), c.set...)
+				if said, err := again.CombinedOutput(); err != nil || !strings.Contains(string(said), "checked "+name) {
+					t.Fatalf("%v\n%s", err, said)
+				}
+			})
+		} else if which == name {
+			for address, want := range map[string]string{"http://elsewhere.example.test/": c.http, "https://elsewhere.example.test/": c.https,
+				"http://LocalHost:9/": "", "https://127.0.0.1:9/": ""} {
+				got := ""
+				by, err := Proxy(httptest.NewRequest(http.MethodGet, address, nil))
+				if by != nil {
+					got = by.Host
+				}
+				if err != nil || got != want {
+					t.Errorf("%s goes through %q, not %q (%v)", address, got, want, err)
+				}
+			}
+			t.Log("checked " + name)
 		}
 	}
 }

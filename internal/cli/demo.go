@@ -102,7 +102,7 @@ func demoState(path string) (*sqlite.State, error) {
 	if seen.Value != servesDemo {
 		hint := "name a new one with --state"
 		if path == demoFile {
-			hint = "if the Python server's demo made it, delete it; or " + hint
+			hint = "if an earlier version's demo made it, delete it; or " + hint
 		}
 		return nil, problem("%s is not a file that this demo made, and it would add made-up approvals to it: %s",
 			domain.Visible(path), hint)

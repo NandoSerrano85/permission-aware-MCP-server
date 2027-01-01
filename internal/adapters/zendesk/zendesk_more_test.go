@@ -1,6 +1,6 @@
 package zendesk_test
 
-// What the cases of evals/vectors.json cannot hold: where credentials go, what is shown
+// What the cases of recorded/vectors.json cannot hold: where credentials go, what is shown
 // when something fails, and calls made at the same time.
 
 import (
@@ -412,5 +412,17 @@ func TestAnArticleKeepsNothingOfAScriptHoweverItsTagIsWritten(t *testing.T) {
 		if got := zendesk.ArticleText(body); got != text {
 			t.Errorf("%q reads %q, not %q", body, got, text)
 		}
+	}
+}
+
+func TestATokenThatLastsLongerThanANumberHoldsIsNotKept(t *testing.T) {
+	system := &standin.System{Handle: func(standin.Sent) *standin.Answer {
+		answer := standin.OK(`{"access_token":"tok-1","expires_in":1` + strings.Repeat("0", 400) + `}`)
+		return &answer
+	}}
+	_, err := withClient(t, system).GetTicket(context.Background(), "1234")
+	refused(t, err, "ticketing system returned an unexpected response")
+	if count(system.Sent(), "/oauth/tokens") != len(system.Sent()) {
+		t.Error("the token was used")
 	}
 }

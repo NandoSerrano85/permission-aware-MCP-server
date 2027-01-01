@@ -4,8 +4,8 @@ package adapters_test
 // the server's role to its grants and keeps tenants apart.
 
 import (
-	"bytes"
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"io"
@@ -26,21 +26,30 @@ import (
 	"github.com/NandoSerrano85/permission-aware-MCP-server/internal/ports"
 )
 
-func TestTheScriptsMatchThePythonServers(t *testing.T) {
-	names, err := filepath.Glob("../../src/ticketmcp/adapters/postgres/*.sql")
-	must(t, err)
-	copies, err := filepath.Glob("postgres/sql/*.sql")
-	must(t, err)
-	if len(names) == 0 || len(names) != len(copies) {
-		t.Fatalf("%d scripts, %d copies", len(names), len(copies))
+// A database that has run a script does not run it again, so an edit would make new databases
+// differ from old ones. These were all released, by the Python server too. To change the
+// schema, add a script, and here its checksum. roles.sql is left out: it says what the server's
+// role may do now, runs again with each migration, and TestTheServerRoleHasOnlyItsGrants tries it.
+func TestAMigrationIsNeverEdited(t *testing.T) {
+	released := map[string]string{
+		"001_initial.sql":         "8617166471ac5dd13792c00956d03901022b97eaebc6a6c4b7cc42ba3e2f6933",
+		"002_commit_outcome.sql":  "93e792eba70d7e1edb539c346b8e423f615809b028f90c35c960a5cefdaf219f",
+		"003_rate_limits.sql":     "505a7a5d796185894b77bbe8b0fa932f8b4457af5e3c1b51892660b6a2e173fb",
+		"004_approval_levels.sql": "61ad42f8925fab0eee95575529d39ae3cbbde4cdffdd66e200fab64408f09464",
+		"005_audit_by_time.sql":   "036dd3a5179dcf8a1b0087154f2fd040c8eaffb24681b52291055f0ffea217ac",
+		"006_reviews.sql":         "a62cb61384db60c0a6eb796a4fe06ba18e39a0a424e5691c39e4c319a5e6bdb6",
+		"007_tenants.sql":         "8b78a29c239fa9cb19adbf64cfbbfcd738b6ad86e40547eec89bd3b77579d7d9",
 	}
-	for _, name := range names {
-		original, err := os.ReadFile(name)
+	scripts, err := filepath.Glob("postgres/sql/0*.sql")
+	must(t, err)
+	if len(scripts) != len(released) || len(scripts) != postgres.SchemaVersion {
+		t.Errorf("%d scripts, %d checksums, schema version %d", len(scripts), len(released), postgres.SchemaVersion)
+	}
+	for _, script := range scripts {
+		text, err := os.ReadFile(script)
 		must(t, err)
-		embedded, err := os.ReadFile("postgres/sql/" + filepath.Base(name))
-		must(t, err)
-		if !bytes.Equal(original, embedded) {
-			t.Errorf("internal/adapters/postgres/sql/%s differs from the Python server's", filepath.Base(name))
+		if name := filepath.Base(script); fmt.Sprintf("%x", sha256.Sum256(text)) != released[name] {
+			t.Errorf("%s was edited, or has no checksum here", name)
 		}
 	}
 }

@@ -2,8 +2,7 @@ package mcpserver
 
 // The part of the Model Context Protocol this server speaks, answered as the Python
 // server's SDK answers it. http.go has what only Streamable HTTP needs, stdio.go what only
-// stdio does. tests/test_go_protocol.py sends both servers the same lines, and
-// tests/test_go_remote.py the same HTTP requests.
+// stdio does. What the Python server answered is replayed from internal/recorded.
 //
 // The Go SDK is not used for this. It speaks the protocol by rules of its own: it runs one
 // of several calls that share an id, rounds ids past 64 bits, sorts the tool list, refuses

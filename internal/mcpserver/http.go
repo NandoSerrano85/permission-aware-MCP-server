@@ -2,7 +2,7 @@ package mcpserver
 
 // One message over HTTP, answered as the Python server's SDK answers it. Every request
 // stands alone: there are no protocol sessions, so any replica can serve any of them.
-// tests/test_go_remote.py sends both servers the same requests.
+// recorded_test.go in internal/remote replays what that server answered.
 
 import (
 	"bytes"

@@ -1,8 +1,8 @@
 package push
 
-// Approval by push, as tests/test_push_approvals.py tests the Python server's. What the
-// Python server pushes, how long it waits and what it records is replayed from
-// evals/vectors.json; what a replay cannot show has tests of its own below.
+// Approval by push. What the Python server pushed, how long it waited and what it recorded
+// is replayed from recorded/vectors.json; what a replay cannot show has tests of its own
+// below.
 
 import (
 	"cmp"
@@ -114,7 +114,7 @@ var vectors = sync.OnceValue(func() recorded {
 	var all struct {
 		Push recorded `json:"push"`
 	}
-	if err := json.Unmarshal(must(os.ReadFile("../../evals/vectors.json")), &all); err != nil {
+	if err := json.Unmarshal(must(os.ReadFile("../recorded/vectors.json")), &all); err != nil {
 		panic(err)
 	}
 	if len(all.Push.Cases) < 35 || len(all.Push.Messages) < 20 || len(all.Push.Releases) < 6 {

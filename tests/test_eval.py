@@ -7,6 +7,7 @@ import json
 from pathlib import Path
 
 import pytest
+from conftest import ROOT, TEST_BUILD, needs_server
 
 from evals.__main__ import EXIT_BLOCKED, EXIT_ERROR, EXIT_OK, main
 from evals.cases import (
@@ -19,11 +20,11 @@ from evals.cases import (
     write_results,
 )
 from evals.gate import GateError, GatePolicy, compare_paired, decide, load_policy
+from evals.process import parse_command
 from evals.report import gate_report, run_summary
 from evals.runner import run_case, run_cases
 from evals.stats import mcnemar_exact, wilson_interval
 
-ROOT = Path(__file__).resolve().parent.parent
 GOLDEN = ROOT / "evals/golden.jsonl"
 SCOPES = ROOT / "config/scopes.toml"
 
@@ -136,9 +137,10 @@ def test_results_round_trip(tmp_path: Path) -> None:
 
 
 def _run_one(raw: dict[str, object]) -> CaseResult:
-    return asyncio.run(run_case(parse_case(raw), SCOPES))
+    return asyncio.run(run_case(parse_case(raw), SCOPES, parse_command(TEST_BUILD)))
 
 
+@needs_server
 def test_each_grader_fails_on_a_wrong_label() -> None:
     result = _run_one(
         {
@@ -164,6 +166,7 @@ def test_each_grader_fails_on_a_wrong_label() -> None:
     assert any("must not contain 'INC0010001'" in f for f in result.failures)
 
 
+@needs_server
 def test_an_unsaved_value_and_a_missing_change_are_failures() -> None:
     result = _run_one(
         {
@@ -188,10 +191,11 @@ def test_an_unsaved_value_and_a_missing_change_are_failures() -> None:
 # --- the golden set ----------------------------------------------------------------------
 
 
+@needs_server
 def test_every_golden_case_passes_on_this_tree() -> None:
     cases = load_cases(GOLDEN)
     assert len(cases) >= 40
-    results = run_cases(cases, SCOPES)
+    results = run_cases(cases, SCOPES, TEST_BUILD)
     failing = {r.case_id: r.failures for r in results if not r.passed}
     assert not failing, failing
 
@@ -217,9 +221,12 @@ def test_the_golden_set_covers_every_category_and_tool() -> None:
 # --- the command line ----------------------------------------------------------------------
 
 
+@needs_server
 def test_command_line_run_then_gate(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
-    out = tmp_path / "run.jsonl"
-    assert main(["run", "--out", str(out), "--summary", str(tmp_path / "s.md")]) == EXIT_OK
+    out, cases = tmp_path / "run.jsonl", tmp_path / "cases.jsonl"
+    cases.write_text("".join(GOLDEN.read_text("utf-8").splitlines(True)[:3]), encoding="utf-8")
+    run = ["run", "--server", TEST_BUILD, "--cases", str(cases)]
+    assert main([*run, "--out", str(out), "--summary", str(tmp_path / "s.md")]) == EXIT_OK
     assert "All graders (case passes)" in (tmp_path / "s.md").read_text()
     assert main(["gate", "--candidate", str(out), "--baseline", str(out)]) == EXIT_OK
     broken = [*read_results(out)[:-1], _result(read_results(out)[-1].case_id, False)]

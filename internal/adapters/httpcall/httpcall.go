@@ -111,7 +111,7 @@ func unreachable(err error) error {
 }
 
 // Kind names a failure to reach a server, in the words the Python server's HTTP library
-// has for it, so that both servers refuse a call alike. It never holds any of the error's
+// has for it, so that a call is refused as it was there. It never holds any of the error's
 // own text.
 func Kind(err error) string {
 	var (

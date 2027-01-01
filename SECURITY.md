@@ -12,8 +12,8 @@ write without approval, read outside its scope, or change the audit log unnotice
 Include what you did, what you expected the server to refuse, and what it did instead. A
 failing test is the most useful report.
 
-Only the latest version on `main` is maintained. The Python source under `src/` is no longer
-the server and is about to be removed.
+Only the latest version on `main` is maintained. The earlier server, in Python, is in the
+repository's history and is not.
 
 ## What counts
 

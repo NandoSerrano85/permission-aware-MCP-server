@@ -1,7 +1,6 @@
 package remote_test
 
-// Remote mode, as tests/test_remote.py and tests/test_machine_clients.py test the Python
-// server: tokens signed by a key made for the test, sent to the real handler.
+// Remote mode: tokens signed by a key made for the test, sent to the real handler.
 
 import (
 	"bytes"
@@ -90,9 +89,13 @@ func with(changes claims) claims {
 }
 
 func sign(c claims, algorithm jose.SignatureAlgorithm, kid string, with any) string {
+	return signRaw(must(json.Marshal(c)), algorithm, kid, with)
+}
+
+func signRaw(claims []byte, algorithm jose.SignatureAlgorithm, kid string, with any) string {
 	options := (&jose.SignerOptions{}).WithHeader("kid", kid)
 	signer := must(jose.NewSigner(jose.SigningKey{Algorithm: algorithm, Key: with}, options))
-	return must(must(signer.Sign(must(json.Marshal(c)))).CompactSerialize())
+	return must(must(signer.Sign(claims)).CompactSerialize())
 }
 
 func signed(c claims) string { return sign(c, jose.RS256, "k1", key) }
@@ -443,6 +446,7 @@ func TestABadTokenIsRefused(t *testing.T) {
 		"unsigned":               unsigned(with(nil)),
 		"signature removed":      parts[0] + "." + parts[1] + ".",
 		"claims changed":         parts[0] + "." + strings.Split(token(bob, "tickets:read"), ".")[1] + "." + parts[2],
+		"half a pair in a claim": signRaw([]byte(strings.Replace(string(must(json.Marshal(with(claims{"name": "HALF"})))), "HALF", `\ud800`, 1)), jose.RS256, "k1", key),
 		"garbage":                "not-a-jwt",
 		"dots":                   "..",
 	} {
@@ -1317,4 +1321,61 @@ func TestWithAnAccountForEachPersonACallIsMadeAsWhoeverItsTokenIsFor(t *testing.
 		t.Fatal("a held account was used")
 	}
 	equal(t, stand.seen(), sent)
+}
+
+// A body of 2026-07-28 that this server could only read in part is not read at all. The
+// Python server took these, so no recording has them.
+func TestABodyThatCannotBeReadWholeIsRefusedAndLogged(t *testing.T) {
+	r := newRig(t, "")
+	const meta = `"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}`
+	deep := strings.Repeat("[", 250) + strings.Repeat("]", 250)
+	digits := strings.Repeat("9", 5000)
+	header := func(method string) map[string]string {
+		of := map[string]string{"Content-Type": "application/json", "Accept": "application/json, text/event-stream",
+			"Mcp-Protocol-Version": "2026-07-28", "Mcp-Method": method, "Authorization": "Bearer " + token(alice, readWrite)}
+		if method == "tools/call" {
+			of["Mcp-Name"] = "get_ticket"
+		}
+		return of
+	}
+	call := func(arguments string) string {
+		return `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"get_ticket","arguments":{` + arguments + `},` + meta + `}}`
+	}
+	if got := r.send("POST", "/mcp", call(`"number":"INC0010001"`), header("tools/call")); got.status != 200 {
+		t.Fatal("the same request with nothing wrong:", got)
+	}
+	logged := len(r.audit())
+	for name, arguments := range map[string]string{
+		"half a pair":              `"number":"\ud800"`,
+		"half a pair in a name":    `"number":"INC0010001","\udc00":1`,
+		"the halves the other way": `"number":"\udc00\ud800"`,
+		"nested too deep":          `"number":"x","x":` + deep,
+		"a fraction too long":      `"number":` + digits + `.5`,
+		"an exponent too long":     `"number":` + digits + `e1`,
+	} {
+		got := r.send("POST", "/mcp", call(arguments), header("tools/call"))
+		if got.status != 400 || !strings.Contains(got.body, `"code":-32700`) {
+			t.Errorf("%s: %d %.200s", name, got.status, got.body)
+		}
+		if logged++; len(r.audit()) != logged {
+			t.Fatalf("%s: %d entries, want %d", name, len(r.audit()), logged)
+		}
+		if detail := r.last("alice", "get_ticket", "denied"); detail != "refused before reaching a tool: Parse error" {
+			t.Errorf("%s: %s", name, detail)
+		}
+	}
+	ping := `{"jsonrpc":"2.0","id":1,"method":"ping","params":{"x":"\ud800",` + meta + `}}`
+	if got := r.send("POST", "/mcp", ping, header("ping")); got.status != 400 || !strings.Contains(got.body, `"code":-32700`) || len(r.audit()) != logged {
+		t.Errorf("a ping: %d %.200s, %d entries", got.status, got.body, len(r.audit()))
+	}
+}
+
+// As in the Python server. Two keys with one id are the issuer's mistake, and the answer
+// must not depend on the order of a map.
+func TestTheFirstOfTwoKeysWithOneIdCounts(t *testing.T) {
+	keys, _ := steppedKeys(t, newIssuer(t, public("k1", key), public("k1", otherKey)))
+	found, err := keys.Find("k1")
+	if err != nil || !key.PublicKey.Equal(found.Public) {
+		t.Errorf("another key: %v", err)
+	}
 }

@@ -1,14 +1,12 @@
 package remote_test
 
-// The approval page and the operators' console, as tests/test_approval_page.py and
-// tests/test_dashboard.py test the Python server's. What the Python server's page answered
-// is replayed from evals/vectors.json, byte for byte; what a replay cannot show, real
-// tokens and requests sent at the same moment among it, has tests of its own below.
+// The approval page and the operators' console. What the Python server's page answered is
+// replayed from recorded/vectors.json, byte for byte but for the page's own files; what a
+// replay cannot show, real tokens and requests sent at the same moment among it, has tests
+// of its own below.
 
 import (
-	"crypto/sha256"
 	"encoding/binary"
-	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -17,6 +15,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path"
 	"path/filepath"
 	"regexp"
 	"slices"
@@ -79,7 +78,7 @@ func recorded(t *testing.T) recordedPage {
 	var vectors struct {
 		Page recordedPage `json:"approval_page"`
 	}
-	if err := json.Unmarshal(must(os.ReadFile("../../evals/vectors.json")), &vectors); err != nil {
+	if err := json.Unmarshal(must(os.ReadFile("../recorded/vectors.json")), &vectors); err != nil {
 		t.Fatal(err)
 	}
 	if len(vectors.Page.Cases) < 7 {
@@ -283,8 +282,13 @@ func TestThePageAnswersAsThePythonServersDoes(t *testing.T) {
 				got := answer.Body.String()
 				switch {
 				case want.Digest != nil:
-					if sum := sha256.Sum256([]byte(got)); hex.EncodeToString(sum[:]) != *want.Digest {
-						t.Errorf("%s: the file served is not the Python server's", said)
+					// One of the page's own files, which may have changed since.
+					name := "index.html"
+					if base := path.Base(step.Path); base != "approve" {
+						name = base
+					}
+					if got != string(must(os.ReadFile(filepath.Join("assets", name)))) {
+						t.Errorf("%s: what was served is not assets/%s", said, name)
 					}
 				case oneTimeToken.ReplaceAllString(got, `"token":"<token>"`) != *want.Body:
 					t.Errorf("%s:\n got %s\nwant %s", said, got, *want.Body)
@@ -312,28 +316,6 @@ func TestThePageAnswersAsThePythonServersDoes(t *testing.T) {
 				t.Errorf("the reviews kept are\n%s\nwant\n%s", got, want)
 			}
 		})
-	}
-}
-
-// --- the page's own files ---------------------------------------------------------------
-
-func TestThePagesFilesAreThePythonServersOwn(t *testing.T) {
-	theirs := "../../src/ticketmcp/approval_assets"
-	names := []string{}
-	for _, entry := range must(os.ReadDir(theirs)) {
-		names = append(names, entry.Name())
-	}
-	ours := []string{}
-	for _, entry := range must(os.ReadDir("assets")) {
-		ours = append(ours, entry.Name())
-	}
-	if !slices.Equal(names, ours) {
-		t.Fatalf("the Go server has %q, the Python server %q", ours, names)
-	}
-	for _, name := range names {
-		if string(must(os.ReadFile(filepath.Join(theirs, name)))) != string(must(os.ReadFile(filepath.Join("assets", name)))) {
-			t.Errorf("%s differs from the Python server's: copy it from %s", name, theirs)
-		}
 	}
 }
 

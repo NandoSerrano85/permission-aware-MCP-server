@@ -33,7 +33,7 @@ func TestRetryAfterIsReadAsThePythonServerReadsIt(t *testing.T) {
 			} `json:"retry_after"`
 		} `json:"servicenow"`
 	}
-	data, err := os.ReadFile("../../../evals/vectors.json")
+	data, err := os.ReadFile("../../recorded/vectors.json")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -280,7 +280,7 @@ func TestASiteAddressIsReadAsThePythonServerReadsItOrRefused(t *testing.T) {
 			Base    *string `json:"base"`
 		} `json:"site_base"`
 	}
-	data, err := os.ReadFile("../../../evals/vectors.json")
+	data, err := os.ReadFile("../../recorded/vectors.json")
 	if err != nil {
 		t.Fatal(err)
 	}

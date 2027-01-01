@@ -458,6 +458,24 @@ func TestEveryTestCaseAndControlTheDocumentsNameExists(t *testing.T) {
 	}
 }
 
+// Every conversation pays for the tool definitions and the instructions, in the model's context. Raise the limit on
+// purpose, in the change that needs it.
+func TestTheToolDefinitionsStaySmall(t *testing.T) {
+	var tools any
+	if err := json.Unmarshal([]byte(read(t, "docs/tool-list.json")), &tools); err != nil {
+		t.Fatal(err)
+	}
+	compact, err := json.Marshal(tools)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if size := len(compact); size > 3_100 {
+		t.Errorf("%d characters of definitions and instructions", size)
+	} else if size < 2_000 {
+		t.Errorf("%d characters: is the list whole?", size)
+	}
+}
+
 // The README counts the eval cases, and shows some of them in a table.
 func TestTheNumbersOfEvalCasesAreRight(t *testing.T) {
 	all := len(cases(t))

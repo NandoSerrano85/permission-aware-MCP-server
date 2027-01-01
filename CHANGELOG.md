@@ -5,6 +5,46 @@ change what tools return.
 
 ## Unreleased
 
+### Removed
+
+- The Python server, and with it the package `ticketmcp`. The Go server takes its place: the
+  same commands, settings, scope file and state, so that an existing SQLite file or PostgreSQL
+  schema goes on being used. Cedar policies did not come along, nor did some options of a
+  PostgreSQL connection URL: see Upgrading. The last commit with the Python source has
+  the tag `python-final`. What that server answered is in `internal/recorded`, and the tests
+  replay it. The eval is still in Python, and needs only `requirements.txt`.
+
+### Upgrading
+
+From the Python server:
+
+- **Change the command that your MCP client runs.** `.venv/bin/ticket-mcp` and
+  `python -m ticketmcp` are gone. Build the program with `make go-build` and use the full
+  path of `build/ticket-mcp`, or, once a version is released, download it. Its commands and
+  settings have the same names, but options are written in full: `audit verify --expect` was
+  taken for `--expect-head`, and is refused.
+- **Look through the scope file.** The server does not start with a section, or a key under a
+  user, that it does not know. The Python server ignored one, such as a misspelled
+  `[approval]`, which was then no rule at all.
+- **Remove what is not taken from `TICKET_MCP_STATE_URL`.** The server stops at startup and
+  names what it does not take: `keepalives`, `keepalives_idle`, `keepalives_interval`,
+  `keepalives_count`, `tcp_user_timeout`, `fallback_application_name`, `hostaddr`,
+  `load_balance_hosts`, `ssl_min_protocol_version`, `ssl_max_protocol_version`,
+  `sslcompression`, `sslcrl`, `sslcrldir`, `sslkeylogfile`, `requiressl`, `requirepeer` and
+  the `gss` and `scram` options.
+- **Cedar:** unset `TICKET_MCP_POLICY_ENGINE` and `TICKET_MCP_CEDAR_POLICIES`, which stop the
+  server, only after reading in `docs/REFERENCE.md` what takes the place of your policies. The
+  commands `policy compile` and `policy check` are gone too.
+- **Look at scripts that go by the exit status.** With no state file, `audit verify
+  --expect-head` exits with 2 and says that there is none, where it exited with 1, so a log
+  that was deleted is no longer a 1. `mode`, `reviews` and `auto-approve` exit with 2 then,
+  where they exited with 0. Any status but 0 is worth somebody's attention.
+- **Name a proxy in the environment.** `HTTPS_PROXY`, `HTTP_PROXY`, `ALL_PROXY` and `NO_PROXY`
+  count as before. The proxy in the system settings of macOS or Windows, which the Python
+  server used where no variable was set, does not.
+- Delete a state file that the Python server's `demo` made before running `demo` on it.
+- `docs/REFERENCE.md` says how each part works, where that is not obvious.
+
 ### Changed
 
 - The documents describe the Go server as the server. What was listed as its differences from
@@ -55,6 +95,13 @@ change what tools return.
   when the state store fails for a moment.
 
 ### Added
+
+The entries below were written while there were two servers, and each says what was so then.
+Where one says that the README lists a difference, `docs/REFERENCE.md` now has it. What it says
+of parts that the Go server lacks is out of date: it has them all but Cedar. The tests that ran
+the two side by side (`tests/test_go_*.py`), the `policy` commands and the extras of the Python
+package (`ticketmcp[postgres]`, `otel`) went with the Python server. What was in
+`evals/vectors.json` is in `internal/recorded`.
 
 - Releases are of the Go server: archives for macOS, Linux and Windows on Intel and ARM, a
   desktop bundle for macOS and for Windows, checksums, an SBOM for each program, and a
@@ -332,7 +379,7 @@ change what tools return.
   that bypasses it. `ticket-mcp state add-tenant NAME` sets one up, and
   `TICKET_MCP_TENANT` picks the one a command acts on.
 
-- Cedar as the policy engine (`pip install 'ticketmcp[cedar]'`).
+- Cedar as the policy engine, in the Python server only, and gone with it before a release.
   `TICKET_MCP_POLICY_ENGINE=cedar` compiles the scope file to Cedar, which decides exactly
   as the scope file does, and adds your own policies from `TICKET_MCP_CEDAR_POLICIES`.
   Policies see the ticket as it is now, so a rule can depend on the state it moves from

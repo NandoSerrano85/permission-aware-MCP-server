@@ -1,9 +1,9 @@
 package servicenow_test
 
-// The ServiceNow adapter against a stand-in transport. The cases of evals/vectors.json are
-// what the Python server's adapter sends and reads: this one must do the same. The rest are
-// the cases of tests/test_servicenow.py and tests/test_identity.py that a list of requests
-// cannot hold. None of it shows that a live instance accepts these requests.
+// The ServiceNow adapter against a stand-in transport. The cases of recorded/vectors.json
+// are what the Python server's adapter sends and reads: this one must do the same. The
+// rest are what a list of requests cannot hold. None of it shows that a live instance
+// accepts these requests.
 
 import (
 	"context"
@@ -304,7 +304,7 @@ func TestItSendsAndReadsWhatThePythonAdapterDoes(t *testing.T) {
 			Cases    []vectorCase      `json:"cases"`
 		} `json:"servicenow"`
 	}
-	if err := json.Unmarshal(must(os.ReadFile("../../../evals/vectors.json")), &file); err != nil {
+	if err := json.Unmarshal(must(os.ReadFile("../../recorded/vectors.json")), &file); err != nil {
 		t.Fatal(err)
 	}
 	v := file.ServiceNow
@@ -1001,7 +1001,9 @@ func block(kind string, data []byte) []byte {
 func TestTheSigningKeyMustBePrivateRSAAndLongEnough(t *testing.T) {
 	pkcs8 := block("PRIVATE KEY", must(x509.MarshalPKCS8PrivateKey(key)))
 	pkcs1 := block("RSA PRIVATE KEY", x509.MarshalPKCS1PrivateKey(key))
-	for name, data := range map[string][]byte{"pkcs8": pkcs8, "pkcs1": pkcs1} {
+	for name, data := range map[string][]byte{"pkcs8": pkcs8, "pkcs1": pkcs1,
+		"after its certificates": slices.Concat(block("CERTIFICATE", []byte("x")), block("CERTIFICATE", []byte("y")), pkcs8),
+		"before its certificate": slices.Concat(pkcs1, block("CERTIFICATE", []byte("x")))} {
 		loaded, err := servicenow.LoadSigningKey(write(t, name, data, 0o600))
 		if err != nil || !loaded.Equal(key) {
 			t.Fatalf("%s: %v", name, err)
@@ -1023,6 +1025,9 @@ func TestTheSigningKeyMustBePrivateRSAAndLongEnough(t *testing.T) {
 		{"not PEM", write(t, "k", []byte("not a key"), 0o600), "is not an unencrypted PEM private key"},
 		{"empty", write(t, "k", nil, 0o600), "is not an unencrypted PEM private key"},
 		{"a public key", write(t, "k", block("PUBLIC KEY", must(x509.MarshalPKIXPublicKey(key.Public()))), 0o600), "is not an unencrypted PEM private key"},
+		{"a certificate alone", write(t, "k", block("CERTIFICATE", []byte("x")), 0o600), "is not an unencrypted PEM private key"},
+		{"encrypted, before one that is not", write(t, "k", slices.Concat(block("ENCRYPTED PRIVATE KEY", []byte("x")), pkcs8), 0o600),
+			"is not an unencrypted PEM private key"},
 		{"encrypted", write(t, "k", block("ENCRYPTED PRIVATE KEY", []byte("x")), 0o600), "is not an unencrypted PEM private key"},
 		{"encrypted the old way", write(t, "k", pem.EncodeToMemory(&pem.Block{Type: "RSA PRIVATE KEY",
 			Headers: map[string]string{"Proc-Type": "4,ENCRYPTED", "DEK-Info": "AES-256-CBC,00"}, Bytes: []byte("x")}), 0o600),
@@ -1050,4 +1055,26 @@ func TestTheSigningKeyMustBePrivateRSAAndLongEnough(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestOddFieldsAreReadAsNothingOrRefused(t *testing.T) {
+	with := func(field string) *servicenow.Backend {
+		return shared(t, &instance{answers: []answer{ok(`{"result":[` + row[:len(row)-1] + `,` + field + `}]}`)}})
+	}
+	// What Python takes for false is shown as nothing, and not as "False" or "0".
+	for _, shown := range []string{`null`, `""`, `false`, `0`} {
+		found, err := with(`"priority":{"display_value":`+shown+`}`).GetTicket(context.Background(), "INC0010001")
+		if err != nil || found == nil || found.Priority != "" {
+			t.Errorf("%s: %+v %v", shown, found, err)
+		}
+	}
+	// Work notes that cannot be read do not pass for work notes without ours.
+	_, err := with(`"work_notes":["chg_1"]`).ReadBack(context.Background(), domain.Ticket{SysID: "abc123"}, "chg_1")
+	refused(t, err, "ticketing system returned an unexpected response")
+	// A change of nothing is an empty record.
+	stand := &instance{answers: []answer{ok(`{"result":` + row + `}`)}}
+	if _, err := shared(t, stand).UpdateTicket(context.Background(), domain.Ticket{SysID: "abc123"}, domain.Change{}); err != nil {
+		t.Fatal(err)
+	}
+	equal(t, stand.sent()[0].Body, "{}")
 }

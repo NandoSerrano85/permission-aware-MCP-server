@@ -1,0 +1,9 @@
+# What the eval, the benchmark and the tests in tests/ need: Python 3.11 or later. The
+# server is a Go program and needs none of it.
+# 2.4 stopped sending a generated title for every argument. httpx2 and starlette come with it.
+mcp>=2.4,<3
+# Access tokens for the tests of remote mode, signed with a key made for each run.
+pyjwt[crypto]>=2.10
+pytest>=8
+ruff>=0.6
+mypy>=1.10

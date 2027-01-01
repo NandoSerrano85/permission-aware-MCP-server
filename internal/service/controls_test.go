@@ -1,7 +1,6 @@
 package service_test
 
-// Each control the eval cases cannot show, or show only in part
-// (tests/test_regressions.py, test_switches.py, test_rate_limits.py, test_cursors.py).
+// Each control the eval cases cannot show, or show only in part.
 
 import (
 	"context"

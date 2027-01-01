@@ -166,7 +166,7 @@ under /t/NAME/ and with its own settings behind its prefix, such as TENANT_ACME_
 approve, mode, auto-approve, reviews, audit and live-check act on the one tenant that TICKET_MCP_TENANT
 names, and are refused without it where TICKET_MCP_TENANTS is set.
 
-This is the Go server, which has no Cedar policies. Settings come from TICKET_MCP_* environment variables.
+Settings come from TICKET_MCP_* environment variables.
 `
 
 // Run runs one command and returns its exit code.
@@ -644,7 +644,7 @@ func (a *App) readOnly() (bool, error) {
 	return false, problem("TICKET_MCP_READ_ONLY must be 1 or 0")
 }
 
-// maxMessage is the longest message to read. The Python server has no such setting.
+// maxMessage is the longest message to read.
 func (a *App) maxMessage() (int, error) {
 	const name = "TICKET_MCP_MAX_MESSAGE_BYTES"
 	raw := domain.Strip(a.Getenv(name))
@@ -706,13 +706,14 @@ func (a *App) pushSettings() (*ciba.Settings, error) {
 	return &made, nil
 }
 
-// unportedServer refuses the settings for parts of the Python server that this one does not have.
-func (a *App) unportedServer() error {
+// withoutCedar refuses the settings of an earlier version for deciding with Cedar. To start all the
+// same would leave off a rule that somebody relies on.
+func (a *App) withoutCedar() error {
 	if domain.Strip(a.Getenv("TICKET_MCP_CEDAR_POLICIES")) != "" {
-		return problem("TICKET_MCP_CEDAR_POLICIES is set, and the Go server has no Cedar policies: the scope file alone decides")
+		return problem("TICKET_MCP_CEDAR_POLICIES is set, and this server has no Cedar policies: the scope file alone decides")
 	}
 	if engine := a.Getenv("TICKET_MCP_POLICY_ENGINE"); engine != "" && engine != "scopes" {
-		return problem("TICKET_MCP_POLICY_ENGINE is set, and the Go server has only the scopes engine")
+		return problem("TICKET_MCP_POLICY_ENGINE is set, and this server has only the scopes engine")
 	}
 	return nil
 }
@@ -1018,7 +1019,7 @@ func (a *App) serve() error {
 	} else if settings != nil {
 		return problem("push approvals need remote mode (serve --http), with its identity provider")
 	}
-	if err := a.unportedServer(); err != nil {
+	if err := a.withoutCedar(); err != nil {
 		return err
 	}
 	policy, err := a.policy()

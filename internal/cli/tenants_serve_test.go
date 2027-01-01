@@ -21,6 +21,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"os"
+	"regexp"
 	"slices"
 	"strings"
 	"sync"
@@ -644,4 +645,94 @@ func stoppedServer(t *testing.T, alone bool) {
 		t.Errorf("Slack heard %v", heard)
 	}
 	noneLeft(t, env)
+}
+
+// As many agents at once as on SQLite, in tests/test_release_build.py, here on PostgreSQL
+// with more connections than one and two tenants: each tenant's log is one unbroken chain.
+func TestManySessionsAtOnceLeaveOneUnbrokenChainOnPostgreSQL(t *testing.T) {
+	env := twoTenants(t, nil)
+	onDatabase(t, env, "acme", "globex")
+	bearer, env := agent(t, env)
+	file := env["TENANT_ACME__TICKET_MCP_SCOPES"]
+	scopes, err := os.ReadFile(file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	roomy := file + ".roomy"
+	if err := os.WriteFile(roomy, regexp.MustCompile(`(?m)^((all_users_)?calls_per_minute) = \d+`).ReplaceAll(scopes, []byte("$1 = 10000")), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	env["TENANT_ACME__TICKET_MCP_SCOPES"], env["TENANT_GLOBEX__TICKET_MCP_SCOPES"] = roomy, roomy
+	at, stop := listening(t, env)
+	const sessions, calls = 16, 12
+	var all sync.WaitGroup
+	for n := range sessions {
+		tenant := []string{"acme", "globex"}[n%2]
+		all.Go(func() {
+			token := bearer(tenant)
+			for range calls {
+				request, _ := http.NewRequest("POST", "http://"+at+"/t/"+tenant+"/mcp", strings.NewReader(`{"jsonrpc":"2.0","id":1,`+
+					`"method":"tools/call","params":{"name":"update_ticket","arguments":{"mode":"dry_run","number":"INC0010001","work_note":"x"}}}`))
+				request.Host = "127.0.0.1:8000"
+				request.Header = http.Header{"Content-Type": {"application/json"}, "Accept": {"application/json"}, "Authorization": {"Bearer " + token}}
+				response, err := http.DefaultClient.Do(request)
+				if err != nil {
+					t.Error(err)
+					return
+				}
+				body, _ := io.ReadAll(response.Body)
+				_ = response.Body.Close()
+				if !strings.Contains(string(body), "chg_") {
+					t.Errorf("%d %s", response.StatusCode, body)
+				}
+			}
+		})
+	}
+	all.Wait()
+	stop()
+	for _, tenant := range []string{"acme", "globex"} {
+		app, out, said := tenantApp(with(env, "TICKET_MCP_TENANT", tenant))
+		if code := app.Run([]string{"audit", "verify"}); code != exitOK || !strings.Contains(out.String(), fmt.Sprintf("%d entries", sessions/2*calls)) {
+			t.Errorf("%s: %d %s %s", tenant, code, out, said)
+		}
+	}
+}
+
+// listening is a server on a port of its own, which stop ends as a supervisor would.
+func listening(t *testing.T, env map[string]string) (at string, stop func()) {
+	t.Helper()
+	app, _, _ := tenantApp(env)
+	said := &lines{}
+	app.Stderr = said
+	free, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	at = free.Addr().String()
+	_ = free.Close()
+	_, port, _ := net.SplitHostPort(at)
+	ended := make(chan int, 1)
+	go func() { ended <- app.Run([]string{"serve", "--http", "--port", port}) }()
+	eventually(t, "it serves", func() bool {
+		select {
+		case code := <-ended:
+			t.Fatalf("it ended with %d: %s", code, said)
+		default:
+		}
+		return strings.Contains(said.String(), "msg=serving")
+	})
+	return at, func() {
+		t.Helper()
+		if err := syscall.Kill(os.Getpid(), syscall.SIGTERM); err != nil {
+			t.Fatal(err)
+		}
+		select {
+		case code := <-ended:
+			if code != exitOK {
+				t.Errorf("%d %s", code, said)
+			}
+		case <-time.After(10 * time.Second):
+			t.Fatal("it did not end")
+		}
+	}
 }

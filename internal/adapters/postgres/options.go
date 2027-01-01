@@ -31,7 +31,7 @@ var unknownOptions = map[string]string{
 
 const (
 	keptAlive    = "remove it: connections are kept alive without it"
-	noEquivalent = "this server has no equivalent; the Python server does"
+	noEquivalent = "this server has no equivalent"
 )
 
 // optionError names options this server does not have. Names only: a value may be secret.

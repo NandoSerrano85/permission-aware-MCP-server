@@ -83,7 +83,10 @@ func LoadSigningKey(path string) (*rsa.PrivateKey, error) {
 		return nil, ports.BackendError("SERVICENOW_JWT_KEY_FILE is readable by other users; run chmod 600 on it")
 	}
 	notAKey := ports.BackendError("SERVICENOW_JWT_KEY_FILE is not an unencrypted PEM private key")
-	block, _ := pem.Decode(data)
+	block, rest := pem.Decode(data)
+	for block != nil && !strings.HasSuffix(block.Type, "PRIVATE KEY") { // its certificate may come first
+		block, rest = pem.Decode(rest)
+	}
 	if block == nil || block.Headers["Proc-Type"] != "" {
 		return nil, notAKey
 	}
@@ -95,7 +98,7 @@ func LoadSigningKey(path string) (*rsa.PrivateKey, error) {
 		parsed, err = x509.ParsePKCS8PrivateKey(block.Bytes)
 	case "EC PRIVATE KEY":
 		parsed, err = x509.ParseECPrivateKey(block.Bytes)
-	default: // an encrypted key, a certificate, a public key
+	default: // an encrypted key
 		return nil, notAKey
 	}
 	if err != nil {
