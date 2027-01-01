@@ -1,6 +1,7 @@
 package httpcall_test
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"math"
@@ -34,7 +35,7 @@ func decoded(t *testing.T, text string) any {
 func TestACallSaysWhatItSendsAndWhatItTakes(t *testing.T) {
 	system := &standin.System{Answers: []standin.Answer{{Status: 200, Body: `{"a":1}`}}}
 	calls := caller(system, httpcall.Basic("someone", "word"))
-	answer, err := calls.JSON(http.MethodGet, "/things", url.Values{"q": {"a b&c"}, "n": {"2"}}, nil, false)
+	answer, err := calls.JSON(context.Background(), "things", http.MethodGet, "/things", url.Values{"q": {"a b&c"}, "n": {"2"}}, nil, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -49,7 +50,7 @@ func TestACallSaysWhatItSendsAndWhatItTakes(t *testing.T) {
 
 	// A body is sent as JSON, as Python writes it: in the order given, nothing escaped.
 	body := domain.Object{{Key: "note", Value: "é <b>"}, {Key: "a", Value: true}}
-	if _, err := calls.JSON(http.MethodPost, "/things", nil, body, false); err != nil {
+	if _, err := calls.JSON(context.Background(), "things", http.MethodPost, "/things", nil, body, false); err != nil {
 		t.Fatal(err)
 	}
 	written := system.Sent()[1]
@@ -81,7 +82,7 @@ func TestEachStatusIsItsOwnErrorAndNoneCarriesTheAnswer(t *testing.T) {
 			Status: c.status, Body: `{"hidden":"echoed"}`,
 			Headers: map[string]string{"Retry-After": "7", "Location": "https://elsewhere.example.test/"},
 		}}}
-		answer, err := caller(system, httpcall.Bearer("word")).JSON(http.MethodGet, "/x", nil, nil, c.missingIsNil)
+		answer, err := caller(system, httpcall.Bearer("word")).JSON(context.Background(), "things", http.MethodGet, "/x", nil, nil, c.missingIsNil)
 		if len(system.Sent()) != 1 {
 			t.Fatalf("%d: %d requests", c.status, len(system.Sent()))
 		}
@@ -111,7 +112,7 @@ func TestAnAnswerWithNoBodyIsNothingAndOneThatIsNotJSONIsUnexpected(t *testing.T
 		`{"a":1} x`: httpcall.Unexpected, "\xff": httpcall.Unexpected,
 	} {
 		system := &standin.System{Answers: []standin.Answer{{Status: 200, Body: body}}}
-		answer, err := caller(system, httpcall.Bearer("word")).JSON(http.MethodGet, "/x", nil, nil, false)
+		answer, err := caller(system, httpcall.Bearer("word")).JSON(context.Background(), "things", http.MethodGet, "/x", nil, nil, false)
 		if !errors.Is(err, want) || (want != nil && answer != nil) || (body == "" && answer != nil) {
 			t.Errorf("%q: %#v, %v", body, answer, err)
 		}
@@ -147,7 +148,7 @@ func TestARefusedCallIsSentOnceMoreOnlyWhenTheSignerHasSomethingNew(t *testing.T
 				request.Header.Set("Authorization", "Bearer "+token)
 				return token, c.again, nil
 			}
-			_, err := caller(system, sign).JSON(http.MethodPut, "/x", nil, domain.Object{{Key: "a", Value: "b"}}, false)
+			_, err := caller(system, sign).JSON(context.Background(), "things", http.MethodPut, "/x", nil, domain.Object{{Key: "a", Value: "b"}}, false)
 			if (err == nil) != (c.wantErr == "") || (err != nil && err.Error() != c.wantErr) {
 				t.Fatal(err)
 			}
@@ -167,7 +168,7 @@ func TestACallThatCannotBeSignedIsNotSent(t *testing.T) {
 	system := &standin.System{}
 	none := ports.BackendError("no token")
 	_, err := caller(system, func(*http.Request, string) (string, bool, error) { return "", true, none }).
-		JSON(http.MethodGet, "/x", nil, nil, false)
+		JSON(context.Background(), "things", http.MethodGet, "/x", nil, nil, false)
 	if !errors.Is(err, none) || len(system.Sent()) != 0 {
 		t.Fatal(err, len(system.Sent()))
 	}
@@ -176,7 +177,7 @@ func TestACallThatCannotBeSignedIsNotSent(t *testing.T) {
 func TestAnAddressThatIsNotOneIsNotShown(t *testing.T) {
 	calls := caller(&standin.System{}, httpcall.Bearer("word"))
 	calls.Base = "https://site.example.test\x7f"
-	_, err := calls.JSON(http.MethodGet, "/x", nil, nil, false)
+	_, err := calls.JSON(context.Background(), "things", http.MethodGet, "/x", nil, nil, false)
 	if err == nil || err.Error() != "ticketing system unreachable (InvalidURL)" {
 		t.Fatal(err)
 	}
@@ -356,18 +357,18 @@ func TestACallIsMadeAgainOnlyWhenAsked(t *testing.T) {
 		tries = append(tries, try)
 		return true
 	}
-	if _, err := caller.JSON(http.MethodGet, "/x", nil, nil, false); err != nil || len(system.Sent()) != 3 || fmt.Sprint(tries) != "[1 2]" {
+	if _, err := caller.JSON(context.Background(), "things", http.MethodGet, "/x", nil, nil, false); err != nil || len(system.Sent()) != 3 || fmt.Sprint(tries) != "[1 2]" {
 		t.Fatalf("%v after %d requests, asked %v", err, len(system.Sent()), tries)
 	}
 	// With no one to ask, once.
 	caller.Again = nil
-	if _, err := caller.JSON(http.MethodPost, "/x", nil, domain.Object{}, false); err == nil || len(system.Sent()) != 4 {
+	if _, err := caller.JSON(context.Background(), "things", http.MethodPost, "/x", nil, domain.Object{}, false); err == nil || len(system.Sent()) != 4 {
 		t.Fatalf("%v after %d requests", err, len(system.Sent()))
 	}
 	// And when the answer is no, once.
 	system = &standin.System{Answers: []standin.Answer{{Status: 503}, standin.OK(`{}`)}}
 	caller.Client, caller.Again = httpcall.NewClient(system), func(error, int) bool { return false }
-	if _, err := caller.JSON(http.MethodGet, "/x", nil, nil, false); err == nil || len(system.Sent()) != 1 {
+	if _, err := caller.JSON(context.Background(), "things", http.MethodGet, "/x", nil, nil, false); err == nil || len(system.Sent()) != 1 {
 		t.Fatalf("%v after %d requests", err, len(system.Sent()))
 	}
 }

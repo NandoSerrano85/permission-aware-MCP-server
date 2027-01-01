@@ -3,6 +3,7 @@ package service_test
 // Approval levels (tests/test_approval_levels.py) and review health (test_oversight.py).
 
 import (
+	"context"
 	"encoding/json"
 	"strconv"
 	"strings"
@@ -20,14 +21,14 @@ const moderate, lowPriority = "INC0010001", "INC0010002"
 // sample ticket's priority is low.
 func (w *world) rules() {
 	w.t.Helper()
-	found, err := w.backend.GetTicket(lowPriority)
+	found, err := w.backend.GetTicket(context.Background(), lowPriority)
 	must(w.t, err)
 	w.policy.Approvals = domain.RiskRules{HighRiskStates: []string{"On Hold"},
 		LowRiskPriorities: []string{found.Priority}, HighRiskApprovers: 2}
 }
 
 func (w *world) record(changeID, approver string) (service.Progress, error) {
-	return service.RecordApproval(w.state, changeID, approver, w.policy.Limits, w.clock, nil, "terminal")
+	return service.RecordApproval(context.Background(), w.state, changeID, approver, w.policy.Limits, w.clock, nil, "terminal")
 }
 
 func (w *world) highRisk() (string, domain.Object) {
@@ -87,7 +88,7 @@ func TestTheRequesterCannotApproveAHighRiskChange(t *testing.T) {
 	if len(approvers) != 0 || w.last().User != "alice" || w.last().Outcome != "refused" {
 		t.Fatal(approvers, w.last())
 	}
-	_, err = service.Approve(w.state, changeID, "bob", w.policy.Limits, w.clock)
+	_, err = service.Approve(context.Background(), w.state, changeID, "bob", w.policy.Limits, w.clock)
 	refused(t, err, "approval 1 of 2 recorded")
 }
 
@@ -174,7 +175,7 @@ func TestAnApprovalIsTimedFromTheFirstShowing(t *testing.T) {
 	w.now += 30
 	w.show(changeID, "carol", "terminal") // seen again: not a new start
 	w.now++
-	_, err := service.Approve(w.state, changeID, "carol", w.policy.Limits, w.clock)
+	_, err := service.Approve(context.Background(), w.state, changeID, "carol", w.policy.Limits, w.clock)
 	must(t, err)
 	w.show(changeID, "dana", "approval page") // no longer awaiting approval
 	reviews, err := w.state.Reviews(0, "")
@@ -192,7 +193,7 @@ func TestOneAlertWhenAnOperatorTipsIntoRubberStamping(t *testing.T) {
 			changeID := w.preview(moderate, "Rebooted.", nil)
 			w.show(changeID, "carol", "approval page")
 			w.now += reading
-			_, err := service.Approve(w.state, changeID, "carol", w.policy.Limits, w.clock)
+			_, err := service.Approve(context.Background(), w.state, changeID, "carol", w.policy.Limits, w.clock)
 			must(t, err)
 			w.now += 60 // a fresh rate-limit window
 			want := 0

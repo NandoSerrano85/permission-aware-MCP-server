@@ -11,6 +11,7 @@
 package servicenow
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/url"
@@ -21,6 +22,7 @@ import (
 	"github.com/NandoSerrano85/permission-aware-MCP-server/internal/adapters/httpcall"
 	"github.com/NandoSerrano85/permission-aware-MCP-server/internal/domain"
 	"github.com/NandoSerrano85/permission-aware-MCP-server/internal/ports"
+	"github.com/NandoSerrano85/permission-aware-MCP-server/internal/telemetry"
 )
 
 const (
@@ -114,10 +116,15 @@ func (b *Backend) TicketNumber(text string) (string, error) { return domain.Tick
 func (b *Backend) CheckNote(string) error { return nil }
 
 // CheckChange accepts any change: ServiceNow has no listed transitions to check.
-func (b *Backend) CheckChange(domain.Ticket, domain.Change) error { return nil }
+func (b *Backend) CheckChange(context.Context, domain.Ticket, domain.Change) error { return nil }
 
-// call sends one request to a table and returns the result of the answer.
-func (b *Backend) call(method, path string, query url.Values, body []byte) (any, error) {
+// call sends one request to a table and returns the result of the answer, in a span that
+// names the table and nothing after it.
+func (b *Backend) call(ctx context.Context, method, path string, query url.Values, body []byte) (_ any, err error) {
+	table, _, _ := strings.Cut(strings.TrimPrefix(path, "/api/now/table/"), "/")
+	_, span := telemetry.Start(ctx, "ServiceNow "+method+" "+table, telemetry.Client,
+		telemetry.Text("http.request.method", method), telemetry.Text("ticketmcp.servicenow.table", table))
+	defer span.Done(&err)
 	send := func(refused string) (httpcall.Answer, string, error) {
 		var content *strings.Reader
 		if body != nil {
@@ -145,6 +152,7 @@ func (b *Backend) call(method, path string, query url.Values, body []byte) (any,
 	if err != nil {
 		return nil, err
 	}
+	span.Set(telemetry.Number("http.response.status_code", answer.Status))
 	if err := httpcall.Refused(answer, b.clock()); err != nil {
 		return nil, err
 	}
@@ -263,7 +271,7 @@ func ticket(row domain.Object) (domain.Ticket, error) {
 	return made, nil
 }
 
-func (b *Backend) incidents(query string, limit int, fields string, offset int) ([]domain.Ticket, error) {
+func (b *Backend) incidents(ctx context.Context, query string, limit int, fields string, offset int) ([]domain.Ticket, error) {
 	params := url.Values{
 		"sysparm_query": {query}, "sysparm_fields": {fields}, "sysparm_limit": {strconv.Itoa(limit)},
 		"sysparm_display_value": {"true"},
@@ -271,7 +279,7 @@ func (b *Backend) incidents(query string, limit int, fields string, offset int) 
 	if offset != 0 {
 		params.Set("sysparm_offset", strconv.Itoa(offset))
 	}
-	result, err := b.call(http.MethodGet, incidents, params, nil)
+	result, err := b.call(ctx, http.MethodGet, incidents, params, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -291,7 +299,7 @@ func (b *Backend) incidents(query string, limit int, fields string, offset int) 
 }
 
 // SearchTickets asks for tickets of the caller's groups only, in an order that is total.
-func (b *Backend) SearchTickets(text string, limit int, groups []string, offset int) ([]domain.Ticket, error) {
+func (b *Backend) SearchTickets(ctx context.Context, text string, limit int, groups []string, offset int) ([]domain.Ticket, error) {
 	if len(groups) == 0 {
 		return []domain.Ticket{}, nil // never a query with no group filter
 	}
@@ -307,12 +315,12 @@ func (b *Backend) SearchTickets(text string, limit int, groups []string, offset 
 	// between two pages moves to the front, and the next page may repeat one ticket; the
 	// group filter still applies to every page.
 	query := "short_descriptionLIKE" + text + "^" + strings.Join(allowed, "^OR") + "^ORDERBYDESCsys_updated_on^ORDERBYsys_id"
-	return b.incidents(query, limit, summaryFields, offset)
+	return b.incidents(ctx, query, limit, summaryFields, offset)
 }
 
 // GetTicket returns nil for a ticket that does not exist.
-func (b *Backend) GetTicket(number string) (*domain.Ticket, error) {
-	found, err := b.incidents("number="+number, 1, ticketFields, 0)
+func (b *Backend) GetTicket(ctx context.Context, number string) (*domain.Ticket, error) {
+	found, err := b.incidents(ctx, "number="+number, 1, ticketFields, 0)
 	if err != nil || len(found) == 0 {
 		return nil, err
 	}
@@ -320,8 +328,8 @@ func (b *Backend) GetTicket(number string) (*domain.Ticket, error) {
 }
 
 // SearchKnowledge reads published articles only.
-func (b *Backend) SearchKnowledge(text string, limit int) ([]domain.Article, error) {
-	result, err := b.call(http.MethodGet, articles, url.Values{
+func (b *Backend) SearchKnowledge(ctx context.Context, text string, limit int) ([]domain.Article, error) {
+	result, err := b.call(ctx, http.MethodGet, articles, url.Values{
 		"sysparm_query":  {"workflow_state=published^short_descriptionLIKE" + text},
 		"sysparm_fields": {articleFields}, "sysparm_limit": {strconv.Itoa(limit)},
 	}, nil)
@@ -357,7 +365,7 @@ func isID(text string) bool {
 }
 
 // UpdateTicket writes the approved fields and no other.
-func (b *Backend) UpdateTicket(target domain.Ticket, change domain.Change) (domain.Ticket, error) {
+func (b *Backend) UpdateTicket(ctx context.Context, target domain.Ticket, change domain.Change) (domain.Ticket, error) {
 	var body domain.Object
 	if change.WorkNote != nil {
 		body = body.Set("work_notes", *change.WorkNote)
@@ -371,7 +379,7 @@ func (b *Backend) UpdateTicket(target domain.Ticket, change domain.Change) (doma
 	if !isID(target.SysID) {
 		return domain.Ticket{}, httpcall.Unexpected
 	}
-	result, err := b.call(http.MethodPatch, incidents+"/"+target.SysID, url.Values{
+	result, err := b.call(ctx, http.MethodPatch, incidents+"/"+target.SysID, url.Values{
 		"sysparm_fields": {ticketFields}, "sysparm_display_value": {"true"}, "sysparm_input_display_value": {"true"},
 	}, []byte(domain.Result.Encode(body)))
 	if err != nil {
@@ -388,11 +396,11 @@ func (b *Backend) UpdateTicket(target domain.Ticket, change domain.Change) (doma
 // API returns a journal field such as work_notes as one text holding every entry, each
 // under its own header; with them off it returns no journal text. The incident's own read
 // access is enough.
-func (b *Backend) ReadBack(target domain.Ticket, marker string) (*domain.AfterWrite, error) {
+func (b *Backend) ReadBack(ctx context.Context, target domain.Ticket, marker string) (*domain.AfterWrite, error) {
 	if !isID(target.SysID) {
 		return nil, httpcall.Unexpected
 	}
-	result, err := b.call(http.MethodGet, incidents, url.Values{
+	result, err := b.call(ctx, http.MethodGet, incidents, url.Values{
 		"sysparm_query": {"sys_id=" + target.SysID}, "sysparm_fields": {ticketFields + ",work_notes"},
 		"sysparm_limit": {"1"}, "sysparm_display_value": {"true"},
 	}, nil)

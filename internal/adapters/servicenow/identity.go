@@ -16,6 +16,7 @@ package servicenow
 // nothing a value of this file prints as.
 
 import (
+	"context"
 	"crypto/rand"
 	"crypto/rsa"
 	"crypto/x509"
@@ -318,14 +319,18 @@ func (NoIdentity) TicketNumber(text string) (string, error) { return domain.Tick
 func (NoIdentity) CheckNote(string) error { return nil }
 
 // CheckChange has nothing to check: nothing can be written.
-func (NoIdentity) CheckChange(domain.Ticket, domain.Change) error { return nil }
+func (NoIdentity) CheckChange(context.Context, domain.Ticket, domain.Change) error { return nil }
 
-func (NoIdentity) SearchTickets(string, int, []string, int) ([]domain.Ticket, error) {
+func (NoIdentity) SearchTickets(context.Context, string, int, []string, int) ([]domain.Ticket, error) {
 	return nil, noAccount
 }
-func (NoIdentity) GetTicket(string) (*domain.Ticket, error)              { return nil, noAccount }
-func (NoIdentity) SearchKnowledge(string, int) ([]domain.Article, error) { return nil, noAccount }
-func (NoIdentity) UpdateTicket(domain.Ticket, domain.Change) (domain.Ticket, error) {
+func (NoIdentity) GetTicket(context.Context, string) (*domain.Ticket, error) { return nil, noAccount }
+func (NoIdentity) SearchKnowledge(context.Context, string, int) ([]domain.Article, error) {
+	return nil, noAccount
+}
+func (NoIdentity) UpdateTicket(context.Context, domain.Ticket, domain.Change) (domain.Ticket, error) {
 	return domain.Ticket{}, noAccount
 }
-func (NoIdentity) ReadBack(domain.Ticket, string) (*domain.AfterWrite, error) { return nil, noAccount }
+func (NoIdentity) ReadBack(context.Context, domain.Ticket, string) (*domain.AfterWrite, error) {
+	return nil, noAccount
+}

@@ -4,6 +4,7 @@ package remote_test
 // approval page says of a change that a push released, and a commit over HTTP.
 
 import (
+	"context"
 	"log/slog"
 	"math"
 	"net/http"
@@ -120,7 +121,7 @@ func TestThePageSaysWhatAPushDid(t *testing.T) {
 		t.Errorf("before: %v, %v", status, pushed)
 	}
 	stored := must(r.state.Pending(byPush))
-	if err := service.ReleaseAsShown(r.state, byPush, "dana", stored.Fingerprint, r.policy.Limits, now, "push",
+	if err := service.ReleaseAsShown(context.Background(), r.state, byPush, "dana", stored.Fingerprint, r.policy.Limits, now, "push",
 		releasing{}.ReleaseToken(byPush)); err != nil {
 		t.Fatal(err)
 	}

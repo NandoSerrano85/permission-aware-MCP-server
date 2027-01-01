@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/NandoSerrano85/permission-aware-MCP-server/internal/domain"
+	"github.com/NandoSerrano85/permission-aware-MCP-server/internal/service"
 )
 
 func TestOnlyWellFormedMessagesAreActedOn(t *testing.T) {
@@ -95,7 +96,7 @@ func TestAMessageMayBeAsLongAsTheLimit(t *testing.T) {
 		"carriage returns": {0, ping + "\r\n\r\n{\r" + ping[1:] + "\n" + ping + "\r" + ping, pong + pong},
 	} {
 		var out bytes.Buffer
-		server := &Server{MaxMessage: test.limit, Log: slog.New(slog.DiscardHandler)}
+		server := &Server{Service: service.New(service.Config{}), MaxMessage: test.limit, Log: slog.New(slog.DiscardHandler)}
 		if err := server.Serve(strings.NewReader(test.sent), &out); err != nil {
 			t.Fatal(name, err)
 		}
@@ -188,7 +189,7 @@ func FuzzServe(f *testing.F) {
 			}
 		}
 		var out bytes.Buffer
-		if err := (&Server{}).Serve(bytes.NewReader(sent), &out); err != nil {
+		if err := (&Server{Service: service.New(service.Config{})}).Serve(bytes.NewReader(sent), &out); err != nil {
 			t.Fatal(err)
 		}
 		for line := range bytes.Lines(out.Bytes()) {

@@ -2,6 +2,7 @@ package httpcall
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"net/http"
 	"net/url"
@@ -11,6 +12,7 @@ import (
 
 	"github.com/NandoSerrano85/permission-aware-MCP-server/internal/domain"
 	"github.com/NandoSerrano85/permission-aware-MCP-server/internal/ports"
+	"github.com/NandoSerrano85/permission-aware-MCP-server/internal/telemetry"
 )
 
 // Changed is said when the ticketing system refuses a write because the ticket moved on.
@@ -39,6 +41,7 @@ func Bearer(token string) Sign {
 
 // Caller makes the calls of one ticketing system as one account.
 type Caller struct {
+	System string // its name, for a trace
 	Base   string // https://<host>, with a path before every call's own if the system has one
 	Client *http.Client
 	Sign   Sign
@@ -91,17 +94,21 @@ func NewRequest(method, address string, body []byte) (*http.Request, error) {
 
 // JSON sends one request and returns the answer's JSON. It is nil for an answer with no
 // body, and for a 404 when missingIsNil. body, when not nil, is sent as JSON. path is put
-// after Base as it is, so everything in it must be known to be safe there.
-func (c *Caller) JSON(method, path string, query url.Values, body any, missingIsNil bool) (any, error) {
+// after Base as it is, so everything in it must be known to be safe there. operation names
+// the call in a trace, which never holds the path.
+func (c *Caller) JSON(ctx context.Context, operation, method, path string, query url.Values, body any, missingIsNil bool) (any, error) {
 	for try := 1; ; try++ {
-		answer, err := c.once(method, path, query, body, missingIsNil)
+		answer, err := c.once(ctx, operation, method, path, query, body, missingIsNil)
 		if err == nil || c.Again == nil || !c.Again(err, try) {
 			return answer, err
 		}
 	}
 }
 
-func (c *Caller) once(method, path string, query url.Values, body any, missingIsNil bool) (any, error) {
+func (c *Caller) once(ctx context.Context, operation, method, path string, query url.Values, body any, missingIsNil bool) (_ any, err error) {
+	_, span := telemetry.Start(ctx, c.System+" "+method+" "+operation, telemetry.Client,
+		telemetry.Text("http.request.method", method), telemetry.Text("ticketmcp.backend.operation", operation))
+	defer span.Done(&err)
 	var content []byte
 	if body != nil {
 		content = []byte(domain.Result.Encode(body))
@@ -134,6 +141,7 @@ func (c *Caller) once(method, path string, query url.Values, body any, missingIs
 	if err != nil {
 		return nil, err
 	}
+	span.Set(telemetry.Number("http.response.status_code", answer.Status))
 	switch status := answer.Status; {
 	case status == http.StatusTooManyRequests:
 		return nil, &ports.RateLimitedError{RetryAfter: RetryAfter(answer.Header.Get("Retry-After"), c.Clock())}

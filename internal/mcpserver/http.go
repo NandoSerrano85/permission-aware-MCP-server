@@ -19,6 +19,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/NandoSerrano85/permission-aware-MCP-server/internal/domain"
+	"github.com/NandoSerrano85/permission-aware-MCP-server/internal/telemetry"
 )
 
 const (
@@ -69,7 +70,8 @@ func (p *Posts) closed() {
 	p.streams--
 }
 
-// ServeHTTP answers one HTTP request, whose body has been read and whose sender is known.
+// ServeHTTP answers one HTTP request, whose body has been read and whose sender is known. The
+// server's Service must be in the trace of the request.
 // The header that names the protocol's version says which of its eras the request is of.
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request, body []byte, shared *Posts) {
 	version := unnamedVersion
@@ -113,6 +115,11 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request, body []byte, 
 			respond(w, http.StatusBadRequest, failure(nil, unsupported(version)))
 			return
 		}
+		if !modern && m.method != "" { // and no response
+			params, _ := m.params.(domain.Object)
+			_, span := (&conversation{server: s, ctx: r.Context(), version: version}).trace(m, params)
+			span.End()
+		}
 		w.WriteHeader(http.StatusAccepted) // nothing a client can notify of means anything here
 		return
 	}
@@ -128,7 +135,7 @@ func (s *Server) exchange(w http.ResponseWriter, r *http.Request, m *message, mo
 	var reply domain.Object
 	c := &conversation{
 		// Whoever sends it, a request is taken to come after its handshake.
-		server: s, opened: true, modern: modern, accepted: true, version: version,
+		server: s, ctx: r.Context(), opened: true, modern: modern, accepted: true, version: version,
 		running: map[string]*pending{}, broken: make(chan struct{}), slots: shared.slots,
 		answered: func(message domain.Object) { reply = message },
 	}
@@ -139,14 +146,17 @@ func (s *Server) exchange(w http.ResponseWriter, r *http.Request, m *message, mo
 		refused = checkRoute(r.Header, m.method, params)
 		routed = refused == nil
 	}
-	if routed {
-		refused = c.admit(m, params, version)
-	}
-	if refused == nil && m.method == "subscriptions/listen" {
-		s.stream(w, r, c, m.id, params, shared)
+	switch {
+	case !routed:
+		c.turnAway(m, params, refused)
+	case m.method == "subscriptions/listen" && c.admit(m, params) == nil:
+		_, span := c.trace(m, params)
+		defer span.Done(nil)
+		s.stream(w, r, span, m.id, params, shared)
 		return
+	default:
+		c.serve(m, params)
 	}
-	c.serve(m, params, refused)
 	_ = c.finish()
 	status := http.StatusOK
 	if modern {
@@ -364,9 +374,11 @@ func plain(value string) (text string, ok bool) {
 
 // stream opens a subscription. Nothing this server lists ever changes, so all it sends is
 // the acknowledgement, and then signs of life until the client or the server goes.
-func (s *Server) stream(w http.ResponseWriter, r *http.Request, c *conversation, id any, params domain.Object, shared *Posts) {
+func (s *Server) stream(w http.ResponseWriter, r *http.Request, span telemetry.Span, id any, params domain.Object, shared *Posts) {
 	if !shared.open() {
-		respond(w, http.StatusOK, failure(id, fault(codeInternal, "Subscription limit reached")))
+		refused := fault(codeInternal, "Subscription limit reached")
+		markRefused(span, refused)
+		respond(w, http.StatusOK, failure(id, refused))
 		return
 	}
 	defer shared.closed()

@@ -6,6 +6,7 @@ package servicenow_test
 // cannot hold. None of it shows that a live instance accepts these requests.
 
 import (
+	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
@@ -326,16 +327,16 @@ func TestItSendsAndReadsWhatThePythonAdapterDoes(t *testing.T) {
 			a := c.Arguments
 			switch c.Operation {
 			case "search_tickets":
-				result, err = backend.SearchTickets(a.Text, a.Limit, a.Groups, a.Offset)
+				result, err = backend.SearchTickets(context.Background(), a.Text, a.Limit, a.Groups, a.Offset)
 			case "get_ticket":
-				result, err = backend.GetTicket(a.Number)
+				result, err = backend.GetTicket(context.Background(), a.Number)
 			case "search_knowledge":
-				result, err = backend.SearchKnowledge(a.Text, a.Limit)
+				result, err = backend.SearchKnowledge(context.Background(), a.Text, a.Limit)
 			case "update_ticket":
-				result, err = backend.UpdateTicket(a.Ticket, domain.Change{WorkNote: a.WorkNote, State: a.State})
+				result, err = backend.UpdateTicket(context.Background(), a.Ticket, domain.Change{WorkNote: a.WorkNote, State: a.State})
 			case "read_back":
 				var after *domain.AfterWrite
-				if after, err = backend.ReadBack(a.Ticket, a.Marker); after != nil {
+				if after, err = backend.ReadBack(context.Background(), a.Ticket, a.Marker); after != nil {
 					result = afterWrite{after.Ticket, after.NoteFound, after.Exposed}
 				} else {
 					result = (*afterWrite)(nil)
@@ -385,16 +386,16 @@ func TestAnAnswerInAShapeThatIsNotATicketsIsRefused(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			backend := shared(t, &instance{answers: []answer{ok(body)}})
-			_, err := backend.GetTicket("INC0010001")
+			_, err := backend.GetTicket(context.Background(), "INC0010001")
 			refused(t, err, "ticketing system returned an unexpected response")
-			_, err = backend.ReadBack(domain.Ticket{SysID: "abc123"}, "chg_1")
+			_, err = backend.ReadBack(context.Background(), domain.Ticket{SysID: "abc123"}, "chg_1")
 			refused(t, err, "ticketing system returned an unexpected response")
 		})
 	}
 	backend := shared(t, &instance{answers: []answer{ok(`{"result":[` + row + `]}`)}})
-	_, err := backend.UpdateTicket(domain.Ticket{SysID: "abc123"}, domain.Change{})
+	_, err := backend.UpdateTicket(context.Background(), domain.Ticket{SysID: "abc123"}, domain.Change{})
 	refused(t, err, "ticketing system returned an unexpected response")
-	_, err = shared(t, &instance{answers: []answer{ok(`{"result":[{"number":"KB1","text":[1]}]}`)}}).SearchKnowledge("x", 1)
+	_, err = shared(t, &instance{answers: []answer{ok(`{"result":[{"number":"KB1","text":[1]}]}`)}}).SearchKnowledge(context.Background(), "x", 1)
 	refused(t, err, "ticketing system returned an unexpected response")
 }
 
@@ -404,10 +405,10 @@ func TestAnAnswerThatIsTooLongIsRefused(t *testing.T) {
 		`{"result":[],"padding":"` + strings.Repeat("x", httpcall.LongestAnswer) + `"}`,
 		`{"result":[` + row + `]}` + strings.Repeat(" ", httpcall.LongestAnswer),
 	} {
-		_, err := shared(t, &instance{answers: []answer{ok(long)}}).GetTicket("INC0010001")
+		_, err := shared(t, &instance{answers: []answer{ok(long)}}).GetTicket(context.Background(), "INC0010001")
 		refused(t, err, "ticketing system returned an unexpected response")
 	}
-	found, err := shared(t, &instance{answers: []answer{ok(`{"result":[` + row + `]}` + strings.Repeat(" ", 1<<20))}}).GetTicket("INC0010001")
+	found, err := shared(t, &instance{answers: []answer{ok(`{"result":[` + row + `]}` + strings.Repeat(" ", 1<<20))}}).GetTicket(context.Background(), "INC0010001")
 	if err != nil || found == nil {
 		t.Fatal(err)
 	}
@@ -437,7 +438,7 @@ func (p pouring) RoundTrip(request *http.Request) (*http.Response, error) {
 func TestAnAnswerWithoutEndIsReadOnlyAsFarAsTheLimit(t *testing.T) {
 	body := &endless{}
 	backend := must(servicenow.New(instanceURL, "svc_user", "not-a-real-password", servicenow.Options{Transport: pouring{body}}))
-	_, err := backend.GetTicket("INC0010001")
+	_, err := backend.GetTicket(context.Background(), "INC0010001")
 	refused(t, err, "ticketing system returned an unexpected response")
 	if body.read > httpcall.LongestAnswer+1<<20 {
 		t.Fatalf("%d bytes were read", body.read)
@@ -452,22 +453,22 @@ func TestATicketWhoseIdIsNotOneIsNeitherWrittenNorReadBack(t *testing.T) {
 		"abc/../../sys_user/1", "abc?sysparm_fields=x", "abc#x", "a b", "a%2Fb", "..", "", "abc^ORsys_idISNOTEMPTY",
 		"abc=1", "abc&x=1", "abc\n", "abc.1", "abc:1", "javascript:gs.nil()", "é",
 	} {
-		_, err := backend.UpdateTicket(domain.Ticket{SysID: id}, domain.Change{WorkNote: &note})
+		_, err := backend.UpdateTicket(context.Background(), domain.Ticket{SysID: id}, domain.Change{WorkNote: &note})
 		refused(t, err, "ticketing system returned an unexpected response")
-		_, err = backend.ReadBack(domain.Ticket{SysID: id}, "chg_1")
+		_, err = backend.ReadBack(context.Background(), domain.Ticket{SysID: id}, "chg_1")
 		refused(t, err, "ticketing system returned an unexpected response")
 	}
 	equal(t, len(stand.sent()), 0)
-	if _, err := backend.UpdateTicket(domain.Ticket{SysID: "0a1B2c"}, domain.Change{WorkNote: &note}); err != nil {
+	if _, err := backend.UpdateTicket(context.Background(), domain.Ticket{SysID: "0a1B2c"}, domain.Change{WorkNote: &note}); err != nil {
 		t.Fatal(err)
 	}
 	equal(t, stand.sent()[0].raw, "/api/now/table/incident/0a1B2c")
 	// One an admin wrote by hand is still an id, and is sent as it reads.
 	const byHand = "imported_2024-0001"
-	if _, err := backend.UpdateTicket(domain.Ticket{SysID: byHand}, domain.Change{WorkNote: &note}); err != nil {
+	if _, err := backend.UpdateTicket(context.Background(), domain.Ticket{SysID: byHand}, domain.Change{WorkNote: &note}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := backend.ReadBack(domain.Ticket{SysID: byHand}, "chg_1"); err != nil {
+	if _, err := backend.ReadBack(context.Background(), domain.Ticket{SysID: byHand}, "chg_1"); err != nil {
 		t.Fatal(err)
 	}
 	equal(t, stand.sent()[1].raw, "/api/now/table/incident/"+byHand)
@@ -486,16 +487,16 @@ func TestAFailureToReachTheInstanceNamesNoAddressAndNoCredential(t *testing.T) {
 		"NetworkError":        errors.New(told),
 	} {
 		t.Run(kind, func(t *testing.T) {
-			_, err := shared(t, &instance{fail: failure}).SearchTickets("x", 1, []string{"Service Desk"}, 0)
+			_, err := shared(t, &instance{fail: failure}).SearchTickets(context.Background(), "x", 1, []string{"Service Desk"}, 0)
 			equal(t, err.Error(), "ticketing system unreachable ("+kind+")")
 			if errors.Unwrap(err) != nil {
 				t.Fatal("the cause, which may hold the address, is passed on")
 			}
-			_, err = perUser(t, &instance{fail: failure}, nil).For("alice").GetTicket("INC0010001")
+			_, err = perUser(t, &instance{fail: failure}, nil).For("alice").GetTicket(context.Background(), "INC0010001")
 			equal(t, err.Error(), "ticketing system unreachable ("+kind+")")
 		})
 	}
-	_, err := shared(t, &instance{fail: &net.DNSError{Err: "no such host", Name: "dev00000.service-now.com"}}).GetTicket("INC0010001")
+	_, err := shared(t, &instance{fail: &net.DNSError{Err: "no such host", Name: "dev00000.service-now.com"}}).GetTicket(context.Background(), "INC0010001")
 	equal(t, err.Error(), "ticketing system unreachable (ConnectError)")
 }
 
@@ -525,7 +526,7 @@ func TestCredentialsAreOnlyEverSentToAServiceNowHostOverTLS(t *testing.T) {
 		if err != nil {
 			t.Fatalf("%q: %v", address, err)
 		}
-		if _, err := backend.GetTicket("INC0010001"); err != nil {
+		if _, err := backend.GetTicket(context.Background(), "INC0010001"); err != nil {
 			t.Fatal(err)
 		}
 		equal(t, stand.sent()[0].Path, "/api/now/table/incident")
@@ -544,7 +545,7 @@ func TestMissingCredentialsAreRefusedAndNothingPrintsWhatIsHidden(t *testing.T) 
 	stand := &instance{answers: []answer{rows}, tokens: []answer{ok(`{"access_token":"tok-1","expires_in":1800}`)}}
 	everyone := perUser(t, stand, nil)
 	alice := everyone.For("alice")
-	if _, err := alice.GetTicket("INC0010001"); err != nil {
+	if _, err := alice.GetTicket(context.Background(), "INC0010001"); err != nil {
 		t.Fatal(err)
 	}
 	for _, value := range []any{shared(t, stand), everyone, alice, everyone.For("carol")} {
@@ -568,7 +569,7 @@ func TestARedirectIsNotFollowedThroughTheRealClient(t *testing.T) {
 		}
 		return &answer{Status: 307, Headers: map[string]string{"Location": instanceURL + "/elsewhere"}}
 	}}
-	_, err := shared(t, stand).GetTicket("INC0010001")
+	_, err := shared(t, stand).GetTicket(context.Background(), "INC0010001")
 	refused(t, err, "unexpected response")
 	equal(t, len(stand.sent()), 1)
 	equal(t, elsewhere, 0)
@@ -581,9 +582,9 @@ func TestAnAnswerOfVeryManySmallValuesIsRefused(t *testing.T) {
 		`{"result":[` + strings.Repeat(`{"number":"INC1"},`, 1<<17) + `{}]}`,
 	} {
 		backend := shared(t, &instance{answers: []answer{ok(many)}})
-		_, err := backend.SearchTickets("x", 1, []string{"Service Desk"}, 0)
+		_, err := backend.SearchTickets(context.Background(), "x", 1, []string{"Service Desk"}, 0)
 		refused(t, err, "ticketing system returned an unexpected response")
-		_, err = backend.SearchKnowledge("x", 1)
+		_, err = backend.SearchKnowledge(context.Background(), "x", 1)
 		refused(t, err, "ticketing system returned an unexpected response")
 	}
 }
@@ -634,7 +635,7 @@ func TestEachPersonIsExchangedForTheirOwnToken(t *testing.T) {
 	stand := issuing(nil)
 	everyone := perUser(t, stand, nil)
 	for _, user := range []string{"alice", "bob", "alice"} {
-		if _, err := everyone.For(user).GetTicket("INC0010001"); err != nil {
+		if _, err := everyone.For(user).GetTicket(context.Background(), "INC0010001"); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -671,7 +672,7 @@ func TestATokenIsReusedUntilShortlyBeforeItExpires(t *testing.T) {
 	alice := perUser(t, stand, at.read).For("alice")
 	read := func(exchanges int) {
 		t.Helper()
-		if _, err := alice.GetTicket("INC0010001"); err != nil {
+		if _, err := alice.GetTicket(context.Background(), "INC0010001"); err != nil {
 			t.Fatal(err)
 		}
 		equal(t, len(stand.calls("/oauth_token.do")), exchanges)
@@ -692,7 +693,7 @@ func TestFirstCallsAtTheSameTimeExchangeOneToken(t *testing.T) {
 	for range 8 {
 		together.Go(func() {
 			<-start
-			if _, err := everyone.For("alice").GetTicket("INC0010001"); err != nil {
+			if _, err := everyone.For("alice").GetTicket(context.Background(), "INC0010001"); err != nil {
 				t.Error(err)
 			}
 		})
@@ -707,11 +708,11 @@ func TestARefusedTokenIsExchangedOnceAndTheCallTriedOnceMore(t *testing.T) {
 	var refuse []string
 	stand := issuing(&refuse)
 	alice := perUser(t, stand, nil).For("alice")
-	if _, err := alice.GetTicket("INC0010001"); err != nil {
+	if _, err := alice.GetTicket(context.Background(), "INC0010001"); err != nil {
 		t.Fatal(err)
 	}
 	refuse = append(refuse, "tok-alice.smith@example.com-1")
-	found, err := alice.GetTicket("INC0010001")
+	found, err := alice.GetTicket(context.Background(), "INC0010001")
 	if err != nil || found == nil {
 		t.Fatal(err)
 	}
@@ -719,13 +720,13 @@ func TestARefusedTokenIsExchangedOnceAndTheCallTriedOnceMore(t *testing.T) {
 	table := stand.calls("table")
 	equal(t, *table[len(table)-1].Authorization, "Bearer tok-alice.smith@example.com-2")
 	refuse = append(refuse, "tok-alice.smith@example.com-2", "tok-alice.smith@example.com-3")
-	_, err = alice.GetTicket("INC0010001")
+	_, err = alice.GetTicket(context.Background(), "INC0010001")
 	refused(t, err, "refused the account")
 	equal(t, len(stand.calls("/oauth_token.do")), 3) // one more try, not a loop
 	// A write is sent again whole.
 	refuse = []string{"tok-alice.smith@example.com-3"}
 	note := "a note"
-	if _, err := alice.UpdateTicket(domain.Ticket{SysID: "abc123"}, domain.Change{WorkNote: &note}); err == nil {
+	if _, err := alice.UpdateTicket(context.Background(), domain.Ticket{SysID: "abc123"}, domain.Change{WorkNote: &note}); err == nil {
 		t.Fatal("the stand-in's list was read as a ticket")
 	}
 	table = stand.calls("table")
@@ -774,7 +775,7 @@ func TestCallsRefusedAtTheSameTimeExchangeOneNewToken(t *testing.T) {
 	stand := &refusing{both: make(chan struct{})}
 	alice := must(servicenow.NewPerUser(instanceURL, clientID, secret, key, keyID, people,
 		servicenow.Options{Transport: stand})).For("alice")
-	if _, err := alice.GetTicket("INC0010001"); err != nil {
+	if _, err := alice.GetTicket(context.Background(), "INC0010001"); err != nil {
 		t.Fatal(err)
 	}
 	stand.mu.Lock()
@@ -783,7 +784,7 @@ func TestCallsRefusedAtTheSameTimeExchangeOneNewToken(t *testing.T) {
 	var together sync.WaitGroup
 	for range 2 {
 		together.Go(func() {
-			if found, err := alice.GetTicket("INC0010001"); err != nil || found == nil {
+			if found, err := alice.GetTicket(context.Background(), "INC0010001"); err != nil || found == nil {
 				t.Error(err)
 			}
 		})
@@ -796,7 +797,7 @@ func TestCallsRefusedAtTheSameTimeExchangeOneNewToken(t *testing.T) {
 
 func TestARefusedExchangeSaysSoWithoutTheSecretOrTheReply(t *testing.T) {
 	stand := &instance{answers: []answer{rows}, tokens: []answer{{Status: 401, Body: `{"error":"echo ` + secret + `"}`}}}
-	_, err := perUser(t, stand, nil).For("alice").GetTicket("INC0010001")
+	_, err := perUser(t, stand, nil).For("alice").GetTicket(context.Background(), "INC0010001")
 	refused(t, err, "would not issue a token for this user (HTTP 401)")
 	if strings.Contains(err.Error(), secret) || strings.Contains(err.Error(), "echo") {
 		t.Fatal(err)
@@ -813,7 +814,7 @@ func TestTheRequestForATokenFollowsNoRedirectEither(t *testing.T) {
 			}
 			return nil
 		}}
-		_, err := perUser(t, stand, nil).For("alice").GetTicket("INC0010001")
+		_, err := perUser(t, stand, nil).For("alice").GetTicket(context.Background(), "INC0010001")
 		refused(t, err, fmt.Sprintf("would not issue a token for this user (HTTP %d)", status))
 		requests := stand.sent()
 		equal(t, len(requests), 1)
@@ -828,12 +829,12 @@ func TestATokenAnswerThatIsTooLongOrHoldsTooMuchIsNotAToken(t *testing.T) {
 		`{` + token + `}` + strings.Repeat(" ", 64<<10),
 	} {
 		stand := &instance{answers: []answer{rows}, tokens: []answer{ok(body)}}
-		_, err := perUser(t, stand, nil).For("alice").GetTicket("INC0010001")
+		_, err := perUser(t, stand, nil).For("alice").GetTicket(context.Background(), "INC0010001")
 		refused(t, err, "ticketing system returned an unexpected token response")
 		equal(t, len(stand.calls("table")), 0)
 	}
 	stand := &instance{answers: []answer{rows}, tokens: []answer{ok(`{` + token + `}` + strings.Repeat(" ", 32<<10))}}
-	if _, err := perUser(t, stand, nil).For("alice").GetTicket("INC0010001"); err != nil {
+	if _, err := perUser(t, stand, nil).For("alice").GetTicket(context.Background(), "INC0010001"); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -857,7 +858,7 @@ func TestManyPeopleAtOnceEachCallAsThemselvesAndNobodyElse(t *testing.T) {
 		for range 6 {
 			together.Go(func() {
 				for range 20 {
-					_, err := everyone.For(user).GetTicket(number)
+					_, err := everyone.For(user).GetTicket(context.Background(), number)
 					if user == "carol" { // who has no account
 						if err == nil || !strings.Contains(err.Error(), "no ServiceNow account") {
 							t.Errorf("carol: %v", err)
@@ -895,11 +896,11 @@ func TestAUserWithoutAServiceNowAccountReachesNothing(t *testing.T) {
 	stand := issuing(nil)
 	nobody := perUser(t, stand, nil).For("carol")
 	note := "x"
-	_, search := nobody.SearchTickets("wifi", 5, []string{"Service Desk"}, 0)
-	_, get := nobody.GetTicket("INC0010001")
-	_, knowledge := nobody.SearchKnowledge("wifi", 5)
-	_, update := nobody.UpdateTicket(domain.Ticket{}, domain.Change{WorkNote: &note})
-	_, readBack := nobody.ReadBack(domain.Ticket{}, "chg_1")
+	_, search := nobody.SearchTickets(context.Background(), "wifi", 5, []string{"Service Desk"}, 0)
+	_, get := nobody.GetTicket(context.Background(), "INC0010001")
+	_, knowledge := nobody.SearchKnowledge(context.Background(), "wifi", 5)
+	_, update := nobody.UpdateTicket(context.Background(), domain.Ticket{}, domain.Change{WorkNote: &note})
+	_, readBack := nobody.ReadBack(context.Background(), domain.Ticket{}, "chg_1")
 	for _, err := range []error{search, get, knowledge, update, readBack} {
 		refused(t, err, "no ServiceNow account is configured for this user")
 	}
@@ -907,7 +908,7 @@ func TestAUserWithoutAServiceNowAccountReachesNothing(t *testing.T) {
 	// A user whose account is written as nothing has none.
 	empty := must(servicenow.NewPerUser(instanceURL, clientID, secret, key, keyID, map[string]string{"dave": ""},
 		servicenow.Options{Transport: stand}))
-	_, err := empty.For("dave").GetTicket("INC0010001")
+	_, err := empty.For("dave").GetTicket(context.Background(), "INC0010001")
 	refused(t, err, "no ServiceNow account")
 	equal(t, len(stand.sent()), 0)
 }
@@ -955,7 +956,7 @@ func TestAnApprovedWriteIsMadeAsThePersonWhoAsked(t *testing.T) {
 		t.Fatal(err)
 	}
 	id, _ := preview.Get("change_id")
-	token := must(service.Approve(state, id.(string), "bob", policy.Limits, now))
+	token := must(service.Approve(context.Background(), state, id.(string), "bob", policy.Limits, now))
 	result, err := alice.CommitChange(id.(string), token)
 	if err != nil {
 		t.Fatal(err)

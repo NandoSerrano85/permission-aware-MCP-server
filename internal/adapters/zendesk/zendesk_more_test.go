@@ -4,6 +4,7 @@ package zendesk_test
 // when something fails, and calls made at the same time.
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -108,9 +109,9 @@ func TestARedirectIsNotFollowed(t *testing.T) {
 			return &standin.Answer{Status: status, Headers: map[string]string{"Location": "https://evil.example.test/api/v2/tickets/1234"}}
 		}}
 		backend := withToken(t, system)
-		_, err := backend.GetTicket("1234")
+		_, err := backend.GetTicket(context.Background(), "1234")
 		refused(t, err, fmt.Sprintf("ticketing system returned HTTP %d", status))
-		_, err = backend.UpdateTicket(domain.Ticket{SysID: "1234"}, domain.Change{WorkNote: &note})
+		_, err = backend.UpdateTicket(context.Background(), domain.Ticket{SysID: "1234"}, domain.Change{WorkNote: &note})
 		refused(t, err, fmt.Sprintf("ticketing system returned HTTP %d", status))
 		requests := system.Sent()
 		if len(requests) != 2 || requests[0].To != site || requests[1].To != site {
@@ -125,7 +126,7 @@ func TestTheRequestForATokenFollowsNoRedirectEither(t *testing.T) {
 		system := &standin.System{Handle: func(standin.Sent) *standin.Answer {
 			return &standin.Answer{Status: status, Headers: map[string]string{"Location": "https://evil.example.test/oauth/tokens"}}
 		}}
-		_, err := withClient(t, system).GetTicket("1234")
+		_, err := withClient(t, system).GetTicket(context.Background(), "1234")
 		refused(t, err, fmt.Sprintf("gave no token for the OAuth client (HTTP %d)", status))
 		requests := system.Sent()
 		if len(requests) != 1 || requests[0].To != site || requests[0].Path != "/oauth/tokens" {
@@ -137,10 +138,10 @@ func TestTheRequestForATokenFollowsNoRedirectEither(t *testing.T) {
 func TestTheSecretIsSentOnlyToAskForAToken(t *testing.T) {
 	system := &standin.System{Handle: (&account{}).handle}
 	backend, note := withClient(t, system), "n"
-	if _, err := backend.GetTicket("1234"); err != nil {
+	if _, err := backend.GetTicket(context.Background(), "1234"); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := backend.UpdateTicket(domain.Ticket{SysID: "1234"}, domain.Change{WorkNote: &note}); err != nil {
+	if _, err := backend.UpdateTicket(context.Background(), domain.Ticket{SysID: "1234"}, domain.Change{WorkNote: &note}); err != nil {
 		t.Fatal(err)
 	}
 	requests := system.Sent()
@@ -170,7 +171,7 @@ func TestFirstCallsAtTheSameTimeFetchOneTokenAndReadTheGroupsOnce(t *testing.T) 
 	var wait sync.WaitGroup
 	for range 24 {
 		wait.Go(func() {
-			found, err := backend.GetTicket("1234")
+			found, err := backend.GetTicket(context.Background(), "1234")
 			if err != nil || found.AssignmentGroup != "Support" {
 				t.Errorf("%+v %v", found, err)
 			}
@@ -223,7 +224,7 @@ func TestCallsRefusedAtTheSameTimeFetchOneNewToken(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := backend.GetTicket("1234"); err != nil {
+	if _, err := backend.GetTicket(context.Background(), "1234"); err != nil {
 		t.Fatal(err)
 	}
 	zendeskAccount.refuse("tok-1")
@@ -231,7 +232,7 @@ func TestCallsRefusedAtTheSameTimeFetchOneNewToken(t *testing.T) {
 	var wait sync.WaitGroup
 	for range 24 {
 		wait.Go(func() {
-			if _, err := backend.GetTicket("1234"); err != nil {
+			if _, err := backend.GetTicket(context.Background(), "1234"); err != nil {
 				t.Error(err)
 			}
 		})
@@ -242,13 +243,13 @@ func TestCallsRefusedAtTheSameTimeFetchOneNewToken(t *testing.T) {
 	}
 	// A new token that is refused as well is not replaced again: the call fails.
 	zendeskAccount.refuse("tok-2")
-	if _, err := backend.GetTicket("1234"); err != nil {
+	if _, err := backend.GetTicket(context.Background(), "1234"); err != nil {
 		t.Fatal(err) // tok-2 is refused, tok-3 fetched, and the call made once more
 	}
 	zendeskAccount.mu.Lock()
 	zendeskAccount.refused = map[string]bool{"tok-3": true, "tok-4": true}
 	zendeskAccount.mu.Unlock()
-	_, err = backend.GetTicket("1234")
+	_, err = backend.GetTicket(context.Background(), "1234")
 	refused(t, err, "refused the account's credentials or role")
 	if asked := count(system.Sent(), "/oauth/tokens"); asked != 4 {
 		t.Fatalf("%d requests for a token", asked)
@@ -262,14 +263,14 @@ func TestATokenAnswerThatIsTooLongIsNotAToken(t *testing.T) {
 		`{` + held + `}` + strings.Repeat(" ", 64<<10),
 	} {
 		system := &standin.System{Answers: []standin.Answer{standin.OK(body)}}
-		_, err := withClient(t, system).GetTicket("1234")
+		_, err := withClient(t, system).GetTicket(context.Background(), "1234")
 		refused(t, err, "ticketing system returned an unexpected response")
 		if len(system.Sent()) != 1 {
 			t.Fatal("a call was made with it")
 		}
 	}
 	system := &standin.System{Answers: []standin.Answer{standin.OK(`{` + held + `}` + strings.Repeat(" ", 32<<10)), standin.OK(`{"ticket":{"id":1,"status":"open","updated_at":"u"}}`)}}
-	if _, err := withClient(t, system).GetTicket("1234"); err != nil {
+	if _, err := withClient(t, system).GetTicket(context.Background(), "1234"); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -286,7 +287,7 @@ func TestAFailureToReachZendeskNamesNoAddressAndNoCredential(t *testing.T) {
 		"NetworkError":        errors.New(told),
 	} {
 		for _, backend := range []*zendesk.Backend{withToken(t, &standin.System{Fail: failure}), withClient(t, &standin.System{Fail: failure})} {
-			_, err := backend.SearchTickets("x", 1, []string{"Support"}, 0)
+			_, err := backend.SearchTickets(context.Background(), "x", 1, []string{"Support"}, 0)
 			if err == nil || err.Error() != "ticketing system unreachable ("+kind+")" || errors.Unwrap(err) != nil {
 				t.Fatalf("%s: %v", kind, err)
 			}
@@ -321,7 +322,7 @@ func TestCredentialsAreOnlyEverSentToAZendeskHostOverTLS(t *testing.T) {
 		if err != nil {
 			t.Fatalf("%q: %v", address, err)
 		}
-		if _, err := backend.GetTicket("1234"); err != nil {
+		if _, err := backend.GetTicket(context.Background(), "1234"); err != nil {
 			t.Fatal(err)
 		}
 		for _, request := range system.Sent() {
@@ -335,7 +336,7 @@ func TestCredentialsAreOnlyEverSentToAZendeskHostOverTLS(t *testing.T) {
 func TestNothingPrintsWhatIsHidden(t *testing.T) {
 	system := &standin.System{Handle: (&account{}).handle}
 	fetching := withClient(t, system)
-	if _, err := fetching.GetTicket("1234"); err != nil {
+	if _, err := fetching.GetTicket(context.Background(), "1234"); err != nil {
 		t.Fatal(err)
 	}
 	for _, backend := range []*zendesk.Backend{withToken(t, system), fetching} {
@@ -357,12 +358,12 @@ func TestATicketWhoseIdIsNotOneIsNeitherReadNorWritten(t *testing.T) {
 		"12/../../users/1", "12?include=users", "12#x", "1 2", "1%2F2", "..", "", "0", "-4", "012", "12.json",
 		"12\n", "1234567890123", "１２", "12/comments",
 	} {
-		if _, err := backend.GetTicket(id); err == nil {
+		if _, err := backend.GetTicket(context.Background(), id); err == nil {
 			t.Fatalf("%q is read", id)
 		}
-		_, err := backend.UpdateTicket(domain.Ticket{SysID: id}, domain.Change{WorkNote: &note})
+		_, err := backend.UpdateTicket(context.Background(), domain.Ticket{SysID: id}, domain.Change{WorkNote: &note})
 		refused(t, err, "ticketing system returned an unexpected response")
-		_, err = backend.ReadBack(domain.Ticket{Number: id, SysID: "1234"}, "chg_1")
+		_, err = backend.ReadBack(context.Background(), domain.Ticket{Number: id, SysID: "1234"}, "chg_1")
 		refused(t, err, "ticketing system returned an unexpected response")
 	}
 	if sent := system.Sent(); len(sent) != 0 {
@@ -372,7 +373,7 @@ func TestATicketWhoseIdIsNotOneIsNeitherReadNorWritten(t *testing.T) {
 	// not read.
 	for _, id := range []string{"0", "-4", "1234567890123"} {
 		odd := &standin.System{Answers: []standin.Answer{standin.OK(strings.Replace(oneTicket, `"id":1234`, `"id":`+id, 1)), standin.OK(groups)}}
-		_, err := withToken(t, odd).ReadBack(domain.Ticket{Number: "1234", SysID: "1234"}, "chg_1")
+		_, err := withToken(t, odd).ReadBack(context.Background(), domain.Ticket{Number: "1234", SysID: "1234"}, "chg_1")
 		refused(t, err, "ticketing system returned an unexpected response")
 		if count(odd.Sent(), "/api/v2/tickets/1234") != 1 || len(odd.Sent()) != 2 {
 			t.Fatalf("%s: %+v", id, odd.Sent())
@@ -384,13 +385,13 @@ func TestAnIdThatIsNotAWholeNumberIsNotOne(t *testing.T) {
 	// The Python server reads each of these as a number. Here an id is what Zendesk sends.
 	for _, id := range []string{`"1234"`, `1234.0`, `12e2`, `true`, `[1234]`, `99999999999999999999`, `null`} {
 		body := `{"ticket":{"id":` + id + `,"status":"open","updated_at":"u"}}`
-		_, err := withToken(t, &standin.System{Answers: []standin.Answer{standin.OK(body)}}).GetTicket("1234")
+		_, err := withToken(t, &standin.System{Answers: []standin.Answer{standin.OK(body)}}).GetTicket(context.Background(), "1234")
 		refused(t, err, "ticketing system returned an unexpected response")
 		if id == "null" {
 			continue
 		}
 		body = `{"ticket":{"id":1,"group_id":` + id + `,"status":"open","updated_at":"u"}}`
-		_, err = withToken(t, &standin.System{Answers: []standin.Answer{standin.OK(body)}}).GetTicket("1234")
+		_, err = withToken(t, &standin.System{Answers: []standin.Answer{standin.OK(body)}}).GetTicket(context.Background(), "1234")
 		refused(t, err, "ticketing system returned an unexpected response")
 	}
 }

@@ -10,12 +10,14 @@ import (
 	"net/url"
 	"os"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
 	"github.com/NandoSerrano85/permission-aware-MCP-server/internal/domain"
 	"github.com/NandoSerrano85/permission-aware-MCP-server/internal/mcpserver"
 	"github.com/NandoSerrano85/permission-aware-MCP-server/internal/service"
+	"github.com/NandoSerrano85/permission-aware-MCP-server/internal/telemetry"
 )
 
 // Handler serves the MCP endpoint, the document that names its authorization server, and
@@ -118,7 +120,7 @@ func (t *Tenants) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	logged(t.log, w, r, func(w http.ResponseWriter, _ *http.Request) { plain(w, http.StatusNotFound, "Not Found") })
+	logged(t.log, w, r, "", func(w http.ResponseWriter, _ *http.Request) { plain(w, http.StatusNotFound, "Not Found") })
 }
 
 // Names are the tenants served, in the order of their names.
@@ -199,24 +201,65 @@ func inLog(user string) string {
 // subscription's when it ends. No header is ever logged, since that is where the token is,
 // and no query. The path is the client's own text: it is cut short, and the log's handler
 // quotes it, so it cannot start a line of its own.
-func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) { logged(h.log, w, r, h.route) }
+func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	logged(h.log, w, r, h.named(r.URL.Path), h.route)
+}
 
-func logged(log *slog.Logger, w http.ResponseWriter, r *http.Request, answers http.HandlerFunc) {
+// named is a path of this server's own as a trace names it, or "" for any other: that is
+// the client's own text, or holds the id of a change.
+func (h *Handler) named(path string) string {
+	if path == h.prefix+mcpPath || path == metadataPath+h.prefix+mcpPath ||
+		(h.slack != nil && path == h.slack.path) || (h.page != nil && h.page.fixed(path)) {
+		return path
+	}
+	return ""
+}
+
+// followed begins the span of a request, under the caller's if it names one, and returns
+// the request in it. route is "" for a path that is not to be named.
+func followed(r *http.Request, method, route string) (*http.Request, telemetry.Span) {
+	about := []telemetry.Attribute{telemetry.Text("http.request.method", method)}
+	name := method
+	if route != "" {
+		name += " " + route
+		about = append(about, telemetry.Text("http.route", route))
+	}
+	ctx := r.Context()
+	if parents := r.Header.Values("Traceparent"); len(parents) == 1 { // the standard allows no more
+		ctx = telemetry.From(ctx, parents[0])
+	}
+	ctx, span := telemetry.Start(ctx, name, telemetry.Server, about...)
+	return r.WithContext(ctx), span
+}
+
+func logged(log *slog.Logger, w http.ResponseWriter, r *http.Request, route string, answers http.HandlerFunc) {
 	began := time.Now()
 	answer := &recorder{ResponseWriter: w}
+	method, known := r.Method, slices.Contains(loggedMethods, r.Method)
+	if !known {
+		method = "OTHER"
+	}
+	status := func() int {
+		if answer.status == 0 { // nothing was written, which the HTTP server sends as this
+			return http.StatusOK
+		}
+		return answer.status
+	}
 	defer func() {
-		status := answer.status
-		if status == 0 { // nothing was written, which the HTTP server sends as this
-			status = http.StatusOK
-		}
-		method := r.Method
-		if !slices.Contains(loggedMethods, method) {
-			method = "OTHER"
-		}
-		log.Info("request", "method", method, "path", domain.Truncate(r.URL.Path, 200), "status", status,
+		log.Info("request", "method", method, "path", domain.Truncate(r.URL.Path, 200), "status", status(),
 			"user", inLog(answer.user), "ms", time.Since(began).Milliseconds(), "from", r.RemoteAddr)
 	}()
+	inTrace := method
+	if !known {
+		inTrace = "_OTHER" // the word OpenTelemetry has for it
+	}
+	r, span := followed(r, inTrace, route)
+	defer span.Done(nil)
 	answers(answer, r)
+	span.Set(telemetry.Number("http.response.status_code", status()))
+	if status() >= http.StatusInternalServerError {
+		span.Fail(strconv.Itoa(status()))
+	}
 }
 
 func (h *Handler) route(w http.ResponseWriter, r *http.Request) {
@@ -303,7 +346,7 @@ func (h *Handler) serveMCP(w http.ResponseWriter, r *http.Request) {
 	if answer, noted := w.(*recorder); noted {
 		answer.user = user
 	}
-	calls := h.users.service(user, caller)
+	calls := h.users.service(user, caller).In(r.Context())
 	if h.needsStepUp(r, user, caller) {
 		if err := calls.RecordRefusal(domain.WriteTool, "step-up: the access token lacks the "+WriteScope+" scope"); err != nil {
 			h.log.Error("could not audit the refused call", "error", err)

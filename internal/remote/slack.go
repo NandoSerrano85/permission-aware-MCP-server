@@ -20,6 +20,7 @@ package remote
 // Slack's servers on the way: the terminal and the approval page keep it off them.
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -52,7 +53,7 @@ const (
 // SlackAnswers is the one call the endpoint makes to Slack.
 type SlackAnswers interface {
 	// Respond answers a press at the URL Slack gave with it, and at no other.
-	Respond(responseURL string, message domain.Object) error
+	Respond(ctx context.Context, responseURL string, message domain.Object) error
 }
 
 // Slack is what approving in Slack needs.
@@ -167,7 +168,7 @@ func (s *slackActions) serve(w http.ResponseWriter, r *http.Request) bool {
 	if !slack.IsResponseURL(answerAt) {
 		return refused("a press to be answered somewhere that is not Slack's")
 	}
-	replies, err := s.handle(w, press, action)
+	replies, err := s.handle(r.Context(), w, press, action)
 	if err != nil {
 		s.log.Error("a press in Slack could not use the state store", "error", err)
 		plain(w, http.StatusInternalServerError, "Internal Server Error")
@@ -179,7 +180,7 @@ func (s *slackActions) serve(w http.ResponseWriter, r *http.Request) bool {
 		s.gate.Lock() // never while finish waits: a WaitGroup is not to be added to then
 		s.sending.Add(1)
 		s.gate.Unlock()
-		go s.send(replies)
+		go s.send(r.Context(), replies) // which tells the trace, and does not stop it
 	}
 	return true
 }
@@ -298,7 +299,7 @@ func ephemeral(text string) domain.Object {
 
 // handle is what to send back about a press of the Approve button, and where. Nothing in
 // a payload makes it fail: an error is the state store's.
-func (s *slackActions) handle(w http.ResponseWriter, press, action domain.Object) ([]reply, error) {
+func (s *slackActions) handle(ctx context.Context, w http.ResponseWriter, press, action domain.Object) ([]reply, error) {
 	responseURL, _ := member(press, "response_url").(string)
 	answer := func(text string) []reply { return []reply{{responseURL, ephemeral(text)}} }
 	refuse := func(who, detail, text string) ([]reply, error) {
@@ -335,7 +336,7 @@ func (s *slackActions) handle(w http.ResponseWriter, press, action domain.Object
 	var progress service.Progress
 	// The server makes every id it stores in this form: no other is looked for.
 	if strings.HasPrefix(changeID, "chg_") && domain.Length(changeID) <= changeIDMax {
-		progress, err = service.ApproveAsShown(s.state, changeID, user, fingerprint, s.scopes.Limits, s.clock,
+		progress, err = service.ApproveAsShown(ctx, s.state, changeID, user, fingerprint, s.scopes.Limits, s.clock,
 			slackSession, slackSession)
 	}
 	var cannot service.ApprovalError
@@ -414,10 +415,10 @@ func (s *slackActions) privateAnswer(progress service.Progress) string {
 
 // send tells Slack what came of a press. What cannot be sent is logged: its reason never
 // holds the address or the message.
-func (s *slackActions) send(replies []reply) {
+func (s *slackActions) send(ctx context.Context, replies []reply) {
 	defer s.sending.Done()
 	for _, each := range replies {
-		if err := s.answers.Respond(each.url, each.message); err != nil {
+		if err := s.answers.Respond(ctx, each.url, each.message); err != nil {
 			s.log.Warn("Slack answer not sent", "reason", err)
 		}
 	}

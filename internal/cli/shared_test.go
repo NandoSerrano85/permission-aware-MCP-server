@@ -6,6 +6,7 @@ package cli
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -607,14 +608,14 @@ func TestAtStartupASiteInPassingTroubleIsAskedAgain(t *testing.T) {
 				site.mu.Lock()
 				site.trouble, site.only, site.asked = times(9, trouble), "", nil
 				site.mu.Unlock()
-				if _, err := backend.SearchTickets("printer", 5, []string{group}, 0); err == nil {
+				if _, err := backend.SearchTickets(context.Background(), "printer", 5, []string{group}, 0); err == nil {
 					t.Fatal("a search of a site in trouble found something")
 				}
 				number, id, note := "ITS-1", "101", "n"
 				if c.kind == "zendesk" {
 					number, id = "1234", "1234"
 				}
-				_, err := backend.UpdateTicket(domain.Ticket{SysID: id, Number: number, Version: "v0"}, domain.Change{WorkNote: &note})
+				_, err := backend.UpdateTicket(context.Background(), domain.Ticket{SysID: id, Number: number, Version: "v0"}, domain.Change{WorkNote: &note})
 				if err == nil {
 					t.Fatal("a change was written to a site in trouble")
 				}

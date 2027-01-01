@@ -5,6 +5,7 @@ package remote_test
 
 import (
 	"bytes"
+	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/hmac"
@@ -764,7 +765,7 @@ func TestAChangeIsBoundToTheUserWhoseTokenProposedIt(t *testing.T) {
 	if err := json.Unmarshal([]byte(text), &preview); err != nil {
 		t.Fatal(err)
 	}
-	approval, err := service.Approve(r.state, preview.ID, "operator", r.policy.Limits, now)
+	approval, err := service.Approve(context.Background(), r.state, preview.ID, "operator", r.policy.Limits, now)
 	if err != nil {
 		t.Fatal(err)
 	}

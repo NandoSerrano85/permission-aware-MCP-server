@@ -4,6 +4,7 @@ package service_test
 // own rules are tested in its repository, and the two are run together there.
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"path/filepath"
@@ -382,7 +383,7 @@ func TestAProposalGivesTheAgentNothingThatCouldApplyIt(t *testing.T) {
 		t.Error("a proposal has an approval token")
 	}
 	// The ticket server's ways to approve and commit do not reach a proposal.
-	_, err = service.RecordApproval(d.state, id, "ana", d.policy.Limits, d.clock, nil, "terminal")
+	_, err = service.RecordApproval(context.Background(), d.state, id, "ana", d.policy.Limits, d.clock, nil, "terminal")
 	refused(t, err, "a person approves it in the tracker's own inbox")
 	// Had a token been minted for it all the same, no commit would find the proposal.
 	token := "tok-" + domain.Random(12)

@@ -708,7 +708,8 @@ You get one span for each HTTP request in remote mode (method, route and status)
 it is one span for each MCP request, named and shaped like the MCP SDK's own
 (`tools/call get_ticket`). It continues the trace a client sends in `_meta` or a
 `traceparent` header. Below that come a span for each ServiceNow request (method, table,
-status), one for each approval, and one for each call to Slack.
+status), one for each approval, and one for each call to Slack. Only `serve` is traced: an
+approval given with `ticket-mcp approve` is in the audit log and in no trace.
 
 A tool call's span carries the outcome, the risk and change id where there is one, the
 random session id, and an event for each audit entry the call wrote, with its sequence
@@ -809,9 +810,10 @@ person with `SERVICENOW_AUTH=per-user`), Jira Service Management and Zendesk, th
 approval page and the operators' console (`TICKET_MCP_APPROVAL_CLIENT_ID`), approving in
 Slack (the four `SLACK_` and `TICKET_MCP_SLACK_` settings), approving by push (the three
 `TICKET_MCP_CIBA_` settings), several tenants, and the commands `approve`, `mode`,
-`state migrate`, `state add-tenant`, `tools` and `audit`, with signed checkpoints and exports.
+`state migrate`, `state add-tenant`, `tools` and `audit`, with signed checkpoints and
+exports, and OpenTelemetry traces (`TICKET_MCP_TRACING`).
 
-It does not have these yet: Cedar and tracing.
+It does not have these yet: Cedar policies.
 This is on purpose, one part at a time. A setting for a part it lacks stops it at startup
 with an error that names the setting. It never starts and ignores one, because that would
 leave off a protection its operator asked for. A test checks every setting the Python
@@ -890,6 +892,58 @@ in these ways:
 
 On the command line, every option is written in full, `--` alone is not understood, and
 `--help` after any command prints the whole usage.
+
+Its traces work as under [Tracing](#tracing), with nothing to install and the same setting.
+`tests/test_go_tracing.py` sends both servers the same requests over HTTP and stdio, takes a
+change from its preview to its write, and compares what each sends to a stand-in for a
+collector. What a caller chooses freely stays out: a method, a notification or a tool this
+server does not know is recorded as `unknown`, a request's id only when it is a number of up
+to 20 digits or a UUID, and a `tracestate` not at all. The exception is the two ids in a
+`traceparent`, 24 bytes that say which trace a request belongs to. What differs:
+
+- When a request ends with a JSON-RPC error, `error.type` is its code.
+- A subscription that the client cancels, or that ends with the session, is not marked
+  failed.
+- Calls to the issue tracker (`TICKET_MCP_BACKEND=tracker`) have no span of their own.
+- Every request is recorded unless `OTEL_TRACES_SAMPLER` says otherwise. A caller's
+  `traceparent` can say that the caller does not record the trace. That is followed only
+  with one of the `parentbased_` samplers. `traceidratio` picks by the trace's id, in both
+  servers, so a caller that chooses the id can choose whether its request is picked.
+- A `traceparent` is ignored when it has flags that version 00 of the standard does not
+  define, white space or a line end around it in `_meta`, or when the header is sent twice.
+  One that is well formed is always followed: `OTEL_PROPAGATORS` is not read.
+- With several tenants, a request for none of them and one for a tenant's metadata have
+  spans too. Neither names the path unless it is the server's own.
+- A setting of the exporter that cannot be used stops the server at startup, with an error
+  that names the variable and not its value: an address that is not `http` or `https` or
+  that holds a user name, a query or an impossible port, headers that are not `name=value`
+  or that say how the body is sent (`Content-Type`), a file of certificates of which one
+  cannot be read, a compression other than `gzip` or `none`, an unknown sampler, and a
+  number out of range in an `OTEL_BSP_*` or `OTEL_*_LIMIT` variable. Credentials for a
+  collector go in `OTEL_EXPORTER_OTLP_HEADERS`. One message is not this server's: a library
+  reads the `OTEL_*_LIMIT` variables as the program loads, and prints one that is not a
+  number, with its value, whatever the command and with tracing off too.
+- Spans are sent again after HTTP 429, 502, 503 and 504, and when no connection could be
+  made or the collector closed it. The waits begin at about a second and double, and are
+  longer if `Retry-After` asks for it, up to 10 minutes. `OTEL_BSP_EXPORT_TIMEOUT` (30
+  seconds) is for how long that goes on with one batch, and `OTEL_EXPORTER_OTLP_TIMEOUT`
+  (10 seconds) is for one request. A collector that is connected and does not answer in time
+  is not asked again. The Python server has one limit for all the tries of a batch.
+- `OTEL_EXPORTER_OTLP_TIMEOUT` is in milliseconds, as the standard has it. The Python
+  exporter takes it as seconds.
+- `HTTP_PROXY`, `HTTPS_PROXY` and `NO_PROXY` are followed, but for a collector on this
+  machine. The log has a warning when `OTEL_EXPORTER_OTLP_HEADERS` is sent over `http` to
+  another machine.
+- A redirect from the collector is not followed: the spans are lost and the log says why.
+  An answer that says 200 and is not a collector's, such as a page to sign in on, is logged
+  too. No line in the log holds the collector's address or anything it answered.
+- Spans that are dropped, because more end than can be sent, are counted in the log.
+- With `OTEL_SDK_DISABLED=true` tracing stays off, and the log says so.
+- When the server stops it sends the spans it still has, once and for up to 5 seconds, also
+  to a collector that asked to be left alone. Over stdio
+  that is when its standard input closes: a signal ends it at once, and the spans of the
+  last few seconds are lost.
+- `console` writes one line of JSON for each span.
 
 Its approval page serves the Python server's own five files, byte for byte, and answers
 the page's calls with the same statuses, headers and JSON: `evals/vectors.json` holds

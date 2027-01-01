@@ -585,7 +585,7 @@ var contract = []struct {
 		preview, err := alice.PreviewChange("INC0010001", text("checked the VPN logs"), nil)
 		must(t, err)
 		id, _ := preview.Get("change_id")
-		token, err := service.Approve(s, id.(string), "operator", policy(t).Limits, clock)
+		token, err := service.Approve(context.Background(), s, id.(string), "operator", policy(t).Limits, clock)
 		must(t, err)
 		first, err := alice.CommitChange(id.(string), token)
 		must(t, err)
