@@ -8,10 +8,13 @@ import sqlite3
 import sys
 import tomllib
 from contextlib import AsyncExitStack
+from dataclasses import astuple, fields, replace
 from pathlib import Path
 
 import pytest
 
+from evals.audit import Entry, Head
+from evals.audit import first_problem as problem_found
 from evals.cases import Case, CaseError, CaseResult, load_cases
 from evals.process import ProcessSystem, parse_command
 from evals.runner import run_cases
@@ -20,6 +23,7 @@ from evals.testserver import main as run_test_build
 from ticketmcp import cli
 from ticketmcp.adapters.state_sqlite import SqliteState
 from ticketmcp.domain.audit import first_problem
+from ticketmcp.domain.models import AuditEntry, AuditHead
 
 ROOT = Path(__file__).resolve().parent.parent
 SCOPES = ROOT / "config/scopes.toml"
@@ -183,6 +187,43 @@ def test_the_server_process_gets_none_of_the_callers_settings(
     assert "SERVICENOW_INSTANCE_URL" not in environment
 
 
+def test_the_evals_and_the_server_find_the_same_problem_in_a_log(tmp_path: Path) -> None:
+    """Two separate statements of the chain: they agree on a whole log, and on one changed
+    in any column of any entry, cut, reordered or given another head."""
+    with SqliteState(tmp_path / "state.sqlite") as state:
+        for number in range(4):
+            state.append_audit(1.5 + number, "s", "zoë", "get_ticket", "0" * 64, "allowed", "é\n")
+        entries, head = state.audit_snapshot()
+    assert head is not None
+    logs: list[tuple[list[AuditEntry], AuditHead | None]] = [
+        (entries, head),
+        ([], AuditHead(0, "0" * 64)),
+        ([], None),
+        ([], head),
+        (entries, None),
+        (entries, AuditHead(4, "0" * 64)),
+        (entries, AuditHead(3, entries[2].entry_hash)),
+        (entries[:3], head),
+        (entries[1:], head),
+        ([entries[1], entries[0], *entries[2:]], head),
+        ([*entries[:2], entries[3]], head),
+    ]
+    for at, entry in enumerate(entries):
+        for column in fields(AuditEntry):
+            old = getattr(entry, column.name)
+            changed = replace(entry, **{column.name: old + ("x" if isinstance(old, str) else 1)})
+            logs.append(([*entries[:at], changed, *entries[at + 1 :]], head))
+    found = []
+    for log, end in logs:
+        mine = problem_found(
+            [Entry(*astuple(e)) for e in log], None if end is None else Head(*astuple(end))
+        )
+        assert mine == first_problem(log, end), (log, end)
+        found.append(mine)
+    assert found[:2] == [None, None]
+    assert None not in found[2:]
+
+
 @pytest.mark.parametrize("version", [0, 3])
 def test_a_log_with_no_head_is_not_repaired_before_it_is_checked(
     tmp_path: Path, version: int
@@ -202,7 +243,7 @@ def test_a_log_with_no_head_is_not_repaired_before_it_is_checked(
     else:
         entries, head = system.audit()
         assert head is None
-        assert first_problem(entries, head) is not None
+        assert problem_found(entries, head) is not None
     with sqlite3.connect(path) as db:  # and the file is as the server left it
         assert db.execute("SELECT count(*) FROM audit_head").fetchone()[0] == 0
     db.close()

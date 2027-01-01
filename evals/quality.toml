@@ -11,7 +11,7 @@
 # lock held across a request) does. The p95 and p99 figures are still in every report.
 
 [max]
-# Speed: in-process round trip through a real MCP client, sample backend.
+# Speed: round trip over stdio through a real MCP client, sample backend.
 "speed.all.p50_ms" = 10
 # The server's own time on top of the backend's, behind a backend that takes 20 ms.
 "speed.overhead_behind_slow_backend.p50_ms" = 10

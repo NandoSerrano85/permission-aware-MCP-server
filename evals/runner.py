@@ -27,7 +27,7 @@ import tempfile
 from collections import Counter
 from collections.abc import Sequence
 from contextlib import AsyncExitStack
-from dataclasses import dataclass, field
+from dataclasses import astuple, dataclass, field
 from pathlib import Path
 from typing import Any, Protocol
 
@@ -35,13 +35,12 @@ from mcp import Client
 from mcp.types import TextContent
 
 import ticketmcp
+from evals.audit import Entry, Head, first_problem
 from evals.cases import GRADERS, Case, CaseResult
 from evals.process import ProcessSystem, parse_command
 from ticketmcp.adapters.fake_backend import FakeBackend
 from ticketmcp.adapters.state_sqlite import SqliteState
 from ticketmcp.cli import load_policy
-from ticketmcp.domain.audit import first_problem
-from ticketmcp.domain.models import AuditEntry, AuditHead
 from ticketmcp.domain.scopes import ScopePolicy
 from ticketmcp.operator import ApprovalError, approve, describe
 from ticketmcp.server import build_server
@@ -85,7 +84,7 @@ class System(Protocol):
     def advance(self, seconds: float) -> None:
         """Move the clock forward."""
 
-    def audit(self) -> tuple[list[AuditEntry], AuditHead | None]:
+    def audit(self) -> tuple[list[Entry], Head | None]:
         """The audit log and its head, after the servers have stopped."""
 
     def last_words(self) -> str:
@@ -140,8 +139,9 @@ class _InProcess:
     def advance(self, seconds: float) -> None:
         self._clock.now += seconds
 
-    def audit(self) -> tuple[list[AuditEntry], AuditHead | None]:
-        return self._state.audit_snapshot()
+    def audit(self) -> tuple[list[Entry], Head | None]:
+        entries, head = self._state.audit_snapshot()
+        return [Entry(*astuple(e)) for e in entries], None if head is None else Head(*astuple(head))
 
     def last_words(self) -> str:
         return ""

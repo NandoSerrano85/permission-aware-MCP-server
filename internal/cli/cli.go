@@ -62,12 +62,16 @@ type App struct {
 	unsettled   error
 	connections int32
 
-	// Clock and AnyUser are for the test build (internal/testserver) alone: no setting,
-	// variable or flag sets them. Clock tells the time to the server and the operator
+	// Clock, AnyUser and Samples are for the test build (internal/testserver) alone: no
+	// setting, variable or flag sets them. Clock tells the time to the server and the operator
 	// commands. AnyUser starts the server for a user the scope file does not list, who is
 	// then offered nothing and refused everything, so that a test can prove it.
 	Clock   service.Clock
 	AnyUser bool
+
+	// Samples is for the test build alone too: it stands in for the sample ticketing system,
+	// TICKET_MCP_BACKEND=fake. Nil is the one with the synthetic tickets.
+	Samples func() (ports.TicketBackend, error)
 
 	// Transport is for tests alone: it stands in for the network between the server and
 	// the ticketing system. Nil is the real one.
@@ -765,6 +769,10 @@ func (a *App) pause(within time.Duration) bool {
 func (a *App) backend(policy *domain.ScopePolicy, users []string) (_ ports.TicketBackend, _ *servicenow.PerUser, check func() error, _ error) {
 	switch a.backendKind() {
 	case "fake":
+		if a.Samples != nil {
+			shared, err := a.Samples()
+			return shared, nil, nil, err
+		}
 		shared, err := fake.New(samples.Tickets)
 		return shared, nil, nil, err
 	case "jira", "zendesk":

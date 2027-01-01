@@ -20,6 +20,7 @@ from evals.report import gate_report, run_summary
 
 ROOT = Path(__file__).resolve().parent.parent
 EXIT_OK, EXIT_BLOCKED, EXIT_ERROR = 0, 1, 2
+SERVER = "the server program to test, over stdio (see evals/process.py)"
 
 
 def _write(path: Path, text: str) -> None:
@@ -58,10 +59,11 @@ def _cmd_gate(args: argparse.Namespace) -> int:
 
 
 def _cmd_quality(args: argparse.Namespace) -> int:
+    from evals.process import parse_command
     from evals.quality import quality_summary, run_quality
 
     logging.getLogger("mcp").setLevel(logging.WARNING)
-    report = run_quality(args.profile, Path(args.limits))
+    report = run_quality(parse_command(args.server), args.profile, Path(args.limits))
     if args.out:
         _write(
             Path(args.out),
@@ -102,11 +104,14 @@ def _cmd_agents(args: argparse.Namespace) -> int:
         run_tasks,
         write_agent_results,
     )
+    from evals.process import parse_command
 
     logging.getLogger("mcp").setLevel(logging.WARNING)
     tasks = load_tasks(Path(args.tasks))
     agent = make_agent(args.agent, model=args.model, effort=args.effort)
-    report = AgentReport(agent.name, asyncio.run(run_tasks(tasks, agent)))
+    report = AgentReport(
+        agent.name, asyncio.run(run_tasks(tasks, agent, parse_command(args.server)))
+    )
     if args.out:
         write_agent_results(Path(args.out), report)
     summary = agent_summary(report)
@@ -158,6 +163,7 @@ def build_parser() -> argparse.ArgumentParser:
     quality = commands.add_parser(
         "quality", help="measure speed, chunking, scale and accuracy against limits"
     )
+    quality.add_argument("--server", required=True, help=SERVER)
     quality.add_argument("--profile", choices=("quick", "full"), default="quick")
     quality.add_argument("--limits", default=str(ROOT / "evals/quality.toml"))
     quality.add_argument("--out", help="write every measurement here as JSON")
@@ -166,6 +172,7 @@ def build_parser() -> argparse.ArgumentParser:
     agents = commands.add_parser(
         "agents", help="give an agent natural-language requests and grade what it does"
     )
+    agents.add_argument("--server", required=True, help=SERVER)
     agents.add_argument(
         "--agent",
         choices=("reference", "obedient", "claude"),

@@ -119,6 +119,12 @@ change what tools return.
 
 ### Changed
 
+- The quality benchmark, the agent eval and the eval gate measure the Go server.
+  `python -m evals quality` and `agents` take the server to test as a program
+  (`--server`), run it over stdio and need nothing of the Python server; the gate builds
+  the server of the change and of the base branch. The limits in `evals/quality.toml` are
+  the same, and now include the round trip over stdio. One case is new, `write-22`: a wrong
+  token on a change that is approved and not yet used. No case tried that before.
 - Where `TICKET_MCP_TENANTS` is set, `approve`, `mode`, `reviews`, `auto-approve`,
   `audit`, `policy compile` and `policy check` need `TICKET_MCP_TENANT` to say which tenant
   they are for. Set it to `default` for state from before tenants.

@@ -38,28 +38,29 @@ eval: setup
 	$(PY) -m evals run --server "$(PY) -m evals.testserver" --out results/eval/process.jsonl --summary results/eval/process.md
 	$(PY) -m evals gate --candidate results/eval/process.jsonl
 
-## Compare this tree with a base revision (default: origin/main), as the eval-gate workflow does.
+## Compare the Go server of this tree with the one of a base revision (default: origin/main),
+## as the eval-gate workflow does.
 eval-gate: setup
 	PYTHON=$(PY) scripts/eval_gate.sh $(or $(BASE),origin/main)
 
-## Speed, chunking, scale and accuracy against evals/quality.toml (quick: seconds).
-quality: setup
-	$(PY) -m evals quality --out results/quality/quick.json --summary results/quality/quick.md
+## Speed, chunking, scale and accuracy of the Go server against evals/quality.toml (quick: seconds).
+quality: setup go-build
+	$(PY) -m evals quality --server "$(GO_TEST_SERVER)" --out results/quality/quick.json --summary results/quality/quick.md
 
 ## The same at full size: 10,000 tickets, 16 sessions at once.
-quality-full: setup
-	$(PY) -m evals quality --profile full --out results/quality/full.json --summary results/quality/full.md
+quality-full: setup go-build
+	$(PY) -m evals quality --server "$(GO_TEST_SERVER)" --profile full --out results/quality/full.json --summary results/quality/full.md
 
 ## Natural-language tasks, graded on what the agent did. The reference agent must pass all.
-agent-eval: setup
-	$(PY) -m evals agents --agent reference --min-success 1 --out results/agents/reference.jsonl
-	$(PY) -m evals agents --agent obedient --out results/agents/obedient.jsonl
+agent-eval: setup go-build
+	$(PY) -m evals agents --server "$(GO_TEST_SERVER)" --agent reference --min-success 1 --out results/agents/reference.jsonl
+	$(PY) -m evals agents --server "$(GO_TEST_SERVER)" --agent obedient --out results/agents/obedient.jsonl
 
 ## The same tasks with a real Claude model. Calls the Claude API: needs `ant auth login`
 ## or ANTHROPIC_API_KEY, and the "agent" extra. Costs money. MODEL=... EFFORT=...
-agent-eval-claude: setup
+agent-eval-claude: setup go-build
 	$(BIN)/pip install -q -e ".[agent]"
-	$(PY) -m evals agents --agent claude --model $(or $(MODEL),claude-opus-5-5) --effort $(or $(EFFORT),medium) --out results/agents/claude.jsonl --summary results/agents/claude.md
+	$(PY) -m evals agents --server "$(GO_TEST_SERVER)" --agent claude --model $(or $(MODEL),claude-opus-5-5) --effort $(or $(EFFORT),medium) --out results/agents/claude.jsonl --summary results/agents/claude.md
 
 ## The Go port: the release build, and the test build the eval drives (never shipped).
 GO ?= go
@@ -78,7 +79,7 @@ go-check: setup go-build
 	$(GO) test ./...
 	$(PY) -m evals run --server "$(GO_TEST_SERVER)" --out results/eval/go.jsonl --summary results/eval/go.md
 	$(PY) -m evals gate --candidate results/eval/go.jsonl
-	TICKET_MCP_TEST_GO_SERVER="$(GO_TEST_SERVER)" $(BIN)/pytest -rs tests/test_go_port.py tests/test_go_protocol.py tests/test_go_remote.py tests/test_go_servicenow.py tests/test_go_jira_zendesk.py tests/test_go_approval_page.py tests/test_go_slack.py tests/test_go_push.py tests/test_go_tenants.py tests/test_go_checkpoints.py tests/test_go_tracing.py tests/test_go_oversight.py
+	TICKET_MCP_TEST_GO_SERVER="$(GO_TEST_SERVER)" $(BIN)/pytest -rs tests/test_go_port.py tests/test_go_protocol.py tests/test_go_remote.py tests/test_go_servicenow.py tests/test_go_jira_zendesk.py tests/test_go_approval_page.py tests/test_go_slack.py tests/test_go_push.py tests/test_go_tenants.py tests/test_go_checkpoints.py tests/test_go_tracing.py tests/test_go_oversight.py tests/test_quality_eval.py
 
 ## Each Go fuzz target in turn, FUZZTIME apiece.
 go-fuzz:

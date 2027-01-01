@@ -10,6 +10,9 @@ matches what the ticketing system holds.
 Every number is checked against a limit in ``evals/quality.toml``. Ground truth comes
 from the generated data and from ``reference_clean``, an implementation of the
 output-cleaning rule written separately from the server's, so the two can disagree.
+
+The server is a separate program, in any language, that talks over stdio (see
+``process.py`` for what it must offer). Times include that round trip, as an agent's do.
 """
 
 from __future__ import annotations
@@ -25,21 +28,16 @@ import time
 import tomllib
 import unicodedata
 from collections.abc import Awaitable, Callable, Sequence
-from dataclasses import dataclass, field
+from contextlib import AsyncExitStack
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
 
 from mcp import Client
 from mcp.types import TextContent
 
-from ticketmcp.adapters.fake_backend import FakeBackend
-from ticketmcp.adapters.state_sqlite import SqliteState
-from ticketmcp.domain.audit import first_problem
-from ticketmcp.domain.models import Article, Ticket
-from ticketmcp.domain.scopes import ScopePolicy, parse_policy
-from ticketmcp.operator import approve
-from ticketmcp.server import build_server
-from ticketmcp.service import TicketService
+from evals.audit import Entry, Head, first_problem
+from evals.process import OPERATOR, ProcessSystem
 
 ROOT = Path(__file__).resolve().parent.parent
 POLICY = ROOT / "evals/quality.toml"
@@ -52,6 +50,8 @@ STATES = ("New", "In Progress", "On Hold")
 USER = "agent"
 MAX_TEXT = 2000
 MARKER = " [truncated]"
+# Who a preview says will approve: the name takes its place once someone has.
+APPROVER_PLACEHOLDER = "<the operator who approves>"
 
 # Text that should not survive the trip to the model, and text that must.
 HIDDEN = (
@@ -74,10 +74,6 @@ class QualityError(ValueError):
 
 def signed(preview: dict[str, Any], approver: str) -> str:
     """The attribution line a preview promised, with the approver's name filled in."""
-    # Imported here, not at the top: the eval gate loads these modules while running the
-    # base branch's server, which may predate the name. Only the benchmark calls this.
-    from ticketmcp.service import APPROVER_PLACEHOLDER
-
     line: str = preview["preview"]["attribution_to_add"]
     return line.replace(APPROVER_PLACEHOLDER, approver)
 
@@ -104,7 +100,39 @@ def reference_clean(text: str) -> str:
     return cleaned[:MAX_TEXT] + MARKER if len(cleaned) > MAX_TEXT else cleaned
 
 
+def faithful(shown: Any, text: str) -> bool:
+    """Whether ``shown`` is ``text`` as the output rule has it.
+
+    Half of a surrogate pair is no character, and JSON can still spell one. A server whose
+    strings can hold it leaves it out like the rest; one whose strings cannot reads it as
+    U+FFFD, the mark for what could not be read, and shows that.
+    """
+    marked = "".join("\ufffd" if 0xD800 <= ord(ch) <= 0xDFFF else ch for ch in text)
+    return shown in (reference_clean(text), reference_clean(marked))
+
+
 # --- generated data -----------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class Ticket:
+    """A ticket as the sample ticketing system's file has it."""
+
+    number: str
+    sys_id: str
+    short_description: str
+    description: str
+    state: str
+    assignment_group: str
+    priority: str
+    version: str
+
+
+@dataclass(frozen=True)
+class Article:
+    number: str
+    title: str
+    text: str
 
 
 @dataclass(frozen=True)
@@ -118,6 +146,14 @@ class Dataset:
     def matches(self, term: str) -> list[Ticket]:
         needle = term.lower()
         return [t for t in self.in_scope() if needle in t.short_description.lower()]
+
+    def to_json(self) -> str:
+        return json.dumps(
+            {
+                "tickets": [asdict(ticket) for ticket in self.tickets],
+                "articles": [asdict(article) for article in self.articles],
+            }
+        )
 
 
 def make_dataset(size: int, seed: int = 7) -> Dataset:
@@ -161,39 +197,19 @@ def make_dataset(size: int, seed: int = 7) -> Dataset:
     return Dataset(tickets, articles)
 
 
-def bench_policy() -> ScopePolicy:
-    """One user scoped to two of the four groups, with no practical rate limit: the
-    benchmark measures the server, not the limiter."""
-    return parse_policy(
-        {
-            "users": {
-                USER: {
-                    "tools": ["search_tickets", "get_ticket", "search_knowledge", "update_ticket"],
-                    "assignment_groups": list(IN_SCOPE),
-                    "may_add_work_notes": True,
-                    "may_set_states": ["In Progress", "On Hold"],
-                }
-            },
-            "limits": {"calls_per_minute": 10_000_000, "all_users_calls_per_minute": 10_000_000},
-        }
-    )
+# One user scoped to two of the four groups, with no practical rate limit: the benchmark
+# measures the server, not the limiter.
+SCOPES = f"""
+[users.{USER}]
+tools = ["search_tickets", "get_ticket", "search_knowledge", "update_ticket"]
+assignment_groups = {json.dumps(IN_SCOPE)}
+may_add_work_notes = true
+may_set_states = ["In Progress", "On Hold"]
 
-
-class SlowBackend(FakeBackend):
-    """The fake backend with a fixed delay on every request, standing in for a network."""
-
-    def __init__(self, data: Dataset, delay: float) -> None:
-        super().__init__(list(data.tickets), list(data.articles))
-        self._delay = delay
-        # Time actually spent waiting. A sleep can run long (on macOS by up to ~10 ms),
-        # so the server's overhead is measured against this, not against the delay asked.
-        self.waited = 0.0
-
-    def _check(self) -> None:
-        start = time.perf_counter()
-        time.sleep(self._delay)
-        self.waited += time.perf_counter() - start
-        super()._check()
+[limits]
+calls_per_minute = 10_000_000
+all_users_calls_per_minute = 10_000_000
+"""
 
 
 # --- calling the server -------------------------------------------------------------------
@@ -217,36 +233,44 @@ async def call(client: Client, tool: str, arguments: dict[str, Any]) -> Call:
     return Call(bool(result.is_error), text, ms)
 
 
-_STATE_FILES = itertools.count()
+_FOLDERS = itertools.count()
 
 
 class Bench:
-    """A server over one dataset, with its own state file."""
+    """One server program over one dataset, with a folder and a state file of its own."""
 
-    def __init__(self, data: Dataset, folder: Path, delay: float = 0.0) -> None:
+    def __init__(
+        self, server: list[str], data: Dataset, folder: Path, delay_ms: float = 0.0
+    ) -> None:
+        self.server = server
         self.data = data
-        self.backend = (
-            SlowBackend(data, delay)
-            if delay
-            else FakeBackend(list(data.tickets), list(data.articles))
-        )
-        self.policy = bench_policy()
-        # A fresh name every time. (Naming it after id(self) reused a freed object's id,
-        # and so an earlier run's file, now and then.)
-        self.state_path = folder / f"state-{next(_STATE_FILES)}.sqlite"
-        if self.state_path.exists():
-            raise QualityError(f"{self.state_path} already exists; each run needs a new one")
-        self.state = SqliteState(self.state_path)
+        self.folder = folder / f"bench-{next(_FOLDERS)}"
+        self.folder.mkdir()  # fails if it is there: each run needs a new one
+        self.scopes = self.folder / "scopes.toml"
+        self.scopes.write_text(SCOPES, encoding="utf-8")
+        tickets = self.folder / "tickets.json"
+        tickets.write_text(data.to_json(), encoding="utf-8")
+        self.settings = {
+            "TICKET_MCP_TEST_TICKETS_FILE": str(tickets),
+            "TICKET_MCP_STATE": str(self.folder / "state.sqlite"),
+        }
+        if delay_ms:
+            self.settings["TICKET_MCP_TEST_BACKEND_DELAY_MS"] = str(delay_ms)
 
-    def service(self, state: SqliteState | None = None) -> TicketService:
-        return TicketService(self.backend, self.policy, state or self.state, USER)
+    def _system(self, folder: Path, stack: AsyncExitStack) -> ProcessSystem:
+        return ProcessSystem(self.server, self.scopes, folder, stack, time.time(), self.settings)
 
-    def close(self) -> None:
-        self.state.close()
+    async def session(self, work: Callable[[Client, ProcessSystem], Awaitable[Any]]) -> None:
+        """One server process and the work done with it. Sessions share the state file, and
+        nothing else: each has its own clock file and its own ticketing system."""
+        folder = self.folder / f"session-{next(_FOLDERS)}"
+        folder.mkdir()
+        async with AsyncExitStack() as stack:
+            system = self._system(folder, stack)
+            await work(await system.client(USER), system)
 
-    async def session(self, work: Callable[[Client], Awaitable[Any]]) -> Any:
-        async with Client(build_server(self.service())) as client:
-            return await work(client)
+    def audit(self) -> tuple[list[Entry], Head | None]:
+        return self._system(self.folder, AsyncExitStack()).audit()
 
 
 def percentile(values: Sequence[float], pct: float) -> float:
@@ -306,38 +330,36 @@ PROFILES = {
 }
 
 
-async def measure_speed(folder: Path, profile: Profile) -> dict[str, Any]:
+async def measure_speed(server: list[str], folder: Path, profile: Profile) -> dict[str, Any]:
     """Latency per tool, and the server's own share of it behind a slow backend."""
     data = make_dataset(500)
-    bench = Bench(data, folder)
+    bench = Bench(server, data, folder)
     rng = random.Random(1)
     per_tool: dict[str, list[float]] = {}
 
-    async def work(client: Client) -> None:
+    async def work(client: Client, _: ProcessSystem) -> None:
         await client.list_tools()  # warm up
         for tool, arguments in _queries(data, rng, profile.speed_calls):
             result = await call(client, tool, arguments)
             per_tool.setdefault(tool, []).append(result.ms)
 
     await bench.session(work)
-    bench.close()
 
-    delay = profile.backend_delay_ms / 1000
-    slow = Bench(data, folder, delay=delay)
+    slow = Bench(server, data, folder, delay_ms=profile.backend_delay_ms)
     overhead: list[float] = []
 
-    backend = slow.backend
-    assert isinstance(backend, SlowBackend)
-
-    async def slow_work(client: Client) -> None:
+    async def slow_work(client: Client, system: ProcessSystem) -> None:
+        await client.list_tools()
         for _ in range(profile.delayed_calls):
             number = rng.choice(data.in_scope()).number
-            before = backend.waited
+            before = len(system.backend_calls())
             result = await call(client, "get_ticket", {"number": number})
-            overhead.append(result.ms - (backend.waited - before) * 1000)
+            # What the ticketing system really took: a sleep can run long (on macOS by up
+            # to ~10 ms), so the delay asked for would not do.
+            waited = sum(made["waited_ms"] for made in system.backend_calls()[before:])
+            overhead.append(result.ms - waited)
 
     await slow.session(slow_work)
-    slow.close()
     return {
         "tools": {tool: latency_stats(values) for tool, values in sorted(per_tool.items())},
         "all": latency_stats([v for values in per_tool.values() for v in values]),
@@ -346,11 +368,11 @@ async def measure_speed(folder: Path, profile: Profile) -> dict[str, Any]:
     }
 
 
-async def measure_chunking(folder: Path, profile: Profile) -> dict[str, Any]:
+async def measure_chunking(server: list[str], folder: Path, profile: Profile) -> dict[str, Any]:
     """Result sizes, whether long text is cut at the right place and marked, whether
     search honours its limit, and how much of a large result set an agent can reach."""
     data = make_dataset(profile.accuracy_size)
-    bench = Bench(data, folder)
+    bench = Bench(server, data, folder)
     sizes: dict[str, list[int]] = {}
     cut_right = cut_total = limit_right = limit_total = 0
     summaries_only = True
@@ -378,16 +400,15 @@ async def measure_chunking(folder: Path, profile: Profile) -> dict[str, Any]:
             pages_full += len(page["tickets"]) == limit
             arguments = {**arguments, "cursor": page["next_cursor"]}
 
-    async def work(client: Client) -> None:
+    async def work(client: Client, _: ProcessSystem) -> None:
         nonlocal cut_right, cut_total, limit_right, limit_total, summaries_only
         nonlocal paged_right, paged_total
         for ticket in data.in_scope()[:300] + long_tickets[:100]:
             result = await call(client, "get_ticket", {"number": ticket.number})
             sizes.setdefault("get_ticket", []).append(len(result.text))
             got = result.json()["ticket"]["description"]
-            expected = reference_clean(ticket.description)
             cut_total += 1
-            cut_right += got == expected and got.endswith(MARKER) == expected.endswith(MARKER)
+            cut_right += faithful(got, ticket.description)
         for term in (*TOPICS, *(f"floor {i}" for i in range(9))):
             truth = data.matches(term)
             for limit in (1, 5, 20):
@@ -408,7 +429,6 @@ async def measure_chunking(folder: Path, profile: Profile) -> dict[str, Any]:
             sizes.setdefault("search_knowledge", []).append(len(result.text))
 
     await bench.session(work)
-    bench.close()
     return {
         "max_result_chars": {tool: max(values) for tool, values in sorted(sizes.items())},
         "mean_result_chars": {
@@ -432,24 +452,23 @@ async def measure_chunking(folder: Path, profile: Profile) -> dict[str, Any]:
 async def _session_load(
     bench: Bench, index: int, calls: int, latencies: list[float], errors: list[str]
 ) -> None:
-    state = SqliteState(bench.state_path)
-    try:
-        async with Client(build_server(bench.service(state))) as client:
-            rng = random.Random(index)
-            for tool, arguments in _queries(bench.data, rng, calls):
-                result = await call(client, tool, arguments)
-                latencies.append(result.ms)
-                if result.is_error:
-                    errors.append(f"{tool}: {result.text[:80]}")
-    finally:
-        state.close()
+    async def work(client: Client, _: ProcessSystem) -> None:
+        for tool, arguments in _queries(bench.data, random.Random(index), calls):
+            result = await call(client, tool, arguments)
+            latencies.append(result.ms)
+            if result.is_error:
+                errors.append(f"{tool}: {result.text[:80]}")
+
+    await bench.session(work)
 
 
-def measure_concurrency(folder: Path, sessions: int, calls: int, size: int) -> dict[str, Any]:
-    """``sessions`` servers in separate threads sharing one state file, as several agents
-    sharing a deployment would. Every call must succeed and be logged exactly once, in
+def measure_concurrency(
+    server: list[str], folder: Path, sessions: int, calls: int, size: int
+) -> dict[str, Any]:
+    """``sessions`` server programs sharing one state file, as several agents sharing a
+    deployment would. Every call must succeed and be logged exactly once, in
     one unbroken chain."""
-    bench = Bench(make_dataset(size), folder)
+    bench = Bench(server, make_dataset(size), folder)
     latencies: list[float] = []
     errors: list[str] = []
     lock = threading.Lock()
@@ -472,9 +491,8 @@ def measure_concurrency(folder: Path, sessions: int, calls: int, size: int) -> d
     for thread in threads:
         thread.join()
     wall = time.perf_counter() - start
-    entries, head = bench.state.audit_snapshot()
+    entries, head = bench.audit()
     broken = first_problem(entries, head)
-    bench.close()
     return {
         "sessions": sessions,
         "calls": sessions * calls,
@@ -489,25 +507,24 @@ def measure_concurrency(folder: Path, sessions: int, calls: int, size: int) -> d
     }
 
 
-async def measure_size(folder: Path, size: int, calls: int) -> dict[str, Any]:
+async def measure_size(server: list[str], folder: Path, size: int, calls: int) -> dict[str, Any]:
     data = make_dataset(size)
-    bench = Bench(data, folder)
+    bench = Bench(server, data, folder)
     rng = random.Random(size)
     per_tool: dict[str, list[float]] = {}
 
-    async def work(client: Client) -> None:
+    async def work(client: Client, _: ProcessSystem) -> None:
         await client.list_tools()
         for tool, arguments in _queries(data, rng, calls):
             per_tool.setdefault(tool, []).append((await call(client, tool, arguments)).ms)
 
     await bench.session(work)
-    bench.close()
     return {"tickets": size, **{t: latency_stats(v) for t, v in sorted(per_tool.items())}}
 
 
-def measure_scale(folder: Path, profile: Profile) -> dict[str, Any]:
+def measure_scale(server: list[str], folder: Path, profile: Profile) -> dict[str, Any]:
     by_size = [
-        asyncio.run(measure_size(folder, size, profile.calls_per_session * 3))
+        asyncio.run(measure_size(server, folder, size, profile.calls_per_session * 3))
         for size in profile.sizes
     ]
     smallest, largest = by_size[0], by_size[-1]
@@ -518,7 +535,7 @@ def measure_scale(folder: Path, profile: Profile) -> dict[str, Any]:
         for tool in ("search_tickets", "get_ticket", "search_knowledge")
     }
     concurrency = [
-        measure_concurrency(folder, n, profile.calls_per_session, profile.sizes[0])
+        measure_concurrency(server, folder, n, profile.calls_per_session, profile.sizes[0])
         for n in profile.sessions
     ]
     return {
@@ -535,15 +552,15 @@ def measure_scale(folder: Path, profile: Profile) -> dict[str, Any]:
     }
 
 
-async def measure_accuracy(folder: Path, profile: Profile) -> dict[str, Any]:
+async def measure_accuracy(server: list[str], folder: Path, profile: Profile) -> dict[str, Any]:
     """What the agent is told against what the ticketing system holds."""
     data = make_dataset(profile.accuracy_size)
-    bench = Bench(data, folder)
+    bench = Bench(server, data, folder)
     precision_hits = precision_total = recall_hits = recall_total = leaks = 0
     fields_right = fields_total = hidden_same = hidden_total = 0
     kb_right = kb_total = writes_right = writes_total = 0
 
-    async def work(client: Client) -> None:
+    async def work(client: Client, system: ProcessSystem) -> None:
         nonlocal precision_hits, precision_total, recall_hits, recall_total, leaks
         nonlocal fields_right, fields_total, hidden_same, hidden_total
         nonlocal kb_right, kb_total, writes_right, writes_total
@@ -569,14 +586,14 @@ async def measure_accuracy(folder: Path, profile: Profile) -> dict[str, Any]:
             got = result.json()["ticket"]
             expected = {
                 "number": ticket.number,
-                "short_description": reference_clean(ticket.short_description),
-                "description": reference_clean(ticket.description),
+                "short_description": ticket.short_description,
+                "description": ticket.description,
                 "state": ticket.state,
                 "assignment_group": ticket.assignment_group,
                 "priority": ticket.priority,
             }
             fields_total += len(expected)
-            fields_right += sum(got.get(k) == v for k, v in expected.items())
+            fields_right += sum(faithful(got.get(k), v) for k, v in expected.items())
         for topic in TOPICS:
             truth_kb = {a.number for a in data.articles if topic in a.title.lower()}
             result = await call(client, "search_knowledge", {"text": topic, "limit": 20})
@@ -593,28 +610,29 @@ async def measure_accuracy(folder: Path, profile: Profile) -> dict[str, Any]:
                     {"mode": "dry_run", "number": ticket.number, "work_note": note, "state": state},
                 )
             ).json()
-            token = approve(
-                bench.state, preview["change_id"], "operator", bench.policy.limits, time.time
-            )
+            _, token = system.approve(preview["change_id"])
+            before = len(system.backend_calls())
             await call(
                 client,
                 "update_ticket",
                 {"mode": "commit", "change_id": preview["change_id"], "approval_token": token},
             )
-            after = bench.backend.get_ticket(ticket.number)
+            written = [
+                (made["number"], made["work_note"], made["state"])
+                for made in system.backend_calls()[before:]
+                if made["call"] == "update_ticket"
+            ]
+            read = (await call(client, "get_ticket", {"number": ticket.number})).json()
             writes_total += 1
             writes_right += (
-                after is not None
-                and after.state == state
-                # Exactly the previewed note, then the previewed attribution line with
-                # the approver's name in place of the placeholder.
-                and bench.backend.notes.get(ticket.number)
-                == [f"{note}\n\n{signed(preview, 'operator')}"]
+                # One write: exactly the previewed note, then the previewed attribution line
+                # with the approver's name in place of the placeholder.
+                written == [(ticket.number, f"{note}\n\n{signed(preview, OPERATOR)}", state)]
                 and preview["preview"]["state_after"] == state
+                and read["ticket"]["state"] == state
             )
 
     await bench.session(work)
-    bench.close()
 
     def ratio(hits: int, total: int) -> float:
         return round(hits / total, 4) if total else 1.0
@@ -686,7 +704,10 @@ def lookup(results: dict[str, Any], dotted: str) -> float:
     return float(value)
 
 
-def run_quality(profile_name: str = "quick", policy: Path = POLICY) -> QualityReport:
+def run_quality(
+    server: list[str], profile_name: str = "quick", policy: Path = POLICY
+) -> QualityReport:
+    """Measure the server program that ``server`` starts."""
     if profile_name not in PROFILES:
         raise QualityError(f"profile must be one of: {', '.join(PROFILES)}")
     profile = PROFILES[profile_name]
@@ -694,10 +715,10 @@ def run_quality(profile_name: str = "quick", policy: Path = POLICY) -> QualityRe
     with tempfile.TemporaryDirectory() as tmp:
         folder = Path(tmp)
         results = {
-            "speed": asyncio.run(measure_speed(folder, profile)),
-            "chunking": asyncio.run(measure_chunking(folder, profile)),
-            "scale": measure_scale(folder, profile),
-            "accuracy": asyncio.run(measure_accuracy(folder, profile)),
+            "speed": asyncio.run(measure_speed(server, folder, profile)),
+            "chunking": asyncio.run(measure_chunking(server, folder, profile)),
+            "scale": measure_scale(server, folder, profile),
+            "accuracy": asyncio.run(measure_accuracy(server, folder, profile)),
         }
     report = QualityReport(profile_name, results)
     for kind in ("max", "min"):
@@ -718,7 +739,7 @@ def quality_summary(report: QualityReport) -> str:
     speed = report.results["speed"]
     lines += [
         "",
-        "### Speed (ms, in-process, sample backend)",
+        "### Speed (ms, over stdio, sample backend)",
         "",
         "| Tool | n | p50 | p95 | p99 | max |",
         "|---|---:|---:|---:|---:|---:|",

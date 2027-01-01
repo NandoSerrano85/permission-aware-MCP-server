@@ -1,11 +1,12 @@
 #!/usr/bin/env bash
-# Run the eval on the working tree and on a base revision, then apply the gate.
+# Run the eval on the Go server of the working tree and of a base revision, then apply the
+# gate.
 #
 #   scripts/eval_gate.sh <base-ref>
 #
 # Adapted from the eval-gate project. The candidate is the server in the working tree.
-# The baseline is the server's source and scope file at <base-ref>, run over the SAME
-# cases (the working tree's), so a change to the cases and a change to the server are
+# The baseline is the server built from <base-ref>, with the scope file there, run over the
+# SAME cases (the working tree's), so a change to the cases and a change to the server are
 # never confused. The gate policy is read from <base-ref> when it exists there, so a pull
 # request cannot loosen the threshold it is judged by.
 #
@@ -14,29 +15,40 @@ set -euo pipefail
 
 base_ref="${1:?usage: scripts/eval_gate.sh <base-ref>}"
 python="${PYTHON:-python}"
+go="${GO:-go}"
 out="${EVAL_OUT:-results/eval}"
 mkdir -p "$out"
+out="$(cd "$out" && pwd)"
 
-"$python" -m evals run --out "$out/candidate.jsonl" --summary "$out/candidate.md" >/dev/null
+# Git fails here on a revision it does not know: without this, a mistyped one would pass for
+# one without a server, and the gate would compare with nothing.
+base="$(git rev-parse --verify --quiet "$base_ref^{commit}")" || {
+  echo "error: no such revision: $base_ref" >&2
+  exit 2
+}
+
+work="$(mktemp -d)"
+trap 'git worktree remove --force "$work/tree" >/dev/null 2>&1 || true; rm -rf "$work"' EXIT
+
+# build <tree> <program>: the test build of the server in that tree.
+build() { (cd "$1" && "$go" build -tags testserver -o "$2" ./internal/testserver) || exit 2; }
+
+build . "$work/candidate"
+"$python" -m evals run --server "$work/candidate" \
+  --out "$out/candidate.jsonl" --summary "$out/candidate.md" >/dev/null
 
 gate_args=(--candidate "$out/candidate.jsonl" --report "$out/report.md")
 
-if git cat-file -e "$base_ref:src/ticketmcp/server.py" 2>/dev/null; then
-  base_dir="$(mktemp -d)"
-  trap 'git worktree remove --force "$base_dir/tree" >/dev/null 2>&1 || true; rm -rf "$base_dir"' EXIT
-  git worktree add --quiet --detach "$base_dir/tree" "$base_ref"
-  # Put the base revision's package first on the path, ahead of the installed one.
-  PYTHONPATH="$base_dir/tree/src" "$python" -m evals run \
-    --system-root "$base_dir/tree" --out "$out/baseline.jsonl" --summary "$out/baseline.md" >/dev/null
-  if ! grep -q "$base_dir/tree/src/ticketmcp" "$out/baseline.md"; then
-    echo "error: the baseline run did not import the base revision's package" >&2
-    exit 2
-  fi
+if git cat-file -e "$base:internal/testserver/main.go" 2>/dev/null; then
+  git worktree add --quiet --detach "$work/tree" "$base"
+  build "$work/tree" "$work/baseline"
+  "$python" -m evals run --server "$work/baseline" --system-root "$work/tree" \
+    --out "$out/baseline.jsonl" --summary "$out/baseline.md" >/dev/null
   gate_args+=(--baseline "$out/baseline.jsonl")
 fi
 
-if git cat-file -e "$base_ref:evals/policy.toml" 2>/dev/null; then
-  git show "$base_ref:evals/policy.toml" >"$out/base_policy.toml"
+if git cat-file -e "$base:evals/policy.toml" 2>/dev/null; then
+  git show "$base:evals/policy.toml" >"$out/base_policy.toml"
   gate_args+=(--policy "$out/base_policy.toml")
 fi
 

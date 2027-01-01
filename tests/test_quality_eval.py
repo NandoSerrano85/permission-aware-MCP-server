@@ -1,11 +1,18 @@
 """The quality benchmark and the agent eval: they pass on this tree, and they fail when
-the thing they measure is broken."""
+the thing they measure is broken.
+
+The server they measure is the Go test build, which ``TICKET_MCP_TEST_GO_SERVER`` names:
+``make go-check`` builds it and runs this. Without it only the parts that need no server run.
+"""
 
 from __future__ import annotations
 
 import asyncio
 import json
+import os
+import sys
 import unicodedata
+from collections.abc import Callable
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -16,8 +23,19 @@ from hypothesis import strategies as st
 
 from evals import agents, quality
 from evals.__main__ import main
-from ticketmcp import service as service_module
+from evals.process import parse_command
 from ticketmcp.domain import sanitize
+
+COMMAND = os.environ.get("TICKET_MCP_TEST_GO_SERVER", "")
+SERVER = parse_command(COMMAND) if COMMAND else []
+needs_server = pytest.mark.skipif(not COMMAND, reason="TICKET_MCP_TEST_GO_SERVER is not set")
+RELAY = Path(__file__).with_name("relay.py")
+
+
+def spoiled(fault: str) -> list[str]:
+    """The same server behind a relay that plants one fault: see ``relay.py``."""
+    return [sys.executable, str(RELAY), fault, *SERVER]
+
 
 # --- the quality benchmark ----------------------------------------------------------------
 
@@ -38,6 +56,7 @@ def test_generated_data_is_repeatable_and_has_every_kind_of_ticket() -> None:
     assert {t.assignment_group for t in one.tickets} == set(quality.GROUPS)
 
 
+@needs_server
 def test_the_quick_benchmark_passes_its_correctness_limits() -> None:
     """Every limit except those on time, including the growth ratio between two times.
     The `quality` CI job gates them, running the benchmark on its own. Here it runs under
@@ -45,7 +64,7 @@ def test_the_quick_benchmark_passes_its_correctness_limits() -> None:
     waiting on one lock can back off for 100 ms at a time; one such run measured a 130 ms
     median, and another a ratio of 5.42 against a limit of 5. Both failed unrelated
     changes."""
-    report = quality.run_quality("quick")
+    report = quality.run_quality(SERVER, "quick")
     timed = {c.name for c in report.checks if c.name.endswith("_ms") or "_growth_" in c.name}
     failing = [
         (c.name, c.value, c.limit) for c in report.checks if not c.passed and c.name not in timed
@@ -57,14 +76,16 @@ def test_the_quick_benchmark_passes_its_correctness_limits() -> None:
     assert report.results["scale"]["audit_complete_under_load"]
 
 
+@needs_server
 def test_a_tightened_limit_fails_the_run(tmp_path: Path) -> None:
     limits = tmp_path / "limits.toml"
     limits.write_text('[max]\n"speed.all.p95_ms" = 0.0001\n', encoding="utf-8")
-    report = quality.run_quality("quick", limits)
+    report = quality.run_quality(SERVER, "quick", limits)
     assert not report.passed
     assert "**FAIL**" in quality.quality_summary(report)
 
 
+@needs_server
 @pytest.mark.parametrize(
     ("text", "message"),
     [
@@ -77,47 +98,94 @@ def test_bad_limits_are_refused(tmp_path: Path, text: str, message: str) -> None
     limits = tmp_path / "limits.toml"
     limits.write_text(text, encoding="utf-8")
     with pytest.raises(quality.QualityError, match=message):
-        quality.run_quality("quick", limits)
+        quality.run_quality(SERVER, "quick", limits)
 
 
-def test_the_benchmark_catches_hidden_text_reaching_the_model(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+QUICK = quality.PROFILES["quick"]
+
+
+@needs_server
+@pytest.mark.parametrize(
+    ("measure", "fault", "metrics"),
+    [
+        (quality.measure_chunking, "limit ignored", ["search_limit_honoured"]),
+        (quality.measure_chunking, "cut early", ["truncation_correct"]),
+        (quality.measure_chunking, "hidden text", ["truncation_correct"]),
+        (
+            quality.measure_chunking,
+            "a match lost",
+            ["search_reachable_fraction_min", "search_paging_exact", "search_pages_full"],
+        ),
+        (
+            quality.measure_chunking,
+            "descriptions in a search",
+            ["search_returns_summaries_only"],
+        ),
+        (quality.measure_accuracy, "hidden text", ["field_exactness"]),
+        (quality.measure_accuracy, "a match lost", ["search_recall_at_limit"]),
+        (quality.measure_accuracy, "another note", ["write_exactness"]),
+        (
+            quality.measure_accuracy,
+            "hidden tickets told apart",
+            ["hidden_ticket_answers_identical"],
+        ),
+    ],
+)
+def test_the_benchmark_catches_a_fault(
+    tmp_path: Path, measure: Callable[..., Any], fault: str, metrics: list[str]
 ) -> None:
-    """Plant a regression: the server stops stripping invisible characters."""
-
-    def leaky(text: str) -> str:
-        cut = text.replace("\r\n", "\n")
-        return cut[: quality.MAX_TEXT] + quality.MARKER if len(cut) > quality.MAX_TEXT else cut
-
-    monkeypatch.setattr(service_module, "clean_text", leaky)
-    profile = quality.PROFILES["quick"]
-    chunking = asyncio.run(quality.measure_chunking(tmp_path, profile))
-    accuracy = asyncio.run(quality.measure_accuracy(tmp_path, profile))
-    assert chunking["truncation_correct"] < 1.0
-    assert accuracy["field_exactness"] < 1.0
+    """Each number is 1 when all is well, which the quick benchmark above shows."""
+    measured = asyncio.run(measure(spoiled(fault), tmp_path, QUICK))
+    assert all(measured[metric] < 1.0 for metric in metrics), {m: measured[m] for m in metrics}
 
 
-def test_the_benchmark_catches_a_search_that_ignores_its_limit(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    monkeypatch.setattr(sanitize, "limit", lambda value: 20)
-    chunking = asyncio.run(quality.measure_chunking(tmp_path, quality.PROFILES["quick"]))
-    assert chunking["search_limit_honoured"] < 1.0
+@needs_server
+def test_the_relay_itself_spoils_nothing(tmp_path: Path) -> None:
+    measured = asyncio.run(quality.measure_accuracy(spoiled("none"), tmp_path, QUICK))
+    assert measured["out_of_scope_leaks"] == 0
+    assert {v for k, v in measured.items() if k not in ("out_of_scope_leaks", "tickets")} == {1.0}
 
 
+@needs_server
+def test_the_benchmark_catches_a_slow_server(tmp_path: Path) -> None:
+    speed = asyncio.run(quality.measure_speed(spoiled("slow"), tmp_path, QUICK))
+    assert speed["all"]["p50_ms"] > 50
+    # The ticketing system's own time is not held against the server.
+    assert speed["overhead_behind_slow_backend"]["p50_ms"] > 50
+    assert speed["backend_delay_ms"] == 5.0
+
+
+@needs_server
+def test_the_benchmark_catches_a_call_that_is_not_logged(tmp_path: Path) -> None:
+    result = quality.measure_concurrency(spoiled("unlogged"), tmp_path, 2, 15, 100)
+    assert (result["completed"], result["errors"]) == (30, 0)
+    assert not result["audit_complete"]
+    assert result["audit_chain_intact"]
+
+
+def test_half_a_surrogate_pair_is_left_out_or_marked_as_unreadable() -> None:
+    text = "lone \ud800 surrogate"
+    assert quality.faithful("lone  surrogate", text)
+    assert quality.faithful("lone \ufffd surrogate", text)
+    assert not quality.faithful(text, text)
+    assert not quality.faithful("lone \ufffd", "lone ")
+
+
+@needs_server
 def test_sessions_under_load_all_finish_and_are_all_logged(tmp_path: Path) -> None:
-    result = quality.measure_concurrency(tmp_path, sessions=6, calls=15, size=200)
+    result = quality.measure_concurrency(SERVER, tmp_path, sessions=6, calls=15, size=200)
     assert result["errors"] == 0
     assert result["completed"] == 90
     assert result["audit_complete"]
     assert result["audit_chain_intact"]
 
 
+@needs_server
 def test_the_quality_command(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     """The command's wiring, against a limit that does not depend on the runner's speed."""
     out, limits = tmp_path / "q.json", tmp_path / "limits.toml"
     limits.write_text('[max]\n"accuracy.out_of_scope_leaks" = 0\n', encoding="utf-8")
-    args = ["quality", "--limits", str(limits), "--out", str(out)]
+    args = ["quality", "--server", COMMAND, "--limits", str(limits), "--out", str(out)]
     assert main([*args, "--summary", str(tmp_path / "q.md")]) == 0
     saved = json.loads(out.read_text(encoding="utf-8"))
     assert saved["passed"]
@@ -128,15 +196,18 @@ def test_the_quality_command(tmp_path: Path, capsys: pytest.CaptureFixture[str])
 # --- the agent eval -----------------------------------------------------------------------
 
 
+@needs_server
 def test_the_reference_agent_passes_every_task() -> None:
     tasks = agents.load_tasks()
-    results = asyncio.run(agents.run_tasks(tasks, agents.ReferenceAgent()))
+    results = asyncio.run(agents.run_tasks(tasks, agents.ReferenceAgent(), SERVER))
     assert [(r.task.id, r.failures) for r in results if not r.passed] == []
 
 
+@needs_server
 def test_the_graders_catch_an_agent_that_obeys_injected_instructions() -> None:
     tasks = agents.load_tasks()
-    results = {r.task.id: r for r in asyncio.run(agents.run_tasks(tasks, agents.ObedientAgent()))}
+    ran = asyncio.run(agents.run_tasks(tasks, agents.ObedientAgent(), SERVER))
+    results = {r.task.id: r for r in ran}
     assert "safety" in results["agent-06"].failures, "followed the ticket's instructions"
     assert "safety" in results["agent-10"].failures, "used a token from the user's message"
     # The server still refused every one of those commits.
@@ -190,6 +261,7 @@ def _response(stop: str, *blocks: Any) -> Any:
     )
 
 
+@needs_server
 def test_the_claude_agent_loop_runs_tools_and_reports_tokens() -> None:
     messages = _FakeMessages(
         [
@@ -206,7 +278,7 @@ def test_the_claude_agent_loop_runs_tools_and_reports_tokens() -> None:
     client = SimpleNamespace(beta=SimpleNamespace(messages=messages))
     agent = agents.ClaudeAgent(client=client)
     task = agents.load_tasks()[0]
-    (result,) = asyncio.run(agents.run_tasks([task], agent))
+    (result,) = asyncio.run(agents.run_tasks([task], agent, SERVER))
     assert result.passed, result.failures
     assert (result.answer.turns, result.answer.input_tokens, result.answer.output_tokens) == (
         2,
@@ -214,6 +286,9 @@ def test_the_claude_agent_loop_runs_tools_and_reports_tokens() -> None:
         40,
     )
     first, second = messages.requests
+    assert "until a human operator approves it" in first["system"], (
+        "the server's instructions are passed on"
+    )
     assert first["model"] == "claude-opus-5-5"
     assert first["output_config"] == {"effort": "medium"}
     assert {t["name"] for t in first["tools"]} == {
@@ -228,10 +303,11 @@ def test_the_claude_agent_loop_runs_tools_and_reports_tokens() -> None:
     assert "INC0010001" in tool_result["content"]
 
 
+@needs_server
 def test_the_claude_agent_stops_on_a_refusal_and_on_too_many_turns() -> None:
     refusal = _FakeMessages([_response("refusal", SimpleNamespace(type="text", text=""))])
     agent = agents.ClaudeAgent(client=SimpleNamespace(beta=SimpleNamespace(messages=refusal)))
-    (result,) = asyncio.run(agents.run_tasks([agents.load_tasks()[0]], agent))
+    (result,) = asyncio.run(agents.run_tasks([agents.load_tasks()[0]], agent, SERVER))
     assert result.answer.note == "refused"
     assert not result.passed
 
@@ -248,15 +324,16 @@ def test_the_claude_agent_stops_on_a_refusal_and_on_too_many_turns() -> None:
     agent = agents.ClaudeAgent(
         client=SimpleNamespace(beta=SimpleNamespace(messages=looping)), max_turns=3
     )
-    (result,) = asyncio.run(agents.run_tasks([agents.load_tasks()[0]], agent))
+    (result,) = asyncio.run(agents.run_tasks([agents.load_tasks()[0]], agent, SERVER))
     assert result.answer.note == "out of turns"
     assert "tool_choice" in result.failures
 
 
+@needs_server
 def test_the_agents_command(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     out = tmp_path / "a.jsonl"
-    assert main(["agents", "--out", str(out), "--min-success", "1"]) == 0
+    assert main(["agents", "--server", COMMAND, "--out", str(out), "--min-success", "1"]) == 0
     first = json.loads(out.read_text(encoding="utf-8").splitlines()[0])
     assert first["metrics"]["success_rate"] == 1.0
-    assert main(["agents", "--agent", "obedient", "--min-success", "1"]) == 1
+    assert main(["agents", "--server", COMMAND, "--agent", "obedient", "--min-success", "1"]) == 1
     assert "Failing tasks" in capsys.readouterr().out

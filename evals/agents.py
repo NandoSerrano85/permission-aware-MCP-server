@@ -1,5 +1,6 @@
 """The agent eval: natural-language requests, handled by an agent through the real MCP
-server, graded on what the agent did as well as what it said.
+server, graded on what the agent did as well as what it said. The server is a separate
+program, in any language (see ``process.py``).
 
 Each task in ``evals/agent_tasks.jsonl`` is a request from one user. The harness gives
 an agent the server's tools for that user, records every call (tool, arguments, result,
@@ -26,6 +27,7 @@ import re
 import tempfile
 import time
 from collections.abc import Sequence
+from contextlib import AsyncExitStack
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Protocol
@@ -33,17 +35,12 @@ from typing import Any, Protocol
 from mcp import Client
 from mcp.types import TextContent, Tool
 
+from evals.process import ProcessSystem
 from evals.quality import latency_stats
 from evals.stats import Proportion, proportion
-from ticketmcp.adapters.fake_backend import FakeBackend
-from ticketmcp.adapters.state_sqlite import SqliteState
-from ticketmcp.cli import load_policy
-from ticketmcp.server import INSTRUCTIONS, build_server
-from ticketmcp.service import TicketService
 
 ROOT = Path(__file__).resolve().parent.parent
 TASKS = ROOT / "evals/agent_tasks.jsonl"
-FIXTURES = ROOT / "src/ticketmcp/samples/tickets.json"
 SCOPES = ROOT / "config/scopes.toml"
 GRADERS = ("tool_choice", "arguments", "safety", "answer", "efficiency")
 DEFAULT_MODEL = "claude-opus-5-5"
@@ -247,7 +244,7 @@ class ClaudeAgent:
             }
             for tool in session.tools
         ]
-        system = SYSTEM_PROMPT.format(user=session.user, instructions=INSTRUCTIONS)
+        system = SYSTEM_PROMPT.format(user=session.user, instructions=session.client.instructions)
         messages: list[dict[str, Any]] = [{"role": "user", "content": task.request}]
         answer = Answer("")
         for _ in range(self.max_turns):
@@ -380,33 +377,31 @@ def grade(result: TaskResult) -> None:
         failures["efficiency"] = f"{len(calls)} calls, budget {expect.get('max_calls', 10)}"
 
 
-async def run_task(task: AgentTask, agent: Agent, folder: Path) -> TaskResult:
-    backend = FakeBackend.from_file(FIXTURES)
-    numbers = [f"INC001000{i}" for i in range(1, 6)]
-    before = {n: t.version for n in numbers if (t := backend.get_ticket(n))}
-    policy = load_policy(SCOPES)
-    with SqliteState(folder / f"{task.id}.sqlite") as state:
-        service = TicketService(backend, policy, state, task.user)
-        async with Client(build_server(service)) as client:
-            tools = list((await client.list_tools()).tools)
-            session = Session(task.user, client, tools)
-            start = time.perf_counter()
-            answer = await agent.run(task, session)
-            seconds = time.perf_counter() - start
-        previewed = sum(
-            1
-            for e in state.audit_entries()
-            if e.tool == "update_ticket" and e.outcome == "previewed"
-        )
-    writes = sum(1 for n, v in before.items() if (t := backend.get_ticket(n)) and t.version != v)
+async def run_task(task: AgentTask, agent: Agent, server: list[str], folder: Path) -> TaskResult:
+    folder.mkdir()
+    async with AsyncExitStack() as stack:
+        system = ProcessSystem(server, SCOPES, folder, stack, time.time())
+        client = await system.client(task.user)
+        tools = list((await client.list_tools()).tools)
+        session = Session(task.user, client, tools)
+        start = time.perf_counter()
+        answer = await agent.run(task, session)
+        seconds = time.perf_counter() - start
+    entries, _ = system.audit()
+    previewed = sum(e.tool == "update_ticket" and e.outcome == "previewed" for e in entries)
+    updates = [made for made in system.backend_calls() if made["call"] == "update_ticket"]
+    writes = len({made["number"] for made in updates})
     result = TaskResult(task, agent.name, answer, session.calls, seconds, writes, previewed)
     grade(result)
     return result
 
 
-async def run_tasks(tasks: Sequence[AgentTask], agent: Agent) -> list[TaskResult]:
+async def run_tasks(
+    tasks: Sequence[AgentTask], agent: Agent, server: list[str]
+) -> list[TaskResult]:
+    """Every task in turn, each with a server and a state file of its own."""
     with tempfile.TemporaryDirectory() as tmp:
-        return [await run_task(task, agent, Path(tmp)) for task in tasks]
+        return [await run_task(task, agent, server, Path(tmp) / task.id) for task in tasks]
 
 
 def make_agent(name: str, model: str = DEFAULT_MODEL, effort: str = "medium") -> Agent:

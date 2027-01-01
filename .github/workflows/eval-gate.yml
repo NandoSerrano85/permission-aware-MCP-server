@@ -1,7 +1,7 @@
 name: eval-gate
 
-# Runs the labelled scenarios on this change and on the base branch, and fails the check
-# when a case that passed on the base branch fails here, or when any case fails.
+# Runs the labelled scenarios on the Go server of this change and of the base branch, and
+# fails the check when a case that passed on the base branch fails here, or when any fails.
 # Adapted from the eval-gate project. Uses the `pull_request` trigger on purpose: it never
 # exposes secrets to code from a fork. Do not switch this to `pull_request_target`.
 on:
@@ -23,6 +23,9 @@ jobs:
       - uses: actions/checkout@v7
         with:
           fetch-depth: 0 # the base revision is checked out with `git worktree`
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
       - uses: actions/setup-python@v7
         with:
           python-version: "3.13"
@@ -49,9 +52,9 @@ jobs:
       - name: Enforce the gate
         run: exit "${{ steps.gate.outputs.exit_code }}"
 
-      # The same cases again with the server as a separate program, which is how a
-      # server in another language is tested. See evals/process.py.
-      - name: Run the cases against the server as a separate program
+      # The same cases again on the Python server, as long as it is here. See
+      # evals/process.py for what a server in any language has to offer.
+      - name: Run the cases against the Python server
         run: |
           python -m evals run --server "python -m evals.testserver" \
             --out results/eval/process.jsonl --summary results/eval/process.md
@@ -62,16 +65,21 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
       - uses: actions/setup-python@v7
         with:
           python-version: "3.13"
           cache: pip
           cache-dependency-path: pyproject.toml
       - run: pip install -e .
-      - name: Quality benchmark and agent eval
+      - name: Quality benchmark and agent eval, on the Go server
         run: |
           set +e
-          python -m evals quality --summary results/quality.md; quality=$?
-          python -m evals agents --min-success 1 --summary results/agents.md; agents=$?
+          go build -tags testserver -o build/ticket-mcp-testserver ./internal/testserver || exit 2
+          server=build/ticket-mcp-testserver
+          python -m evals quality --server "$server" --summary results/quality.md; quality=$?
+          python -m evals agents --server "$server" --min-success 1 --summary results/agents.md; agents=$?
           cat results/quality.md results/agents.md >>"$GITHUB_STEP_SUMMARY"
           exit $(( quality || agents ))
