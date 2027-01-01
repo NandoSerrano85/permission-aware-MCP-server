@@ -1,6 +1,6 @@
 package service_test
 
-// The shared fixture, as tests/conftest.py builds it: the sample backend, the repository's
+// The shared fixture: the sample backend, the repository's
 // scope file, a state file of its own and a clock the test moves by hand.
 
 import (
@@ -135,6 +135,19 @@ func (w *world) sql(statement string, args ...any) {
 	if _, err := db.Exec(statement, args...); err != nil {
 		w.t.Fatal(err)
 	}
+}
+
+// count is how many rows a table of the state file has.
+func (w *world) count(table string) (rows int) {
+	w.t.Helper()
+	db, err := sql.Open("sqlite", w.path)
+	if err == nil {
+		err = errors.Join(db.QueryRow("SELECT count(*) FROM "+table).Scan(&rows), db.Close())
+	}
+	if err != nil {
+		w.t.Fatal(err)
+	}
+	return rows
 }
 
 func text(t *testing.T, object domain.Object, keys ...string) string {
