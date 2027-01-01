@@ -5,6 +5,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"os/exec"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -86,6 +87,9 @@ func TestTheProxyOfTheEnvironmentIsUsed(t *testing.T) {
 	} {
 		if which := os.Getenv(asked); which == "" {
 			t.Run(name, func(t *testing.T) {
+				if runtime.GOOS == "windows" && name == "small letters first" {
+					t.Skip("Windows has one variable for both spellings")
+				}
 				again := exec.Command(os.Args[0], "-test.run=^TestTheProxyOfTheEnvironmentIsUsed$", "-test.v")
 				for _, variable := range os.Environ() {
 					if word, _, _ := strings.Cut(variable, "="); !strings.HasSuffix(strings.ToUpper(word), "_PROXY") {
