@@ -41,6 +41,16 @@ func check(t *testing.T, kind, group, states string, settings map[string]string,
 	}
 	code := app.Run([]string{"live-check"})
 	shown := out.String() + said.String()
+	switch system := network.(type) {
+	case *standin.System:
+		onlyRead(t, system)
+	case *standIn:
+		if system.wrote != nil {
+			t.Fatal("it wrote:", system.wrote)
+		}
+	default:
+		t.Fatalf("does a %T say what was written?", network)
+	}
 	for _, hidden := range []string{"Printer", "It does not print", "Turn it off", "Wi-Fi", "No internet", "a secret note",
 		"example.", "dev00000", "not-a-real", "client-0001", "tok-", "bot@", "svc_user"} {
 		if strings.Contains(shown, hidden) {
@@ -80,7 +90,6 @@ func TestTheLiveCheckReadsJiraAndSaysWhichStatesATicketCouldTake(t *testing.T) {
 	if code != exitOK {
 		t.Fatal(code, shown)
 	}
-	onlyRead(t, system)
 	holds(t, shown, "search_tickets: 1 returned", "  group filter: 0 of 1 outside the scope file's groups",
 		"  version: filled in 1 of 1", "get_ticket: matches the search result", "read_back: matches the search result",
 		"  internal notes returned: yes (no is expected only if it has none)", "  customer-visible comments returned: no",
@@ -96,7 +105,6 @@ func TestTheLiveCheckReadsZendesk(t *testing.T) {
 	if code != exitOK {
 		t.Fatal(code, shown)
 	}
-	onlyRead(t, system)
 	holds(t, shown, "  customer-visible comments returned: yes", "  priority: filled in 1 of 1",
 		"  whether a ticket could take the scope file's states: NOT CHECKED, Zendesk says so only when", "live read checks passed")
 }
@@ -169,7 +177,6 @@ func TestTheLiveCheckOfServiceNowOrZendeskFails(t *testing.T) {
 		if code != c.code || !strings.Contains(shown, c.says) || strings.Contains(shown, "passed") || refused != (c.path != "") {
 			t.Error(code, shown)
 		}
-		onlyRead(t, system)
 	}
 }
 
@@ -251,7 +258,6 @@ func TestTheLiveCheckFails(t *testing.T) {
 			if code != c.code || !strings.Contains(shown, c.says) || strings.Contains(shown, "passed") {
 				t.Fatal(code, shown)
 			}
-			onlyRead(t, system)
 		})
 	}
 }
